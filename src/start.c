@@ -90,6 +90,26 @@ __attribute__((noreturn)) static void start_end(const char *text, const char *na
     for (;;) start_call(231, status, 0, 0); /* exit_group */
 }
 
+/* The sign of a bcore. The linker puts notes in front of everything else, so it is found in the first page of the
+ * file, in this build and in every other, under whatever name and as often as it was copied. */
+__attribute__((used, section(".note.bcore"), aligned(4))) static const struct { unsigned name, text, kind; char who[8], what[32]; } start_sign = {
+    sizeof "bcore", sizeof start_sign.what, 1, "bcore", "starts originals, never itself"};
+
+/* Whether the file is a bcore. Started as the original, it would look for the original again, for ever. */
+int start_itself(const char *path) {
+    char page[4096];
+    long fd = start_call(2, (long)path, 0x80000, 0); /* open, O_CLOEXEC */
+    if (fd < 0) return 0;
+    long size = start_call(0, fd, (long)page, sizeof page); /* read */
+    start_call(3, fd, 0, 0); /* close */
+    for (long at = 0; at + (long)sizeof start_sign.what <= size; at += 4) {
+        word n = 0;
+        while (n < sizeof start_sign.what && page[at + (long)n] == start_sign.what[n]) n++;
+        if (n == sizeof start_sign.what) return 1;
+    }
+    return 0;
+}
+
 /* Becomes the original, picked by the rules of main.blood. */
 __attribute__((noreturn)) static void start_original(char **words, char **vars, const char *started) {
     static const char *const folders[] = {"/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"};
@@ -109,7 +129,7 @@ __attribute__((noreturn)) static void start_original(char **words, char **vars, 
         word n = 0;
         for (const char *f = folders[i]; *f; f++) path[n++] = *f;
         for (word k = 0; k <= size; k++) path[n++] = name[k];
-        start_call(59, (long)path, (long)words, (long)vars); /* execve */
+        if (!start_itself(path)) start_call(59, (long)path, (long)words, (long)vars); /* execve */
     }
     start_end("bcore: cannot start the original ", name, 127);
 }

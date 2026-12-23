@@ -550,7 +550,7 @@ priv fn cp_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
 /// Copies one plain file. Where it fails, the original finds the place as it was, or a file it may empty again.
 priv fn cp_one(from: [u8], dir: i32, to: [u8]) -> bool needs { Sys, std.os.Libc } {
     let a = files_look(HERE, from, 0)
-    if !files_plain(a) || a.i.size == 0 || !a.i.full { return false }
+    if !files_plain(a) { return false }
     let b = files_look(dir, to, 0)
     let fresh = b.code == ENOENT
     if !fresh && (!files_plain(b) || files_same(a.i, b.i)) { return false }
@@ -561,7 +561,7 @@ priv fn cp_one(from: [u8], dir: i32, to: [u8]) -> bool needs { Sys, std.os.Libc 
     let dst: i32 = if same { files_open(dir, to, O_WRONLY | (if fresh { O_CREAT | O_EXCL } else { O_TRUNC }), a.i.mode & ALL) } else { -1 }
     let done = false
     if dst >= 0 {
-        done = cp_data(src, dst, a.i.size)
+        done = cp_data(src, dst, a.i)
         if files_close(dst) != 0 { done = false }
         if !done && fresh { let _ = files_unlink(dir, cpath(to), 0) }
     }
@@ -570,21 +570,61 @@ priv fn cp_one(from: [u8], dir: i32, to: [u8]) -> bool needs { Sys, std.os.Libc 
 }
 
 /// Has the file system share the data, or else copy it, and moves the bytes itself only where it does neither.
-priv fn cp_data(src: i32, dst: i32, size: u64) -> bool needs { Sys, std.os.Libc } {
+priv fn cp_data(src: i32, dst: i32, i: Info) -> bool needs { Sys, std.os.Libc } {
     if Sys.sys_ioctl(dst, 0x40049409, src.to_u64()) == 0 { return true }
+    if !i.full { if cp_holes(src, dst, i.size) is .Some(done) { return done } }
     let done: u64 = 0
-    loop {
+    // Files in `/proc` say they are empty, and only reading shows what they hold.
+    while i.size > 0 {
         let n: i64 = try { Sys.sys_copy_range(src, 0, dst, 0, 1 << 30, 0)? } catch { std.os.Errno { .. } => -1 }
-        if n == 0 && done >= size { return true }
+        if n == 0 && done >= i.size { return true }
         if n <= 0 { break }
         done += n.to_u64()
-        continue()
     }
     let buf = std.bytes.Bytes.with_capacity(262144)
     try {
         while fill(mut buf, src, 262144)? > 0 { write_all(dst, buf)? }
         true
     } catch { std.os.Errno { .. } => false }
+}
+
+/// Copies a file that takes less room than it is long: what holds data, with the same holes between. `None` if the
+/// disk can't tell where they are, and then nothing has been copied.
+priv fn cp_holes(src: i32, dst: i32, size: u64) -> Option<bool> needs { Sys, std.os.Libc } {
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < size {
+        // 3 and 4 are SEEK_DATA and SEEK_HOLE.
+        let failed: i32 = 0
+        let from: i64 = try { Sys.sys_lseek(src, at.to_i64(), 3)? } catch { std.os.Errno { code } => { failed = code; -1 } }
+        // ENXIO: only a hole is left.
+        if failed == 6 { break }
+        if failed != 0 { return if at == 0 { .None } else { .Some(false) } }
+        let to = seek(src, from, 4) ?? size
+        if to <= from.to_u64() { return .Some(false) }
+        if seek(src, from, std.os.SEEK_SET) is .None { return .Some(false) }
+        if seek(dst, from, std.os.SEEK_SET) is .None { return .Some(false) }
+        let left = to - from.to_u64()
+        let kernel = true
+        while left > 0 {
+            let n: i64 = -1
+            if kernel { n = try { Sys.sys_copy_range(src, 0, dst, 0, left, 0)? } catch { std.os.Errno { .. } => -1 } }
+            if n <= 0 {
+                kernel = false
+                n = try {
+                    let got = fill(mut buf, src, if left < 262144 { left } else { 262144 })?
+                    write_all(dst, buf)?
+                    got.to_i64()
+                } catch { std.os.Errno { .. } => -1 }
+                if n < 0 { return .Some(false) }
+                // The file got shorter meanwhile.
+                if n == 0 { return .Some(true) }
+            }
+            left -= n.to_u64()
+        }
+        at = to
+    }
+    .Some(at >= size || Sys.sys_ftruncate(dst, size.to_i64()) == 0)
 }
 
 priv fn mv_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
@@ -643,31 +683,138 @@ priv fn mv_rename(from: [u8], dir: i32, to: [u8], free: bool) -> i32 needs { Sys
 
 priv fn rm_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs = [Long { name: "force", takes: .Nothing, id: 'f' }, Long { name: "recursive", takes: .Nothing, id: 'r' }]
-    let .Some(p) = parse(c.words, 1, b"frR", longs) else { return false }
+    let .Some(p) = parse(c.words, 1, b"firR", longs) else { return false }
     let force = false
     let deep = false
-    for h in p.hits { if h.id == 'f' { force = true } else { deep = true } }
+    // `-i` asks about everything. Of it and `-f` the last one counts.
+    let always = false
+    for h in p.hits {
+        match h.id {
+            'f' => { force = true; always = false }
+            'i' => { always = true; force = false }
+            _ => { deep = true }
+        }
+    }
     if p.rest.len() == 0 { return force }
-    let asks = !force && Sys.sys_isatty(0) == 1
-    if asks && deep { return false }
+    let asks = always || !force && Sys.sys_isatty(0) == 1
+    if always && deep { return false }
+    // What counts as yes depends on the language. Without an original there is only `C`'s.
+    let sure = !asks || utf8_locale() is .Some(_) || !original_there(c.tool)
+    let answers = Answers { had: std.bytes.Bytes.new() }
+    // With plain names and no folders every failure has the same message, and nothing is left for the original. It
+    // must not take over after one, because it wouldn't know that something failed.
+    let ours = !deep && sure
+    for name in p.rest { if !rm_plain(name) { ours = false } }
     for i in 0..p.rest.len() {
         let name: [u8] = p.rest[i]
-        let done = name.len() > 0 && name[name.len() - 1] != '/' && files_base(name).len() > 0
+        let done = rm_plain(name)
         if done && asks {
             // At a terminal the original asks about a file nobody can write to, but never about a link.
             let s = files_look(HERE, name, NO_FOLLOW)
-            done = files_link(s) || s.code == 0 && Sys.sys_access_at_quiet(HERE, cpath(name).view_of(), 2, 0) == 0
+            let shut = !files_link(s) && Sys.sys_access_at_quiet(HERE, cpath(name).view_of(), 2, 0) != 0
+            if s.code != 0 || files_folder(s) { done = ours || deep && s.code == 0 && !shut && rm_free(name) } else if always || shut {
+                // Once asked, it has to work, or the original would ask again.
+                done = sure && (ours || rm_around(name))
+                if done && !rm_asks(c, mut answers, name, s.i, shut) { continue }
+            }
         }
         if done {
             let code = files_unlink(HERE, cpath(name), 0)
-            done = if code == EISDIR && deep { rm_tree(name, force) } else { code == 0 || code == ENOENT && force }
+            done = if code == EISDIR && deep { rm_tree(name, force) } else { code == 0 || (code == ENOENT || code == ENOTDIR) && force }
+            if !done && ours {
+                let m = own(b"cannot remove ")
+                m.push_bytes(quoted(name, true))
+                // That it is a folder counts more than that nobody may change what is around it.
+                c.complain(m, if files_folder(files_look(HERE, name, NO_FOLLOW)) { EISDIR } else { code })
+                continue
+            }
         }
         if !done {
-            let opts = if deep && force { "-rf" } else if deep { "-r" } else if force { "-f" } else { "" }
+            let opts = if deep && force { "-rf" } else if deep { "-r" } else if force { "-f" } else if always { "-i" } else { "" }
+            if !answers.back() && answers.had.len() > answers.at { c.give_back(answers.had.view_range(answers.at, answers.had.len()), .None, 1) }
             return files_hand(mut c, opts, 0, p.rest, i)
         }
     }
+    let _ = answers.back()
     true
+}
+
+/// Whether the folder around a file may be changed.
+priv fn rm_around(name: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let folder: [u8] = if std.bytes.rfind_byte(name, '/') is .Some(k) { name[0..k + 1] } else { b"." }
+    Sys.sys_access_at_quiet(HERE, cpath(folder).view_of(), 3, 0) == 0
+}
+
+/// Whether a name ends in one that isn't `.` or `..`, without a slash behind it.
+priv fn rm_plain(name: [u8]) -> bool { name.len() > 0 && name[name.len() - 1] != '/' && files_base(name).len() > 0 }
+
+/// What was read from standard input for the answers, and how much of it was used.
+priv struct Answers { had: std.bytes.Bytes, at: u64 = 0 }
+
+/// The next line, or what is left at the end. True if it begins like a yes.
+priv fn Answers.yes(mut a: Answers) -> bool needs { Sys, std.os.Libc } {
+    let from = a.at
+    loop {
+        let end = std.bytes.find_byte(a.had, from, a.had.len(), '\n')
+        if end < a.had.len() { a.at = end + 1; break }
+        let got: u64 = try { fill_more(mut a.had, 0, 4096)? } catch { std.os.Errno { .. } => 0 }
+        if got == 0 { a.at = a.had.len(); break }
+        continue()
+    }
+    from < a.had.len() && (a.had.byte(from) == 'y' || a.had.byte(from) == 'Y')
+}
+
+/// Moves a file back to behind the last answer. `false` if standard input is none.
+priv fn Answers.back(a: Answers) -> bool needs { Sys, std.os.Libc } {
+    if a.at == a.had.len() { return true }
+    seek(0, 0 - (a.had.len() - a.at).to_i64(), std.os.SEEK_CUR) is .Some(_)
+}
+
+/// Asks whether to remove a file. The question begins with the program's name as it was called, unlike a message.
+priv fn rm_asks(c: Ctx, mut answers: Answers, name: [u8], i: Info, shut: bool) -> bool needs { Sys, std.os.Libc } {
+    let kind = i.mode >> 12
+    let m = c.words[0].clone()
+    m.push_str(": remove ")
+    if shut { m.push_str("write-protected ") }
+    m.push_str(if kind == 8 { if i.size == 0 { "regular empty file" } else { "regular file" } } else if kind == 10 { "symbolic link" } else if kind == 1 { "fifo" } else if kind == 12 { "socket" } else if kind == 2 { "character special file" } else { "block special file" })
+    m.push_byte(' ')
+    m.push_bytes(quoted(name, true))
+    m.push_str("? ")
+    let _ = try write_all(2, m)
+    answers.yes()
+}
+
+/// Whether nothing below a folder is one of those the original would ask about.
+priv fn rm_free(top: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY
+    let open: Vec<i32> = [files_open(HERE, top, flags, 0)]
+    let free = open[0] >= 0
+    // Folders wait here with their descriptors, which also limits how many there may be.
+    let batch = std.bytes.Bytes.zeroed(RM_BATCH)
+    while free {
+        let .Some(fd) = open.try_pop() else { break }
+        while free {
+            let got: i64 = try { Sys.sys_getdents(fd, mut batch.slice_mut(0, RM_BATCH))? } catch { std.os.Errno { .. } => -1 }
+            if got < 0 { free = false }
+            if got <= 0 { break }
+            let at: u64 = 0
+            while free && at < got.to_u64() {
+                let next = at + batch.byte(at + 16).to_u64() + (batch.byte(at + 17).to_u64() << 8)
+                let kind = batch.byte(at + 18)
+                let name = batch.view_range(at + 19, next)
+                at = next
+                if kind == 10 || name[0] == '.' && (name[1] == 0 || name[1] == '.' && name[2] == 0) { continue }
+                if kind == 0 || Sys.sys_access_at_quiet(fd, name, 2, 0) != 0 { free = false; break }
+                if kind == 4 {
+                    let below: i32 = try { Sys.sys_openat(fd, name, flags | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }
+                    if below < 0 { free = false } else { open.push(below) }
+                }
+            }
+        }
+        let _ = Sys.sys_close(fd)
+    }
+    for fd in open { if fd >= 0 { let _ = Sys.sys_close(fd) } }
+    free
 }
 
 /// An open folder on the way down: its name in the one above, and the batch of entries at hand.

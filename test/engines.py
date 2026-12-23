@@ -167,6 +167,15 @@ def rules(d):
     yield "bcore NAME of no tool", lambda: says([OURS, "printf", "%s", odd], 0, b"", odd), ()
     yield "bcore alone", lambda: says([OURS], 2, USAGE), ()
     yield "no original", lambda: says(["bash", "-c", f"exec -a no-such-tool {OURS} x"], 127, missing(b"no-such-tool")), ()
+    # Where bcore stands in the original's place, in one folder or as two copies, it must not start itself for ever.
+    os.makedirs(f"{d}/root/usr/bin"); os.mkdir(f"{d}/root/bin"); os.mkdir(f"{d}/root/tmp")
+    for folder in ("usr/bin", "bin"):
+        shutil.copy(OURS, f"{d}/root/{folder}/bcore")
+        for t in ("rm", "cp"): os.symlink("bcore", f"{d}/root/{folder}/{t}")
+    inside = lambda *words: ["timeout", "9", "unshare", "-r", "chroot", f"{d}/root", *words]
+    yield "bcore as its own original", lambda: says(inside("/usr/bin/rm", "--help"), 127, missing(b"rm")), ()
+    yield "copying an empty file without an original", lambda: says(["bash", "-c", '"$@" /usr/bin/cp /tmp/e /tmp/f && ls "$0"', f"{d}/root/tmp", *inside()], 0, b"", b"e\nf\n"), ()
+    open(f"{d}/root/tmp/e", "w").close()
     yield "no original for bcore NAME", lambda: says([OURS, "no-such-tool"], 127, missing(b"no-such-tool")), ()
 
 # Processors.

@@ -55,7 +55,7 @@ Then put links to it in a folder that comes before `/usr/bin` in your `PATH`, su
     mkdir -p ~/bin && cp bcore ~/bin/
     for t in cat head sort cp; do ln -s bcore ~/bin/$t; done
 
-Leave the programs in `/usr/bin` where they are, because bcore needs them. With `BLOOD_TOOLS_OFF=1` in the environment, every call goes to the original.
+Leave the programs in `/usr/bin` where they are, because bcore needs them. Where there is no original, such a call ends with a message and the status 127. With `BLOOD_TOOLS_OFF=1` in the environment, every call goes to the original.
 
 If your coreutils isn't 9.7, a few answers can differ between what bcore does itself and what it hands over. On a processor without AVX2 the original does everything.
 
@@ -71,7 +71,7 @@ If your coreutils isn't 9.7, a few answers can differ between what bcore does it
 | `date` | `-d` with anything but `@SECONDS`, setting the clock |
 | `env` `timeout` `nice` `sleep` `true` `false` | `env -S`, negative levels of `nice` |
 | `mkdir` `touch` `mktemp` `tee` `ln` `chmod` | most options besides `mkdir -p`, `touch -c`, `mktemp -d`, `tee -a` and `ln -sfn` |
-| `cp` `mv` `rm` | copying folders (`cp -r`, `cp -a`), moves to another disk, questions such as `rm -i` |
+| `cp` `mv` `rm` | copying folders (`cp -r`, `cp -a`), moves to another disk, `rm -ri` and `rm -I` |
 
 The list isn't complete: errors in the command line and `--help` also go to the original, and so does the first file that can't be opened in most tools.
 

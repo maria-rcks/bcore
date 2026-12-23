@@ -30,7 +30,7 @@ def tree(d, began):
             elif stat.S_ISDIR(s.st_mode): os.chmod(p, 0o700)  # noted already; the folder is thrown away after this
             elif stat.S_ISREG(s.st_mode):
                 os.chmod(p, 0o600) if not s.st_mode & 0o400 else None
-                e += [s.st_size, s.st_blocks == 0, hashlib.md5(open(p, "rb").read()).hexdigest()]
+                e += [s.st_size, s.st_blocks, hashlib.md5(open(p, "rb").read()).hexdigest()]
                 os.chmod(p, stat.S_IMODE(s.st_mode)) if not s.st_mode & 0o400 else None
             out[k] = e
     return out
@@ -70,10 +70,12 @@ def fuzz(a):
     ours, orig, secs, base, seed = a; r = random.Random(seed); end = time.time() + secs; n = collections.Counter(); bad = {}
     top = tempfile.mkdtemp(prefix="bt-change-", dir=base); up = top + "/in"; w = up + "/w"  # `..` is part of what gets compared
     while time.time() < end:
-        t = r.choice(TOOLS); args = gen(t, r); s = r.random(); um = r.choice([0o22, 0o22, 0o77, 0o2, 0o777, 0]); res = []
+        t = r.choice(TOOLS); args = gen(t, r); say = b"to every place\n"; s = r.random()
+        if t == "rm" and r.random() < .3: args = [r.choice(["-i", "-i", "-fi", "-if"])] + args; say = b"".join(r.choices([b"y\n", b"y\n", b"n\n", b"Yes\n", b"\n", b" y\n", b"1\n"], k=r.randrange(7))) + r.choice([b"", b"y"])
+        um = r.choice([0o22, 0o22, 0o77, 0o2, 0o777, 0]); res = []
         for b in (f"{orig}/{t}", ours):
             os.makedirs(w); setup(w, random.Random(s)); began = time.time()
-            try: o = run(b, t, args, w, um)
+            try: o = run(b, t, args, w, um, say)
             except subprocess.TimeoutExpired: o = ("timeout",)
             res.append((o, tree(up, began))); wipe(up)
         n[t] += 1

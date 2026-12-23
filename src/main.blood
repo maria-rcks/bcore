@@ -168,6 +168,17 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
     }
 }
 
+/// Whether there is an original of this name to start.
+pub fn original_there(tool: [u8]) -> bool needs { Sys, std.os.Libc } {
+    for folder in MAIN_FOLDERS {
+        let path = std.bytes.of_str(folder)
+        path.push_bytes(tool)
+        path.push_byte(0)
+        if Sys.sys_access(path, 1) == 0 && Sys.sys_itself(path) == 0 { return true }
+    }
+    false
+}
+
 /// Becomes the original, with the words as they are now. Comes back only if there is none, and says so.
 priv fn main_original(c: Ctx) needs { Sys, std.os.Libc } {
     let args = CWords.new(c.words, 0)
@@ -176,6 +187,8 @@ priv fn main_original(c: Ctx) needs { Sys, std.os.Libc } {
         let path = std.bytes.of_str(folder)
         path.push_bytes(c.tool)
         path.push_byte(0)
+        // Where bcore took the original's place, starting it would go in a circle.
+        if Sys.sys_itself(path) != 0 { continue }
         let code: i32 = try { Sys.sys_execv(path, args.at.view_of())? } catch { std.os.Errno { code } => code }
         if why == ENOENT { why = code }
     }
