@@ -329,8 +329,15 @@ priv fn sum_check(mut c: Ctx, kind: Option<Sum>, rest: Vec<std.bytes.Bytes>, sil
         if std.bytes.eq(name, b"-") {
             began = seek(0, 0, 1)
             read = true
-            good = try { sum_slurp(0, mut had)?; true } catch { std.os.Errno { .. } => false }
-            good = good && sum_check_list(kind, had, mut said)
+            let failed = try { sum_slurp(0, mut had)?; false } catch { std.os.Errno { .. } => true }
+            if failed {
+                // The system may tell this only once, so the original wouldn't hear of it.
+                c.read_in = true
+                if !silent { c.out.push_bytes(said) }
+                c.complain(b"'standard input': read error", 0)
+                return true
+            }
+            good = sum_check_list(kind, had, mut said)
         } else {
             let list = std.bytes.Bytes.new()
             good = sum_read_regular(name, mut list) && sum_check_list(kind, list, mut said)

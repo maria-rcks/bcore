@@ -6,7 +6,7 @@ change.py ask OURS ORIGINALS SECONDS [DIR]     `rm` and `mv` with questions: ans
                                                as root also as another user, or with one real and another effective user, with another owner's files and a disk for reading only
 change.py crash OURS ORIGINALS [DIR]           kills both at every file operation (needs strace); checks that no data is lost
 """
-import collections, hashlib, multiprocessing as mp, os, pty, random, re, shutil, signal, stat, subprocess, sys, tempfile, time
+import collections, hashlib, multiprocessing as mp, os, pty, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 TOOLS = ["mkdir", "touch", "tee", "ln", "chmod", "cp", "mv", "rm"]
 
 def setup(d, r):
@@ -139,6 +139,25 @@ def lookups(ours, orig):
             if g != o: bad.append(([t] + a, p, f"real {ids[0]} effective {ids[1]}", g, o))
     subprocess.run(["rm", "-rf", d]); print("lookups", n, "differences", len(bad)); [print("  ", *x) for x in bad[:6]]
 
+def cut_off(ours, orig):
+    """Standard input that breaks off, and a look at a file that fails. Neither may pass for the end or for a yes."""
+    n = 0; bad = []
+    def reset(text):
+        """A connection that is reset. The system tells that only once."""
+        s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(); c = socket.create_connection(s.getsockname()); k, _ = s.accept(); c.sendall(text); c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)); time.sleep(.03); c.close(); s.close(); time.sleep(.03); return k
+    for t, a in (("sort", []), ("sort", ["-u"]), ("sort", ["-n"]), ("sort", ["-c"]), ("sort", ["-m"]), ("sha256sum", ["-c"]), ("md5sum", ["-c"]), ("cat", []), ("uniq", []), ("tr", ["a", "b"]), ("wc", ["-l"])):
+        for text in (b"", b"a\nb\n", b"b\na\nhal"):
+            if t in ("sort", "cat", "uniq") or text == b"": r = [subprocess.run([t] + a, executable=e, stdin=reset(text), capture_output=True, env={"LC_ALL": "C", "PATH": "/usr/bin"}) for e in (f"{orig}/{t}", ours)]
+            else: continue
+            n += 1; g, o = [(x.returncode, x.stdout, x.stderr) for x in r]
+            # What was already in order isn't told apart from the failed read by `-c` in the same place.
+            if g != o and not (t == "sort" and a == ["-c"] and g[0] and o[0]): bad.append((t, a, text, g, o))
+    if shutil.which("strace"):
+        with tempfile.TemporaryDirectory(prefix="bt-look-", dir="/dev/shm") as d:
+            open(d + "/a", "w").write("x"); n += 1; r = subprocess.run([shutil.which("strace"), "-qq", "-o", "/dev/null", "-P", d + "/a", "-e", "trace=%file", "-e", "inject=lstat,newfstatat,stat:error=EIO", ours, "rm", "-i", d + "/a"], input=b"n\n", capture_output=True, env={"LC_ALL": "C", "PATH": "/none"})
+            if r.returncode == 0 or not os.path.exists(d + "/a"): bad.append(("rm", ["-i"], "the look fails", r.returncode, r.stderr, os.path.exists(d + "/a")))
+    print("cut off", n, "differences", len(bad)); [print("  ", *x) for x in bad[:6]]
+
 ANSWERS = [b"y\n", b"y\n", b"y\n", b"n\n", b"n\n", b"Yes\n", b"\n", b" y\n", b"1\n"]
 
 def ask_setup(d, seed):
@@ -211,6 +230,7 @@ if __name__ == "__main__":
         try:
             with mp.Pool(jobs) as p: got = p.map(ask, [(ours, orig, float(sys.argv[4]), base, seed * 100 + i, more) for i in range(jobs)])
             if os.getuid() == 0: lookups(ours, orig)
+            cut_off(ours, orig)
         finally:
             if os.getuid() == 0 and fixed: subprocess.run(["umount", place + "/still"])
             shutil.rmtree(place); shutil.rmtree(run)

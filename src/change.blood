@@ -717,6 +717,11 @@ priv fn rm_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         let done = rm_plain(name)
         if done && asks {
             let s = files_look(HERE, name, NO_FOLLOW)
+            if ours && s.code != 0 && s.code != ENOENT && s.code != ENOTDIR {
+                // Without knowing what it is there is no question, and without a question nothing goes.
+                rm_failed(mut c, name, s.code)
+                continue
+            }
             if s.code == 0 && !files_folder(s) {
                 // At a terminal the original asks about a file nobody can write to, but never about a link.
                 let why: i32 = if files_link(s) { 0 } else { rm_shut(HERE, cpath(name)) }
@@ -750,6 +755,7 @@ priv fn rm_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         }
     }
     answers.back()
+    if answers.failed { c.complain(b"error closing file", 0) }
     true
 }
 
@@ -772,7 +778,7 @@ priv fn rm_plain(name: [u8]) -> bool { name.len() > 0 && name[name.len() - 1] !=
 
 /// What was read from standard input for the answers, and how much of it was used. Once the input has `ended`,
 /// nothing is read any more, even if a terminal would have more to say: all that is left counts as no.
-priv struct Answers { had: std.bytes.Bytes, at: u64 = 0, ended: bool = false }
+priv struct Answers { had: std.bytes.Bytes, at: u64 = 0, ended: bool = false, failed: bool = false }
 
 /// The next line, or what is left at the end. True if it begins like a yes.
 priv fn Answers.yes(mut a: Answers) -> bool needs { Sys, std.os.Libc } {
@@ -780,7 +786,7 @@ priv fn Answers.yes(mut a: Answers) -> bool needs { Sys, std.os.Libc } {
     loop {
         let end = std.bytes.find_byte(a.had, from, a.had.len(), '\n')
         if end < a.had.len() { a.at = end + 1; break }
-        let got: u64 = if a.ended { 0 } else { try { fill_more(mut a.had, 0, 4096)? } catch { std.os.Errno { .. } => 0 } }
+        let got: u64 = if a.ended { 0 } else { try { fill_more(mut a.had, 0, 4096)? } catch { std.os.Errno { .. } => { a.failed = true; 0 } } }
         if got == 0 { a.ended = true; a.at = a.had.len(); break }
         continue()
     }

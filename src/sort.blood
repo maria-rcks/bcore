@@ -311,7 +311,17 @@ priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: s
                 if fill_more(mut d, fd, if room > 32 { room } else { 1048576 })? == 0 || d.len() >= most { break }
                 continue()
             }
-        } catch { std.os.Errno { .. } => good = false }
+        } catch { std.os.Errno { code } => {
+            // The original can't take over: the system tells some errors only once, and then it is as if the input
+            // had ended.
+            let m = own(b"read failed: ")
+            m.push_bytes(quoted(n, false))
+            c.complain(m, code)
+            c.status = 2
+            d.clear()
+            ends.clear()
+            return true
+        } }
         c.close(fd)
         if fd == 0 { had_from = from; had_to = d.len() }
         if !good || d.len() >= most { good = false; break }
@@ -601,8 +611,6 @@ priv fn sort_check(mut c: Ctx, p: SortPlan, name: std.bytes.Bytes) -> bool needs
     } catch { std.os.Errno { code } => code }
     c.close(fd)
     if failed == 0 { return true }
-    // Nothing has been taken from the input if the first read fails.
-    if count == 0 && r.buf.len() == 0 { return false }
     let m = own(b"read failed: ")
     m.push_bytes(quoted(name, false))
     c.complain(m, failed)
