@@ -1,6 +1,6 @@
 # All numbers
 
-Measured on 23 December 2026 on the test machine, a virtual one with 8 processors of an AMD EPYC, 16 GB of memory and Linux 7.0, in Debian 13. bcore was built with Debian's clang 19 and has the SHA-256 `f4249c1d25c102910f626e532cb6a199f7194a550a3be48924d8eb96e32d742f`. Beside it ran:
+Measured on 23 December 2026 on the test machine, a virtual one with 8 processors of an AMD EPYC, 16 GB of memory and Linux 7.0, in Debian 13. bcore was built with Debian's clang 19 and has the SHA-256 `f4249c1d25c102910f626e532cb6a199f7194a550a3be48924d8eb96e32d742f`. Since then only the questions of `rm` have changed. Beside it ran:
 
 | | Version | How it was built |
 |---|---|---|
