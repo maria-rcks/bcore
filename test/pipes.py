@@ -136,9 +136,9 @@ def filling(name, args, d, limit):
     return [f"gnu  {res[0]}\n  ours {res[1]}"] if res[0] != res[1] else []
 
 def cases():
-    big, huge = text(1, 36 << 20), text(2, 70 << 20); many = SUM * 5000; r = random.Random(3)
-    yield "sort -f, 36 MB from a pipe", give_back, (["sort", "-f"], big), {}
-    yield "sort -k2, 70 MB from a pipe", give_back, (["sort", "-k2"], huge), {}
+    big, huge = text(1, 130 << 20), text(2, 250 << 20); many = SUM * 5000; r = random.Random(3)
+    yield "sort -f, 130 MB from a pipe", give_back, (["sort", "-f"], big), {}
+    yield "sort -k2, 250 MB from a pipe", give_back, (["sort", "-k2"], huge), {}
     yield "sha256sum -c, TMPDIR is empty", give_back, (["sha256sum", "-c"], many + b"bad\n"), {"env": {"TMPDIR": ""}}
     yield "sha256sum -c, a pipe, bad line last", give_back, (["sha256sum", "-c"], many + b"bad\n"), {}
     yield "sha256sum -c, a pipe, bad line first", give_back, (["sha256sum", "-c", "-"], b"bad\n" + many), {}
