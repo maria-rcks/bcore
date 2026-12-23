@@ -1,5 +1,5 @@
-/* Copying, and memory for large blocks. Both stand in for the C library's: its copy is made for size and slow to
- * start, which shows when a text goes out line by line. */
+/* Copying and memory, in place of the C library's. Its copy is made for size and slow to start, which shows when a
+ * text goes out line by line. Its memory costs several calls to the system before a tool has done anything. */
 
 #include <immintrin.h>
 
@@ -93,18 +93,124 @@ void *memcpy(void *restrict to, const void *restrict from, word n) {
     return to;
 }
 
-/* Large blocks in pages of 2 MB, where the system leaves that to the program: the first use of every page costs a
- * trap, and 4 KB pages make 500 times as many. The linker sends the C library's own calls here. */
+/* Memory. Most calls are over in less than a millisecond, and what counts then is every call to the system and every
+ * page touched. So small blocks are cut one after the other from room that belongs to the program, and a block
+ * that is given back waits in a list for the next of its size. Only large ones come from the system. bcore has one
+ * thread, so nothing is locked. */
 
-#define LARGE (4ul << 20)
-#define ANONYMOUS 0x20
-#define ADVISE_HUGE 14
+#define ROOM (512ul << 10)
+#define LARGE (128ul << 10)
+#define HUGE (4ul << 20)
 
-void *__real___mmap(void *at, word n, int may, int kind, int fd, long offset);
+/* In front of every block, which begins on a multiple of 16 bytes: how much it holds, and for a large one the
+ * start of its pages. */
+struct head { word size; void *pages; };
+struct idle { struct idle *next; };
+
+void *mmap(void *at, word n, int may, int kind, int fd, long offset);
+void *mremap(void *at, word had, word n, int how, ...);
+int munmap(void *at, word n);
 int madvise(void *at, word n, int advice);
+void *memset(void *to, int value, word n);
 
-void *__wrap___mmap(void *at, word n, int may, int kind, int fd, long offset) {
-    void *got = __real___mmap(at, n, may, kind, fd, offset);
-    if (n >= LARGE && (kind & ANONYMOUS) && got != (void *)-1) madvise(got, n, ADVISE_HUGE);
-    return got;
+static byte room[ROOM] __attribute__((aligned(64)));
+static byte *room_at = room, *room_end = room + ROOM;
+static struct idle *idle[80];
+
+/* Sizes go up in steps of 16 bytes to 512, and from there in quarters of a power of two. */
+static word step_of(word n, word *size) {
+    if (n <= 512) {
+        word k = n ? (n + 15) / 16 : 1;
+        *size = k * 16;
+        return k;
+    }
+    word top = 63 - (word)__builtin_clzl(n - 1), quarter = 1ul << (top - 2), k = (n - 1 - (1ul << top)) / quarter;
+    *size = (1ul << top) + (k + 1) * quarter;
+    return 33 + (top - 9) * 4 + k;
+}
+
+/* Pages of 2 MB for a very large block, where the system leaves that to the program: the first use of every page
+ * costs a trap, and 4 KB pages make 500 times as many. */
+static void *large(word n) {
+    if (n > ~0ul >> 1) return 0;
+    word all = (n + 64 + 4095) & ~4095ul;
+    byte *p = mmap(0, all, 3, 0x22, -1, 0);
+    if (p == (void *)-1) return 0;
+    if (all >= HUGE) madvise(p, all, 14);
+    struct head *h = (struct head *)(p + 48);
+    h->size = all - 64;
+    h->pages = p;
+    return h + 1;
+}
+
+/* `fresh` says whether the block holds nothing but zeros. */
+static void *take(word n, int *fresh) {
+    *fresh = 1;
+    if (n > LARGE) return large(n);
+    word size, k = step_of(n, &size);
+    if (idle[k]) {
+        struct idle *b = idle[k];
+        idle[k] = b->next;
+        *fresh = 0;
+        return b;
+    }
+    if ((word)(room_end - room_at) < size + 16) {
+        byte *more = mmap(0, 4 * ROOM, 3, 0x22, -1, 0);
+        if (more == (void *)-1) return 0;
+        room_at = more;
+        room_end = more + 4 * ROOM;
+    }
+    struct head *h = (struct head *)room_at;
+    room_at += size + 16;
+    h->size = size;
+    return h + 1;
+}
+
+void *malloc(word n) {
+    int fresh;
+    return take(n, &fresh);
+}
+
+void *calloc(word count, word each) {
+    word n;
+    int fresh;
+    if (__builtin_mul_overflow(count, each, &n)) return 0;
+    void *p = take(n, &fresh);
+    if (p && !fresh) memset(p, 0, n);
+    return p;
+}
+
+void free(void *p) {
+    if (!p) return;
+    struct head *h = (struct head *)p - 1;
+    if (h->size > LARGE) {
+        munmap(h->pages, h->size + 64);
+        return;
+    }
+    word size, k = step_of(h->size, &size);
+    ((struct idle *)p)->next = idle[k];
+    idle[k] = p;
+}
+
+void *realloc(void *p, word n) {
+    if (!p) return malloc(n);
+    struct head *h = (struct head *)p - 1;
+    if (h->size > LARGE && n > LARGE) {
+        if (n > ~0ul >> 1) return 0;
+        word all = (n + 64 + 4095) & ~4095ul;
+        if (all == h->size + 64) return p;
+        byte *q = mremap(h->pages, h->size + 64, all, 1);
+        if (q == (void *)-1) return 0;
+        if (all >= HUGE) madvise(q, all, 14);
+        h = (struct head *)(q + 48);
+        h->size = all - 64;
+        h->pages = q;
+        return h + 1;
+    }
+    if (h->size <= LARGE && n <= h->size && n > h->size / 2) return p;
+    void *q = malloc(n);
+    if (!q) return 0;
+    memcpy(q, p, n < h->size ? n : h->size);
+    free(p);
+    return q;
 }

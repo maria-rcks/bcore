@@ -16,8 +16,8 @@ mkdir "$w/o"
 ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'clang -c '"$cflags"' -flto=full "$1" -o "$2/$(basename "$1").o"' _ {} "$w/o"
 # Runs first and hands over to the original on a processor without AVX2.
 clang -c -O2 -march=x86-64 -mno-sse -ffreestanding -fno-stack-protector -fno-pic -fno-jump-tables "$here/src/start.c" -o "$w/o/start.o"
-# Copies and large blocks, in place of the C library's.
+# Copying and memory, in place of the C library's.
 clang -c -O2 -march=x86-64-v3 -ffreestanding -fno-stack-protector -fno-pic "$here/src/memory.c" -o "$w/o/memory.o"
 m=${MUSL:-/usr/lib/x86_64-linux-musl}
 clang -O2 -march=x86-64-v3 -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections -Wl,-O2 -Wl,-s -Wl,--build-id=none \
-  -Wl,--wrap=__mmap -Wl,-z,norelro -Wl,-z,noseparate-code -Wl,-e,core_start "$m/crt1.o" "$m/crti.o" "$w"/o/*.o "$m/libc.a" "$(clang --print-libgcc-file-name)" "$m/crtn.o" -o "$out"
+  -Wl,-z,norelro -Wl,-z,noseparate-code -Wl,-e,core_start "$m/crt1.o" "$m/crti.o" "$w"/o/*.o "$m/libc.a" "$(clang --print-libgcc-file-name)" "$m/crtn.o" -o "$out"
