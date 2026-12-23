@@ -4,7 +4,7 @@
 
 GNU coreutils is under the GPL, and bcore is not. If you have read the source of GNU coreutils or gnulib, BusyBox, or a copy or port of them in any language, please don't write code for the same job here. Their test files count as source too. Bug reports and test cases of your own are welcome from everyone.
 
-Good places to look are the [manual](https://www.gnu.org/software/coreutils/manual/), POSIX, man pages, and above all the programs themselves, also under `strace`. Say in your pull request what you used.
+Good places to look are the [manual](https://www.gnu.org/software/coreutils/manual/), POSIX, man pages, and above all the programs themselves, also under `strace`. Say in your pull request what you used. [ORIGINS.md](ORIGINS.md) says how the present code came about.
 
 ## One rule for every tool
 
@@ -19,6 +19,8 @@ An answer has to be the original's, byte for byte: output, messages, exit status
 | `reader` | whole lines from a file or pipe |
 | `fast` | engines that work on large blocks |
 | `sys` | the calls to the C library |
+| `memory.c` | copying, and large blocks of memory, in place of the C library's |
+| `start.c` | runs first and asks whether the processor can run the rest |
 
 All files share one namespace, so names of your own begin with the tool's: `head_lines`, `cut_fields`. Error texts come from `reason`, because musl's differ from glibc's.
 

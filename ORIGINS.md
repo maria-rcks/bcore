@@ -1,0 +1,75 @@
+# Where bcore comes from
+
+bcore does the work of GNU coreutils, whose source is under the GPL. bcore is under MIT. That is only right if none of GNU's code went into it, so this page says who wrote what and what they had read.
+
+All of the code was written by coding agents, every one of them the model Claude Opus 5.6. The statements below are their own.
+
+## How it was done
+
+An agent that had read GNU's source wrote an earlier program of this kind. It is not in this repository and is called **the first author** here. For bcore, the first author wrote pages that describe how the tools behave when they are run. Other agents wrote the program from those pages, the manual, POSIX, and what the original programs do, also under `strace`. They were told not to open the source of GNU coreutils, gnulib, BusyBox or any copy or port of them, nor the earlier program.
+
+The first versions of the shared code came from the first author. All of them were thrown away and written again by agents who had seen neither GNU's source nor those versions. **Nothing the first author wrote is compiled into the program.** What remains of that author is listed below under "Not part of the program".
+
+Four limits hold for all of it:
+
+- **Training.** The same model may have met GNU's source in its training, and nobody can rule that out.
+- **The pages.** They describe only what anyone can see by running the programs, but the first author knew some of it from the source first. They are not published here.
+- **First versions.** The agents who wrote the tools could see the first author's versions of the shared code while they worked.
+- **Joining.** The agent that joined the parts, called **the joiner** here, had read the first versions as well. It has read no GNU source.
+
+## The tools
+
+| Files in `src/` | What its author read besides the pages, the manual, Blood's documentation and the running programs |
+|---|---|
+| `head` `tail` `cat` `nl` | nothing else |
+| `cut` `wc` `uniq` `tr` | nothing else |
+| `sort` | nothing else |
+| `names` (`basename`, `dirname`, `readlink`, `realpath`), `base` (`base64`), `seq` | nothing else |
+| `launch` (`env`, `timeout`, `nice`, `sleep`) | nothing else. While planning `timeout -k`, the author noticed that it was assuming how GNU's code handles it. It dropped that and took the rules from experiments |
+| `date`, `digest` (checksums, `shasum`) | RFC 8536, the help text of `shasum`, and what it knew of how musl reads `TZ`. See the accident below |
+| `quote` (names in messages), `change` (`mkdir`, `touch`, `mktemp`, `tee`, `ln`, `chmod`, `cp`, `mv`, `rm`) | the first versions of the shared code. The table of printable characters was made by running `ls` on every character. This author is the joiner |
+
+**The accident.** `shasum` is a Perl script that comes with Perl. While the author of `digest` watched it with `strace`, the output showed about 30 characters of the script, a piece of its warning counter. The author didn't open the script and used none of it.
+
+## The shared code
+
+**`ctx`, `opts`, `reader`, `write_all` in `sys`, `truth` in `main`, and `count_words`, `copy_numbered` and `put_hundreds` in `fast`** were written from a page of names, behavior and speeds, without code. Their author also read:
+
+- Python's `os.strerror` for the texts of errors, and Apple's manual page intro(2) for those of macOS
+- the tools in this repository, to see how they call the shared code
+
+By accident it was shown the titles of two commits from the private repository where the first versions were. They say nothing about how anything works. Once it recognized a quirk of the originals, from memory and not from a test, and left it out for that reason.
+
+**The rest of `sys`, `fast` and `main`, and all of `start.c`** were written by another agent from a page of the same kind, which the joiner wrote. That agent opened neither the source of any version of these tools nor that of glibc or musl. It read this repository, Blood's documentation and parts of Blood's standard library (MIT), and it followed:
+
+| Piece | What it follows |
+|---|---|
+| The calls in `sys`, `fill`, `file_info` and the like | the page, and Blood's library for how it reads into spare room and where the fields of `struct stat` are |
+| `copy_span`, `copy_plain`, `copy_columns`, `ByteMap`, `split_lines` | its own design |
+| `sort_text` | Sinha, Zobel and Ring, *Cache-efficient string sorting using copying*, ACM Journal of Experimental Algorithmics 11 (2007), and Bingmann and Sanders, *Parallel String Sample Sort*, ESA 2013 |
+| `sort_by_pre` | Knuth, *The Art of Computer Programming* 3, Algorithm 5.2.5R, with counted places instead of linked lists |
+| `start.c` | the x86-64 psABI, Intel's and AMD's manuals for `cpuid` and `xgetbv`, and Linux's numbers for system calls |
+
+It knew the papers, Knuth, the psABI and the processor manuals from before and didn't open them for this.
+
+**What the joiner added or changed** after reading all of the above: how `ctx` words lost output, `write_on` in `sys`, the language check in `main`, the copy from file to file in `cat`, reading plain text in `wc`, steps in `seq`, the reason `nl` gives for lost output, how `sort` finds its keys when it merges, and small changes elsewhere. All of `memory.c` is its own as well: copying in overlapping blocks is a common technique, and it follows no particular source.
+
+## Not part of the program
+
+None of these files puts code of its own into the program.
+
+| File | Written by | Does anything of the program come from it? |
+|---|---|---|
+| `build.sh` | the first author, after reading GNU's source for some tools; extended later | It shapes the program without adding to it: it takes the crash reporter out of Blood's runtime and sets one of that runtime's starting values, which was learned from the runtime's source (MIT) |
+| `package.blood` | the first author; extended later | No code. It names the C functions the program may call |
+| `test/fuzz.py` | the first author, while reading GNU's source and at least one of GNU's own tests; extended later | No. The code follows nothing, but that reading helped choose some of the options and values it tries. The tools were corrected until it found no difference |
+| `test/change.py` | the first author, after reading GNU's source for `tee`; extended later | No |
+| `test/live.py`, `test/speed.py`, `test/native.py` | the first author, after reading GNU's source; extended later | No |
+| `test/forms.txt` | the first author, from what the earlier program could answer | No. It decided which calls had to be ours |
+| `test/pipes.py` | the author of `ctx` | No |
+| `test/engines.py` | the author of `start.c` | No |
+| `test/limits.py` | the joiner | No |
+
+GNU's own test suite is not here. It was run on a build from just before the first commit. Four differences in error messages turned up in that round of testing. They reached the author of the corrections as descriptions of what was seen, not as tests.
+
+Other people's code in the finished program is listed in [THIRD-PARTY.md](THIRD-PARTY.md).
