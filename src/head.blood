@@ -1,0 +1,256 @@
+/// `head`: the first lines or bytes of each file, or all but the last ones. What `tail` needs as well,
+/// such as the lines between files and finding lines from the end, is here too and begins with `lines_`.
+namespace bcore
+
+/// What to print of each file. `bytes` counts bytes instead of lines, `leave` leaves out the end.
+priv struct HeadWant { count: u64 = 10, bytes: bool = false, leave: bool = false, eol: u8 = '\n' }
+
+pub fn head(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let want = HeadWant { count: 10 }
+    let titles: Option<bool> = .None
+    let skip: u64 = 1
+    // `-5`, `-5c` and `-2kv` count only as the first word.
+    if c.words.len() > 1 && lines_digits(c.words[1], 1) > 1 && c.words[1].view_of()[0] == '-' {
+        if !head_old(c.words[1], mut want, mut titles) { return false }
+        skip = 2
+    }
+    let longs = [
+        Long { name: "bytes", takes: .Value, id: 'c' }, Long { name: "lines", takes: .Value, id: 'n' },
+        Long { name: "quiet", takes: .Nothing, id: 'q' }, Long { name: "silent", takes: .Nothing, id: 'q' },
+        Long { name: "verbose", takes: .Nothing, id: 'v' }, Long { name: "zero-terminated", takes: .Nothing, id: 'z' },
+    ]
+    let .Some(p) = parse(c.words, skip, b"c:n:qvz", longs) else { return false }
+    for h in p.hits {
+        if h.value is .Some(v) {
+            let t: [u8] = v.view_of()
+            want.bytes = h.id == 'c'
+            want.leave = t.len() > 0 && t[0] == '-'
+            let .Some(n) = count_of(if want.leave { t[1..] } else { t }) else { return false }
+            want.count = n
+        } else if h.id == 'z' { want.eol = 0 } else { titles = .Some(h.id == 'v') }
+    }
+    if p.rest.len() == 0 { p.rest.push(own(b"-")) }
+    c.werr = "error writing 'standard output'"
+    let titled = titles ?? (p.rest.len() > 1)
+    let first = true
+    for name in p.rest {
+        match c.open(name, .ForReading) {
+            .Original => return false
+            .Skip => {}
+            .Open { fd } => {
+                if titled { lines_title(mut c, name, mut first) }
+                try { head_file(mut c, fd, want)? } catch { std.os.Errno { code } => c.complain(lines_unread(name), code) }
+                c.close(fd)
+                lines_settle(mut c)
+            }
+        }
+    }
+    true
+}
+
+/// The old spelling: a number, then letters for the unit and the options. Later letters win.
+priv fn head_old(w: [u8], mut want: HeadWant, mut titles: Option<bool>) -> bool {
+    let i = lines_digits(w, 1)
+    let .Some(n) = count_of(w[1..i]) else { return false }
+    let unit: u64 = 1
+    while i < w.len() {
+        match w[i] {
+            'c' => { want.bytes = true; unit = 1 }
+            'b' => { want.bytes = true; unit = 512 }
+            'k' => { want.bytes = true; unit = 1024 }
+            'm' => { want.bytes = true; unit = 1048576 }
+            'l' => { want.bytes = false }
+            'q' => { titles = .Some(false) }
+            'v' => { titles = .Some(true) }
+            'z' => { want.eol = 0 }
+            _ => return false
+        }
+        i += 1
+    }
+    want.count = if n > std.u64.MAX / unit { std.u64.MAX } else { n * unit }
+    true
+}
+
+priv fn head_file(mut c: Ctx, fd: i32, want: HeadWant) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    if !want.leave {
+        if want.bytes {
+            let buf = std.bytes.Bytes.new()
+            c.copy_rest(fd, want.count, mut buf)?
+        } else { head_lines(mut c, fd, want.count, want.eol)? }
+        return
+    }
+    let .Some(span) = lines_span(fd) else { head_hold(mut c, fd, want)?; return }
+    if span.at >= span.end { return }
+    let buf = std.bytes.Bytes.new()
+    let size = span.end - span.at
+    if want.bytes {
+        if want.count < size { c.copy_rest(fd, size - want.count, mut buf)? }
+        return
+    }
+    let cut = lines_cut(fd, span, want.count, want.eol, mut buf)?.start
+    if cut > span.at {
+        let _ = seek(fd, span.at.to_i64(), std.os.SEEK_SET)
+        c.copy_rest(fd, cut - span.at, mut buf)?
+    } else {
+        // With nothing to print, the original stops after the first 8192 bytes, and the next reader starts there.
+        let _ = seek(fd, (span.at + (if size < 8192 { size } else { 8192 })).to_i64(), std.os.SEEK_SET)
+    }
+}
+
+/// The first `count` lines. A pipe is read 8192 bytes at a time, because what is left in it is for the
+/// next reader; a file can be put back to where the lines end.
+priv fn head_lines(mut c: Ctx, fd: i32, count: u64, eol: u8) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let left = count
+    let size: u64 = 8192
+    let buf = std.bytes.Bytes.new()
+    while left > 0 {
+        let got = fill(mut buf, fd, size)?
+        if got == 0 { break }
+        let to = lines_skip(buf, 0, mut left, eol)
+        c.put_block(buf.view_range(0, to))
+        if to < got && fd == 0 { let _ = seek(fd, 0 - (got - to).to_i64(), std.os.SEEK_CUR) }
+        if left > 0 && size == 8192 && file_info(fd) is .Some(i) && i.regular() { size = 131072 }
+        if left > 0 { c.tick(fd) }
+    }
+}
+
+/// All but the end of an input whose size nobody knows: what may still belong to the end is held back.
+priv fn head_hold(mut c: Ctx, fd: i32, want: HeadWant) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let ends: u64 = 0
+    while true {
+        let from = buf.len()
+        if fill_more(mut buf, fd, 65536)? == 0 { break }
+        let len = buf.len()
+        let to = at
+        if want.bytes {
+            if len - at > want.count { to = len - want.count }
+        } else {
+            ends += std.bytes.count_byte(buf.view_range(from, len), want.eol)
+            let lines = ends + (if buf.view_of()[len - 1] != want.eol { 1 } else { 0 })
+            if lines > want.count {
+                let left = lines - want.count
+                ends -= if left < ends { left } else { ends }
+                to = lines_skip(buf, at, mut left, want.eol)
+            }
+        }
+        if to > at { c.put_block(buf.view_range(at, to)) }
+        at = to
+        if at > buf.len() / 2 { buf.consume(at); at = 0 }
+        c.tick(fd)
+    }
+    if fd == 0 && at < buf.len() { let _ = seek(fd, 0 - (buf.len() - at).to_i64(), std.os.SEEK_CUR) }
+}
+
+// For `head` and `tail`.
+
+/// `==> NAME <==`, with an empty line before all but the first.
+pub fn lines_title(mut c: Ctx, name: [u8], mut first: bool) needs { Sys, std.os.Libc } {
+    let t = std.bytes.Bytes.new()
+    t.push_str(if first { "==> " } else { "\n==> " })
+    first = false
+    t.push_bytes(lines_name(name))
+    t.push_str(" <==\n")
+    c.put_blind(t)
+}
+
+priv fn lines_name(name: [u8]) -> std.bytes.Bytes { if std.bytes.eq(name, b"-") { own(b"standard input") } else { own(name) } }
+
+pub fn lines_unread(name: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let m = own(b"error reading ")
+    m.push_bytes(quoted(lines_name(name), true))
+    m
+}
+
+/// Writes what stdio would have written by the end of a file, so that a full disk ends the run at the same
+/// place. A short output stays, and goes out in one piece at the end.
+pub fn lines_settle(mut c: Ctx) needs { Sys, std.os.Libc } {
+    c.settle()
+}
+
+/// Where the digits that start at `from` end.
+pub fn lines_digits(w: [u8], from: u64) -> u64 {
+    let i = from
+    while i < w.len() && w[i] >= '0' && w[i] <= '9' { i += 1 }
+    i
+}
+
+/// Where the next `left` lines from `at` end, or the end of `d`. Counts `left` down.
+pub fn lines_skip(d: [u8], at: u64, mut left: u64, eol: u8) -> u64 {
+    if left == 0 { return at }
+    // Counting is faster than looking for each end, and most blocks are passed as a whole.
+    if left > 64 {
+        let n = std.bytes.count_byte(d[at..], eol)
+        if n < left { left -= n; return d.len() }
+    }
+    let i = at
+    while left > 0 {
+        let e = std.bytes.find_byte(d, i, d.len(), eol)
+        if e == d.len() { return e }
+        left -= 1
+        i = e + 1
+    }
+    i
+}
+
+/// Where the last `left` lines of `d` start, if they are all there. Counts `left` down otherwise. An end
+/// of line in the last byte must not be in `d`.
+priv fn lines_back(d: [u8], mut left: u64, eol: u8) -> Option<u64> {
+    if left > 64 {
+        let n = std.bytes.count_byte(d, eol)
+        if n < left { left -= n; return .None }
+    }
+    let to = d.len()
+    while std.bytes.rfind_byte(d[0..to], eol) is .Some(k) {
+        left -= 1
+        if left == 0 { return .Some(k + 1) }
+        to = k
+    }
+    .None
+}
+
+/// Where the last `count` lines of a block start, 0 if it has no more.
+pub fn lines_last(d: [u8], count: u64, eol: u8) -> u64 {
+    if count == 0 || d.len() == 0 { return d.len() }
+    let left = count
+    lines_back(d[0..d.len() - 1], mut left, eol) ?? 0
+}
+
+/// The part of a file still to be read.
+@derive(Copy)
+pub struct LinesSpan { at: u64, end: u64 }
+
+/// `None` for anything but a file whose size can be trusted. Files in `/proc` claim to be empty and those
+/// in `/sys` to fill one block, so small files are better read to their end.
+pub fn lines_span(fd: i32) -> Option<LinesSpan> needs { Sys, std.os.Libc } {
+    let .Some(i) = file_info(fd) else { return .None }
+    if !i.regular() || i.size <= i.block { return .None }
+    let .Some(at) = seek(fd, 0, std.os.SEEK_CUR) else { return .None }
+    .Some(LinesSpan { at, end: i.size })
+}
+
+/// Where the last lines start, and the place in the file of the block that was read last.
+@derive(Copy)
+pub struct LinesCut { start: u64, block: u64 }
+
+/// Finds the last `count` lines of `span` from its end, a block at a time.
+pub fn lines_cut(fd: i32, span: LinesSpan, count: u64, eol: u8, mut buf: std.bytes.Bytes) -> LinesCut needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    buf.clear()
+    let to = span.end
+    if count == 0 { return LinesCut { start: to, block: to } }
+    let left = count
+    let size: u64 = 8192
+    while to > span.at {
+        let from = if to - span.at > size { to - size } else { span.at }
+        let _ = seek(fd, from.to_i64(), std.os.SEEK_SET)
+        buf.clear()
+        while buf.len() < to - from { if fill_more(mut buf, fd, to - from - buf.len())? == 0 { break } }
+        // The end of the last line starts no other line.
+        let len = if to == span.end && buf.len() > 0 { buf.len() - 1 } else { buf.len() }
+        if lines_back(buf.view_range(0, len), mut left, eol) is .Some(k) { return LinesCut { start: from + k, block: from } }
+        to = from
+        size = 131072
+    }
+    LinesCut { start: span.at, block: to }
+}

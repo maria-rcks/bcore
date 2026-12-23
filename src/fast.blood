@@ -1,0 +1,664 @@
+/// Engines that work on a block already in memory, for any tool. None of them knows an option.
+///
+/// The functions that fill `out` need room there: 32 bytes past the last byte they make.
+namespace bcore
+
+// Counting.
+
+/// Adds to `words` the words that begin in `d` from `from` on, and with `count_lines` the newlines to
+/// `lines`. A gap is a space, a byte from 9 to 13, or 0xa0. `in_word` says whether the byte before belongs
+/// to a word. Answers where it stopped: up to 31 bytes before the end, and with `ascii` in front of the 32
+/// bytes that hold the first one of 128 or more.
+@overflow(wrap)
+pub fn count_words(d: [u8], from: u64, ascii: bool, count_lines: bool, mut words: u64, mut lines: u64, mut in_word: bool) -> u64 {
+    let at = from
+    let found: u64 = 0
+    let ends: u64 = 0
+    // 1 if the byte before is a gap, as the lowest bit of the next mask wants it.
+    let before: u64 = if in_word { 0 } else { 1 }
+    while at + 64 <= d.len() {
+        let a = std.simd.u8x32.load_slice(d, at)
+        let b = std.simd.u8x32.load_slice(d, at + 32)
+        if ascii && (gap_high(a) | gap_high(b)) != 0 { break }
+        let gaps = gap_mask(a).to_u64() | gap_mask(b).to_u64() << 32
+        found += (~gaps & (gaps << 1 | before)).popcount()
+        before = gaps >> 63
+        if count_lines {
+            let newline = std.simd.u8x32.splat('\n')
+            ends += (a == newline).bitmask().popcount().to_u64() + (b == newline).bitmask().popcount().to_u64()
+        }
+        at += 64
+    }
+    while at + 32 <= d.len() {
+        let a = std.simd.u8x32.load_slice(d, at)
+        if ascii && gap_high(a) != 0 { break }
+        let gaps = gap_mask(a).to_u64()
+        found += (~gaps & (gaps << 1 | before) & 0xffff_ffff).popcount()
+        before = gaps >> 31
+        if count_lines { ends += (a == std.simd.u8x32.splat('\n')).bitmask().popcount().to_u64() }
+        at += 32
+    }
+    words += found
+    lines += ends
+    in_word = before == 0
+    at
+}
+
+@inline
+priv fn gap_mask(v: simd<u8, 32>) -> u32 {
+    (v == std.simd.u8x32.splat(' ')).bitmask() | (v == std.simd.u8x32.splat(0xa0)).bitmask() | std.simd.u8x32.in_range(v, 9, 13).bitmask()
+}
+
+/// The bytes of 128 or more.
+@inline
+priv fn gap_high(v: simd<u8, 32>) -> u32 { std.simd.u8x32.in_range(v, 128, 255).bitmask() }
+
+// Numbers.
+
+/// Copies `d[from..to]` to the start of `out` with a number and a tab before each line. `line` is the last
+/// number given, and `fresh` says whether the next byte starts a line. Returns the bytes made.
+@overflow(wrap)
+pub fn copy_numbered(d: [u8], from: u64, to: u64, mut line: u64, mut fresh: bool, mut out: [u8]) -> u64 {
+    // The next number as it is printed, so that counting on mostly changes one byte.
+    let label: [u8; 32] = [0; 32]
+    let size = label_set(line + 1, mut label)
+    let newline = std.simd.u8x32.splat('\n')
+    let at = from
+    let n: u64 = 0
+    while at < to {
+        if fresh {
+            std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(label, 0), mut out, n)
+            n += size
+            line += 1
+            if !label_next(mut label, size) { size = label_set(line + 1, mut label) }
+            fresh = false
+        }
+        if at + 32 <= to {
+            let v = std.simd.u8x32.load_slice(d, at)
+            std.simd.u8x32.store_slice(v, mut out, n)
+            let ends = (v == newline).bitmask()
+            let step: u64 = if ends == 0 { 32 } else { ends.trailing_zeros().to_u64() + 1 }
+            fresh = ends != 0
+            at += step
+            n += step
+        } else {
+            out[n] = d[at]
+            fresh = d[at] == '\n'
+            at += 1
+            n += 1
+        }
+    }
+    n
+}
+
+/// Writes `v` right-aligned in six places, or wider if it needs more, and a tab. Returns the size of both.
+@overflow(wrap)
+priv fn label_set(v: u64, mut label: [u8; 32]) -> u64 {
+    let digits = std.text.decimal_len(v)
+    let k = if digits < 6 { 6 } else { digits }
+    let size = k + 1
+    label[k] = '\t'
+    let left = v
+    while k > 0 {
+        k -= 1
+        label[k] = if left > 0 { '0' + (left % 10).to_u8() } else { ' ' }
+        left /= 10
+    }
+    size
+}
+
+/// Turns the number in a label into the next, or answers `false` where that needs more room.
+@inline
+@overflow(wrap)
+priv fn label_next(mut label: [u8; 32], size: u64) -> bool {
+    let k = size - 2
+    while label[k] == '9' {
+        if k == 0 { return false }
+        label[k] = '0'
+        k -= 1
+    }
+    label[k] = if label[k] == ' ' { '1' } else { label[k] + 1 }
+    true
+}
+
+/// `from`, `from + 1` and so on with `sep` between any two, and with `any` before the first as well: whole
+/// hundreds up to `last`, and only as far as the numbers keep their length. `from` is a multiple of 100 and
+/// at least 100. Answers the next number to print.
+@overflow(wrap)
+pub fn put_hundreds(mut c: Ctx, from: u64, last: u64, sep: u8, any: bool) -> u64 needs { Sys, std.os.Libc } {
+    let digits = std.text.decimal_len(from)
+    let top = std.u64.MAX
+    if digits < 20 {
+        top = 0
+        for _k in 0..digits { top = top * 10 + 9 }
+    }
+    if last < top { top = last }
+    if top < from || top - from < 99 { return from }
+    let left = (top - from + 1) / 100
+    // A separator and a number, a hundred times. From one hundred to the next only one digit of each number
+    // goes up, except every tenth time.
+    let item = digits + 1
+    let size = item * 100
+    let steps = std.bytes.Bytes.zeroed(size + 32)
+    for k in 0..100 { steps.set(k * item + digits - 2, 1) }
+    let most = OUT_FULL / size + 1
+    let room = (if left < most { left } else { most }) * size
+    let buf = std.bytes.Bytes.zeroed(room + 32)
+    let next = from
+    let skip: u64 = if any { 0 } else { 1 }
+    while left > 0 {
+        let count = if left < most { left } else { most }
+        hundreds_fill(mut buf.slice_mut(0, room + 32), steps, next, count, sep)
+        c.put(buf.view_range(skip, count * size))
+        skip = 0
+        next += count * 100
+        left -= count
+    }
+    next
+}
+
+/// Writes `count` hundreds from `from` on, each number after a separator.
+@overflow(wrap)
+priv fn hundreds_fill(mut out: [u8], steps: [u8], from: u64, count: u64, sep: u8) {
+    let size = steps.len() - 32
+    for h in 0..count {
+        let at = h * size
+        let x = from + h * 100
+        if h == 0 || x % 1000 == 0 { hundreds_spell(mut out, at, size / 100, x, sep); continue }
+        let k: u64 = 0
+        while k < size {
+            let v = std.simd.u8x32.load_slice(out, at - size + k) + std.simd.u8x32.load_slice(steps, k)
+            std.simd.u8x32.store_slice(v, mut out, at + k)
+            k += 32
+        }
+    }
+}
+
+/// One hundred from `x` on, digit by digit only for the first number.
+@overflow(wrap)
+priv fn hundreds_spell(mut out: [u8], at: u64, item: u64, x: u64, sep: u8) {
+    let one: [u8; 32] = [0; 32]
+    one[0] = sep
+    let k = item
+    let left = x
+    while k > 1 {
+        k -= 1
+        one[k] = '0' + (left % 10).to_u8()
+        left /= 10
+    }
+    let v = std.simd.u8x32.load_slice(one, 0)
+    let n = at
+    for tens in 0..10 {
+        for units in 0..10 {
+            std.simd.u8x32.store_slice(v, mut out, n)
+            out[n + item - 2] = '0' + tens.to_u8()
+            out[n + item - 1] = '0' + units.to_u8()
+            n += item
+        }
+    }
+}
+
+// Copying.
+
+/// Copies `d[from..to]` to `out` from `n` on and answers where the copy ends.
+@inline
+@overflow(wrap)
+pub fn copy_span(d: [u8], from: u64, to: u64, mut out: [u8], n: u64) -> u64 {
+    let len = to - from
+    if from + 32 > d.len() {
+        // Fewer than 32 bytes are left, so a whole block would reach past the end.
+        let _ = std.slice.copy_bytes(mut out[n..n + len], d[from..to])
+        return n + len
+    }
+    std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(d, from), mut out, n)
+    if len > 32 { copy_blocks(d, from + 32, to, mut out, n + 32) }
+    n + len
+}
+
+/// The same behind a first block of 32 bytes. The last block ends where the span does and may repeat some bytes.
+@overflow(wrap)
+priv fn copy_blocks(d: [u8], from: u64, to: u64, mut out: [u8], n: u64) {
+    let at = from
+    let k = n
+    while at + 64 <= to {
+        let a = std.simd.u8x32.load_slice(d, at)
+        let b = std.simd.u8x32.load_slice(d, at + 32)
+        std.simd.u8x32.store_slice(a, mut out, k)
+        std.simd.u8x32.store_slice(b, mut out, k + 32)
+        at += 64
+        k += 64
+    }
+    if at + 32 < to { std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(d, at), mut out, k) }
+    std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(d, to - 32), mut out, k + (to - at) - 32)
+}
+
+/// Copies from `d[from..to]` to `out` from `n` on, up to the first byte that isn't between 32 and 126. Answers
+/// how many bytes that were.
+@overflow(wrap)
+pub fn copy_plain(d: [u8], from: u64, to: u64, mut out: [u8], n: u64) -> u64 {
+    let k: u64 = 0
+    while from + k + 32 <= to {
+        let v = std.simd.u8x32.load_slice(d, from + k)
+        std.simd.u8x32.store_slice(v, mut out, n + k)
+        let odd = std.simd.u8x32.in_range(v, 32, 126).bitmask() ^ 0xffff_ffff
+        if odd != 0 { return k + odd.trailing_zeros().to_u64() }
+        k += 32
+    }
+    while from + k < to && d[from + k] >= 32 && d[from + k] <= 126 {
+        out[n + k] = d[from + k]
+        k += 1
+    }
+    k
+}
+
+/// Writes the bytes `lo` to `hi` of each line from `from` on, counted from 0 and without `hi`, with the line end
+/// `eol`. Answers how many bytes it made, and where the first line begins that it didn't do, which is one that has
+/// no end.
+@overflow(wrap)
+pub fn copy_columns(d: [u8], from: u64, lo: u64, hi: u64, eol: u8, mut out: [u8]) -> (u64, u64) {
+    // Every line that begins before `stop` has its end before it, so nothing is copied in vain.
+    let stop = if std.bytes.rfind_byte(d[from..], eol) is .Some(k) { from + k + 1 } else { from }
+    let want = hi - lo
+    let ends = std.simd.u8x32.splat(eol)
+    let line = from
+    let n: u64 = 0
+    while line < stop {
+        if lo == 0 && hi >= 64 {
+            // As long as the lines fit, whole blocks go over as they are. In 64 bytes only the first line can be
+            // too long, because the others begin there.
+            let p = line
+            while p + 64 <= stop {
+                let a = std.simd.u8x32.load_slice(d, p)
+                let b = std.simd.u8x32.load_slice(d, p + 32)
+                let hits = (a == ends).bitmask().to_u64() | (b == ends).bitmask().to_u64() << 32
+                if p - line + (if hits == 0 { 64 } else { hits.trailing_zeros() }) > hi { break }
+                std.simd.u8x32.store_slice(a, mut out, n + (p - line))
+                std.simd.u8x32.store_slice(b, mut out, n + (p - line) + 32)
+                p += 64
+                if hits != 0 {
+                    let next = p - hits.leading_zeros()
+                    n += next - line
+                    line = next
+                }
+            }
+            if line == stop { break }
+        }
+        let at = line
+        if lo > 0 {
+            // What stands in front of the columns can hold the end of the line.
+            at = if lo < stop - line { line + lo } else { stop }
+            let e = std.bytes.find_byte(d, line, at, eol)
+            if e < at {
+                out[n] = eol
+                n += 1
+                line = e + 1
+                continue
+            }
+        }
+        // `made` of the columns are copied. A block may bring more than belongs there, which the next one covers.
+        let made: u64 = 0
+        let e = stop
+        while at + made + 32 <= d.len() {
+            let v = std.simd.u8x32.load_slice(d, at + made)
+            std.simd.u8x32.store_slice(v, mut out, n + made)
+            let hit = (v == ends).bitmask()
+            let step: u64 = if hit == 0 { 32 } else { hit.trailing_zeros().to_u64() }
+            if hit != 0 { e = at + made + step }
+            if step >= want - made {
+                // All of the columns are there. The line may still go on.
+                if hit == 0 { e = std.bytes.find_byte(d, at + made + 32, stop, eol) }
+                made = want
+                break
+            }
+            made += step
+            if hit != 0 { break }
+        }
+        if e == stop {
+            // Too near the end of `d` for a whole block.
+            e = std.bytes.find_byte(d, at + made, stop, eol)
+            let left = if e - at < want { e - at } else { want }
+            let _ = copy_span(d, at + made, at + left, mut out, n + made)
+            made = left
+        }
+        n += made
+        out[n] = eol
+        n += 1
+        line = e + 1
+    }
+    (n, line)
+}
+
+// One byte for another.
+
+/// The bytes from `lo` to `hi`, which all become `add` more.
+@derive(Copy)
+priv struct MapRange { lo: u8, hi: u8, add: u8 }
+
+/// What every byte becomes. A map that moves up to four ranges goes 32 bytes at a time, any other byte by byte.
+pub struct ByteMap {
+    priv map: [u8; 256]
+    priv ranges: [MapRange; 4]
+    /// How many ranges move, or 5 if they are too many.
+    priv count: u64
+}
+
+/// `map[b]` is what `b` becomes.
+@overflow(wrap)
+pub fn ByteMap.new(map: Vec<u8>) -> ByteMap {
+    let m = ByteMap { map: [0; 256], ranges: [MapRange { lo: 0, hi: 0, add: 0 }; 4], count: 0 }
+    let before: u8 = 0
+    for i in 0..256 {
+        let b = i.to_u8()
+        m.map[i] = map[i]
+        let add = map[i] - b
+        if add != 0 {
+            if add == before { if m.count <= 4 { m.ranges[m.count - 1].hi = b } } else if m.count < 5 {
+                if m.count < 4 { m.ranges[m.count] = MapRange { lo: b, hi: b, add } }
+                m.count += 1
+            }
+        }
+        before = add
+    }
+    m
+}
+
+/// Changes every byte of a block.
+@overflow(wrap)
+pub fn ByteMap.apply(m: ByteMap, mut d: [u8]) {
+    let at: u64 = 0
+    let a = m.ranges[0]
+    if m.count == 0 { return }
+    if m.count == 1 {
+        while at + 32 <= d.len() {
+            let v = std.simd.u8x32.load_slice(d, at)
+            std.simd.u8x32.store_slice(v + map_move(v, a), mut d, at)
+            at += 32
+        }
+    } else if m.count <= 4 {
+        let b = m.ranges[1]
+        let c = m.ranges[2]
+        let e = m.ranges[3]
+        while at + 32 <= d.len() {
+            let v = std.simd.u8x32.load_slice(d, at)
+            std.simd.u8x32.store_slice(v + map_move(v, a) + map_move(v, b) + map_move(v, c) + map_move(v, e), mut d, at)
+            at += 32
+        }
+    }
+    while at < d.len() {
+        d[at] = m.map[d[at].to_u64()]
+        at += 1
+    }
+}
+
+/// What to add to each byte: something only within the range.
+@inline
+priv fn map_move(v: simd<u8, 32>, r: MapRange) -> simd<u8, 32> {
+    std.simd.boolx32.select_u8(std.simd.u8x32.in_range(v, r.lo, r.hi), r.add, 0)
+}
+
+// Sorting.
+//
+// Texts are ordered seven bytes at a time, the first ones first. Those bytes and how many there are make a number,
+// so that most comparisons don't touch the text, and records with equal numbers go on with the next seven. That is
+// the idea of keeping some characters with each string, from Sinha, Zobel and Ring's "Cache-efficient string
+// sorting using copying" (2007), and of Bingmann and Sanders's "Parallel string sample sort" (2013).
+//
+// Numbers are ordered by their digits, the last one first, as in Knuth's Algorithm 5.2.5R: a pass for every eight
+// or eleven bits, and none for bits in which all numbers agree. Only a number and a place move in the passes, and
+// each record moves once at the end.
+
+/// A line: `from..to` is the part of the text that gets compared, `line` is where the line starts, and `pre` is a
+/// number that may order it.
+@derive(Copy)
+pub struct Rec { pre: u64, from: u64, to: u64, line: u64 }
+
+/// Groups up to this size are ordered by comparing.
+priv const ORDER_FEW: u64 = 24
+
+/// A number to order by and where its record is. Twice as many of them as records take as much room as those.
+@derive(Copy)
+priv struct OrderItem { key: u64, at: u64 }
+
+/// Memory for the passes, made when it is first needed.
+priv struct OrderRoom { items: Vec<OrderItem>, other: Vec<OrderItem> }
+
+/// Records alike in the first `depth` bytes that are still to be ordered.
+@derive(Copy)
+priv struct OrderGroup { lo: u64, hi: u64, depth: u64 }
+
+/// A record for every line of `d`, in order. The last line has its `eol` as well.
+@overflow(wrap)
+pub fn split_lines(d: [u8], eol: u8) -> Vec<Rec> {
+    // How many there will be is judged by the beginning, because counting them all would read the text twice.
+    // Memory that stays unused costs nothing, and if it isn't enough the list grows.
+    let some: u64 = if d.len() < 65536 { d.len() } else { 65536 }
+    let count = std.bytes.count_byte(d[0..some], eol)
+    let recs: Vec<Rec> = Vec.with_capacity(if some == d.len() { count } else { (count + count / 16 + 1) * (d.len() / some + 1) })
+    let line: u64 = 0
+    let at: u64 = 0
+    while at + 64 <= d.len() {
+        let ends = std.bytes.mask64(d, at, eol)
+        while ends != 0 {
+            let to = at + ends.trailing_zeros()
+            recs.push(Rec { pre: 0, from: line, to, line })
+            line = to + 1
+            ends = ends & (ends - 1)
+        }
+        at += 64
+    }
+    while at < d.len() {
+        if d[at] == eol {
+            recs.push(Rec { pre: 0, from: line, to: at, line })
+            line = at + 1
+        }
+        at += 1
+    }
+    recs
+}
+
+/// Orders `recs[lo..hi]` by `pre`. Records with the same one keep their order.
+pub fn sort_by_pre(mut recs: Vec<Rec>, lo: u64, hi: u64) {
+    if hi - lo < 2 { return }
+    let room = OrderRoom { items: [], other: [] }
+    order_by_pre(mut recs.items.slice_mut(lo, hi), mut room)
+}
+
+/// Orders `recs[lo..hi]` by the bytes of `d[from..to]`. Records with the same text end up with the same `pre`.
+@overflow(wrap)
+pub fn sort_text(mut recs: Vec<Rec>, d: [u8], lo: u64, hi: u64) {
+    if lo == hi { return }
+    let room = OrderRoom { items: [], other: [] }
+    let r: [Rec] = recs.items.slice_mut(lo, hi)
+    // Kept here and not on the stack, because lines may agree for as long as they like.
+    let groups: Vec<OrderGroup> = []
+    let g = OrderGroup { lo: 0, hi: hi - lo, depth: 0 }
+    loop {
+        if g.hi - g.lo <= ORDER_FEW { order_few(mut r[g.lo..g.hi], d, g.depth) } else {
+            let (alike, rises) = order_load(mut r[g.lo..g.hi], d, g.depth)
+            if alike {
+                // All alike so far. If the texts go on, what else they share is skipped at once.
+                if r[g.lo].pre & 0xff == 8 {
+                    g.depth += 7
+                    g.depth += order_shared(r[g.lo..g.hi], d, g.depth)
+                    continue()
+                }
+            } else {
+                if !rises { order_by_pre(mut r[g.lo..g.hi], mut room) }
+                let i = g.lo
+                while i < g.hi {
+                    let pre = r[i].pre
+                    let j = i + 1
+                    while j < g.hi && r[j].pre == pre { j += 1 }
+                    if j - i > 1 && pre & 0xff == 8 {
+                        if j - i <= ORDER_FEW { order_few(mut r[i..j], d, g.depth + 7) } else { groups.push(OrderGroup { lo: i, hi: j, depth: g.depth + 7 }) }
+                    }
+                    i = j
+                }
+            }
+        }
+        let .Some(next) = groups.try_pop() else { break }
+        g = next
+        continue()
+    }
+}
+
+/// The seven bytes from `at` on as a number, the first one highest, and below them how many there are, or 8 if the
+/// text goes on after them. Texts that differ in any of this are in the order of their numbers: where the bytes
+/// agree although one text has ended, the other one has NULs there and comes later.
+@inline
+@overflow(wrap)
+priv fn order_key(d: [u8], at: u64, to: u64) -> u64 {
+    let left = to - at
+    if at + 8 <= d.len() {
+        let v = std.bytes.load_u64_le(d, at).swap_bytes()
+        return if left >= 8 { v & ~0xff | 8 } else { v & ~(std.u64.MAX >> left * 8) | left }
+    }
+    let v: u64 = 0
+    for k in 0..7 { v = v << 8 | (if k < left { d[at + k].to_u64() } else { 0 }) }
+    v << 8 | (if left < 8 { left } else { 8 })
+}
+
+/// Sets every `pre` from the bytes behind the first `depth`. Answers whether they are all alike, and whether they
+/// are in order.
+@overflow(wrap)
+priv fn order_load(mut r: [Rec], d: [u8], depth: u64) -> (bool, bool) {
+    let last: u64 = 0
+    let rises = true
+    for i in 0..r.len() {
+        let key = order_key(d, r[i].from + depth, r[i].to)
+        r[i].pre = key
+        if key < last { rises = false }
+        last = key
+    }
+    (rises && r[0].pre == last, rises)
+}
+
+/// How many bytes behind the first `depth` all these texts share.
+@overflow(wrap)
+priv fn order_shared(r: [Rec], d: [u8], depth: u64) -> u64 {
+    let from = r[0].from + depth
+    let same = r[0].to - from
+    for i in 1..r.len() {
+        if same == 0 { break }
+        same = std.bytes.common_prefix_len(d[from..from + same], d[r[i].from + depth..r[i].to])
+    }
+    same
+}
+
+/// Orders a few records by the bytes behind the first `depth`, by insertion.
+@overflow(wrap)
+priv fn order_few(mut r: [Rec], d: [u8], depth: u64) {
+    let _ = order_load(mut r, d, depth)
+    for i in 1..r.len() {
+        let x = r[i]
+        let j = i
+        while j > 0 && order_before(d, x, r[j - 1], depth + 7) {
+            r[j] = r[j - 1]
+            j -= 1
+        }
+        if j < i { r[j] = x }
+    }
+}
+
+/// Whether `a` comes before `b`. If their numbers don't say it, the bytes from `depth` on do.
+@inline
+@overflow(wrap)
+priv fn order_before(d: [u8], a: Rec, b: Rec, depth: u64) -> bool {
+    if a.pre != b.pre { return a.pre < b.pre }
+    a.pre & 0xff == 8 && std.bytes.cmp(d[a.from + depth..a.to], d[b.from + depth..b.to]) is .Less
+}
+
+/// Orders by `pre`, and leaves records with the same one as they were.
+@overflow(wrap)
+priv fn order_by_pre(mut r: [Rec], mut room: OrderRoom) {
+    let first = r[0].pre
+    let last = first
+    let varies: u64 = 0
+    let rises = true
+    let falls = true
+    for i in 1..r.len() {
+        let pre = r[i].pre
+        varies = varies | (pre ^ first)
+        if pre < last { rises = false } else { falls = false }
+        last = pre
+    }
+    if rises { return }
+    if falls {
+        let i: u64 = 0
+        let j = r.len() - 1
+        while i < j {
+            let x = r[i]
+            r[i] = r[j]
+            r[j] = x
+            i += 1
+            j -= 1
+        }
+        return
+    }
+    if r.len() <= ORDER_FEW {
+        for i in 1..r.len() {
+            let x = r[i]
+            let j = i
+            while j > 0 && x.pre < r[j - 1].pre {
+                r[j] = r[j - 1]
+                j -= 1
+            }
+            if j < i { r[j] = x }
+        }
+        return
+    }
+    order_digits(mut r, varies, mut room)
+}
+
+/// Orders by the bits of `pre` that vary, in passes from the lowest digit to the highest.
+@overflow(wrap)
+priv fn order_digits(mut r: [Rec], varies: u64, mut room: OrderRoom) {
+    let n = r.len()
+    if room.items.len() < n {
+        // Give back what there is before asking for more.
+        room.items = []
+        room.other = []
+        room.items = Vec.filled(n, OrderItem { key: 0, at: 0 })
+        room.other = Vec.filled(n, OrderItem { key: 0, at: 0 })
+    }
+    for i in 0..n { room.items[i] = OrderItem { key: r[i].pre, at: i } }
+    let width: u64 = if n < 1 << 14 { 8 } else { 11 }
+    let left = varies
+    while left != 0 {
+        let shift = left.trailing_zeros()
+        order_pass(room.items.view_of()[0..n], mut room.other.slice_mut(0, n), shift, width)
+        std.mem.swap(mut room.items, mut room.other)
+        left = if shift + width < 64 { left >> shift + width << shift + width } else { 0 }
+    }
+    // Each record is read once, in the new order, and its parts wait in the two lists.
+    for i in 0..n {
+        let item = room.items[i]
+        let x = r[item.at]
+        room.other[i] = OrderItem { key: x.from, at: x.to }
+        room.items[i].at = x.line
+    }
+    for i in 0..n {
+        let a = room.items[i]
+        let b = room.other[i]
+        r[i] = Rec { pre: a.key, from: b.key, to: b.at, line: a.at }
+    }
+}
+
+/// One pass: puts the items in the order of the `width` bits from `shift` on.
+@overflow(wrap)
+priv fn order_pass(items: [OrderItem], mut out: [OrderItem], shift: u64, width: u64) {
+    let next: [u64; 2048] = [0; 2048]
+    let mask: u64 = (1 << width) - 1
+    for x in items { next[x.key >> shift & mask] += 1 }
+    let sum: u64 = 0
+    for k in 0..mask + 1 {
+        let count = next[k]
+        next[k] = sum
+        sum += count
+    }
+    for x in items {
+        let k = x.key >> shift & mask
+        out[next[k]] = x
+        next[k] += 1
+    }
+}

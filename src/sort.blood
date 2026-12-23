@@ -1,0 +1,954 @@
+/// `sort`. All input is held in memory with a record for every line. The records are ordered key by
+/// key: a number that stands for the key first, a full comparison where that can't decide. Lines that
+/// are alike in every key go by their bytes, or keep the order they came in.
+///
+/// Output files, floating point, random order and large inputs go to the original.
+namespace bcore
+
+@derive(Copy, Eq)
+priv enum SortKind { Text, Number, Human, Month, Version }
+
+/// One `-k`, or the whole line. Fields and characters are counted as what to skip, `to_field` as the
+/// last field that belongs to it, with 0 for the end of the line; `to_char` 0 is that field's end.
+@derive(Copy)
+priv struct SortKey {
+    kind: SortKind = .Text
+    kinds: u64 = 0
+    reverse: bool = false
+    fold: bool = false
+    dictionary: bool = false
+    printing: bool = false
+    from_bare: bool = false
+    to_bare: bool = false
+    /// Whether it has options of its own.
+    own: bool = false
+    from_field: u64 = 0
+    from_char: u64 = 0
+    to_field: u64 = 0
+    to_char: u64 = 0
+}
+
+/// Whether some bytes have to be changed or left out before keys can be compared.
+priv fn SortKey.translated(k: SortKey) -> bool { (k.kind == .Text || k.kind == .Version) && (k.fold || k.dictionary || k.printing) }
+
+priv struct SortPlan {
+    /// Empty when whole lines are compared by their bytes alone.
+    keys: Vec<SortKey>
+    sep: Option<u8> = .None
+    eol: u8 = '\n'
+    reverse: bool = false
+    stable: bool = false
+    unique: bool = false
+    check: bool = false
+    merge: bool = false
+    quiet: bool = false
+}
+
+/// Text and records together stay under this, so that the whole process stays under 512 MB.
+priv const SORT_MEMORY: u64 = 500 << 20
+/// The most text from a pipe. Its buffer doubles, and at 256 MB old and new together would be too much.
+priv const SORT_PIPE_MOST: u64 = 240 << 20
+/// From here on the original's threads are faster at comparing text.
+priv const SORT_TEXT_MOST: u64 = 64 << 20
+/// The same where bytes are changed or left out first, as for `-f` and `-d`: short lines fall behind sooner.
+priv const SORT_CHANGED_MOST: u64 = 32 << 20
+/// The `line` of a record that `-u` drops.
+priv const SORT_GONE: u64 = std.u64.MAX
+
+pub fn sort(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let words = c.words.clone()
+    let .Some(args) = parse(words, 1, b"bcCdfhik:mMnrsuVzt:", sort_longs()) else { return false }
+    let .Some(p) = sort_plan(args.hits) else { return false }
+    if known_locale(["LC_ALL\0", "LC_COLLATE\0", "LANG\0"]) is .None { return false }
+    if known_locale(["LC_ALL\0", "LC_CTYPE\0", "LANG\0"]) is .None { return false }
+    if known_locale(["LC_ALL\0", "LC_NUMERIC\0", "LANG\0"]) is .None { return false }
+    if known_locale(["LC_ALL\0", "LC_TIME\0", "LANG\0"]) is .None { return false }
+    if known_locale(["LC_ALL\0", "LC_MESSAGES\0", "LANG\0"]) is .None { return false }
+    let names = args.rest.clone()
+    // `+1` may be an old way to write a key.
+    for n in names { if n.len() > 0 && n.view_of()[0] == '+' { return false } }
+    if names.len() == 0 { names.push(own(b"-")) }
+    c.werr = "write failed: 'standard output'"
+    c.werr_status = 2
+    if p.check { return names.len() == 1 && sort_check(mut c, p, names[0]) }
+    if p.merge {
+        // Past 16 inputs the original merges in rounds, and from a pipe it prints as it reads.
+        if names.len() > 16 { return false }
+        for n in names { if std.bytes.eq(n, b"-") { return false } }
+    }
+    let d = std.bytes.Bytes.new()
+    let ends: Vec<u64> = []
+    if !sort_read(mut c, p, names, mut d, mut ends) { return false }
+    if p.merge {
+        sort_merge(mut c, p, d, ends)
+        return true
+    }
+    let recs = split_lines(d, p.eol)
+    let n = recs.len()
+    if p.keys.len() == 0 { sort_text(mut recs, d, 0, n) } else { sort_level(mut recs, d, p, 0, n, 0) }
+    sort_print(mut c, p, d, recs)
+    true
+}
+
+// The command line.
+
+priv fn sort_longs() -> [Long; 28] {
+    // `!` marks what the original does. It is listed so that a shortened name means the same here.
+    [
+        Long { name: "ignore-leading-blanks", takes: .Nothing, id: 'b' },
+        Long { name: "dictionary-order", takes: .Nothing, id: 'd' },
+        Long { name: "ignore-case", takes: .Nothing, id: 'f' },
+        Long { name: "general-numeric-sort", takes: .Nothing, id: '!' },
+        Long { name: "human-numeric-sort", takes: .Nothing, id: 'h' },
+        Long { name: "ignore-nonprinting", takes: .Nothing, id: 'i' },
+        Long { name: "month-sort", takes: .Nothing, id: 'M' },
+        Long { name: "numeric-sort", takes: .Nothing, id: 'n' },
+        Long { name: "random-sort", takes: .Nothing, id: '!' },
+        Long { name: "random-source", takes: .Value, id: '!' },
+        Long { name: "reverse", takes: .Nothing, id: 'r' },
+        Long { name: "sort", takes: .Value, id: 'S' },
+        Long { name: "version-sort", takes: .Nothing, id: 'V' },
+        Long { name: "batch-size", takes: .Value, id: '!' },
+        Long { name: "buffer-size", takes: .Value, id: '!' },
+        Long { name: "check", takes: .Maybe, id: 'K' },
+        Long { name: "compress-program", takes: .Value, id: '!' },
+        Long { name: "debug", takes: .Nothing, id: '!' },
+        Long { name: "files0-from", takes: .Value, id: '!' },
+        Long { name: "key", takes: .Value, id: 'k' },
+        Long { name: "merge", takes: .Nothing, id: 'm' },
+        Long { name: "output", takes: .Value, id: '!' },
+        Long { name: "stable", takes: .Nothing, id: 's' },
+        Long { name: "field-separator", takes: .Value, id: 't' },
+        Long { name: "temporary-directory", takes: .Value, id: '!' },
+        Long { name: "unique", takes: .Nothing, id: 'u' },
+        Long { name: "zero-terminated", takes: .Nothing, id: 'z' },
+        Long { name: "parallel", takes: .Value, id: 'P' },
+    ]
+}
+
+/// What the options ask for, or `None` for what the original does or refuses.
+priv fn sort_plan(hits: Vec<Hit>) -> Option<SortPlan> {
+    let p = SortPlan { keys: [] }
+    let all = SortKey {}
+    let loud = false
+    for h in hits {
+        let value: std.bytes.Bytes = if h.value is .Some(v) { v.clone() } else { std.bytes.Bytes.new() }
+        let v: [u8] = value.view_of()
+        match h.id {
+            's' => p.stable = true
+            'u' => p.unique = true
+            'z' => p.eol = 0
+            'm' => p.merge = true
+            'c' => loud = true
+            'C' => p.quiet = true
+            'K' => {
+                if h.value is .None || sort_starts("diagnose-first", v) { loud = true } else if sort_starts("quiet", v) || sort_starts("silent", v) { p.quiet = true } else { return .None }
+            }
+            'S' => {
+                let letter: u8 = if sort_starts("numeric", v) { 'n' } else if sort_starts("human-numeric", v) { 'h' } else if sort_starts("month", v) { 'M' } else if sort_starts("version", v) { 'V' } else { return .None }
+                sort_letter(mut all, letter)
+            }
+            'P' => {
+                if v.len() == 0 || v.len() > 9 { return .None }
+                for b in v { if !sort_digit(b) { return .None } }
+                if count_of(v) == .Some(0) { return .None }
+            }
+            't' => {
+                let sep: u8 = if v.len() == 1 { v[0] } else if std.bytes.eq(v, b"\\0") { 0 } else { return .None }
+                if p.sep is .Some(old) && old != sep { return .None }
+                p.sep = .Some(sep)
+            }
+            'k' => {
+                let .Some(k) = sort_key(v) else { return .None }
+                p.keys.push(k)
+            }
+            '!' => return .None
+            _ => {
+                if h.id == 'b' { all.from_bare = true; all.to_bare = true }
+                if !sort_letter(mut all, h.id) { return .None }
+            }
+        }
+    }
+    if loud && p.quiet { return .None }
+    p.check = loud || p.quiet
+    if p.check && p.merge { return .None }
+    p.reverse = all.reverse
+    let whole = p.keys.len() == 0
+    if whole { p.keys.push(all) }
+    for i in 0..p.keys.len() {
+        let k = p.keys[i]
+        if !k.own {
+            let mine = all
+            mine.from_field = k.from_field
+            mine.from_char = k.from_char
+            mine.to_field = k.to_field
+            mine.to_char = k.to_char
+            k = mine
+        }
+        if k.kinds > 1 || (k.kinds == 1 && k.kind != .Version && (k.dictionary || k.printing)) { return .None }
+        p.keys[i] = k
+    }
+    if whole {
+        let k = p.keys[0]
+        if k.kind == .Text && !k.fold && !k.dictionary && !k.printing && !k.from_bare { p.keys.clear() }
+    }
+    .Some(p)
+}
+
+priv fn sort_starts(full: str, v: [u8]) -> bool {
+    let f: [u8] = full
+    v.len() > 0 && std.bytes.starts_with(f, v)
+}
+
+/// Adds an ordering option. `b` depends on where it stands and is the caller's.
+priv fn sort_letter(mut k: SortKey, letter: u8) -> bool {
+    let kind: SortKind = match letter {
+        'b' => { k.own = true; return true }
+        'd' => { k.own = true; k.dictionary = true; return true }
+        'f' => { k.own = true; k.fold = true; return true }
+        'i' => { k.own = true; k.printing = true; return true }
+        'r' => { k.own = true; k.reverse = true; return true }
+        'n' => .Number
+        'h' => .Human
+        'M' => .Month
+        'V' => .Version
+        _ => return false
+    }
+    k.own = true
+    if k.kinds == 0 || k.kind != kind { k.kinds += 1 }
+    k.kind = kind
+    true
+}
+
+/// `F[.C][OPTS][,F[.C][OPTS]]`.
+priv fn sort_key(v: [u8]) -> Option<SortKey> {
+    let k = SortKey {}
+    let at: u64 = 0
+    let .Some(field) = sort_count(v, mut at) else { return .None }
+    if field == 0 { return .None }
+    k.from_field = field - 1
+    if at < v.len() && v[at] == '.' {
+        at += 1
+        let .Some(char) = sort_count(v, mut at) else { return .None }
+        if char == 0 { return .None }
+        k.from_char = char - 1
+    }
+    while at < v.len() && v[at] != ',' {
+        if v[at] == 'b' { k.from_bare = true }
+        if !sort_letter(mut k, v[at]) { return .None }
+        at += 1
+    }
+    if at == v.len() { return .Some(k) }
+    at += 1
+    let .Some(last) = sort_count(v, mut at) else { return .None }
+    if last == 0 { return .None }
+    k.to_field = last
+    if at < v.len() && v[at] == '.' {
+        at += 1
+        let .Some(char) = sort_count(v, mut at) else { return .None }
+        k.to_char = char
+    }
+    while at < v.len() {
+        if v[at] == 'b' { k.to_bare = true }
+        if !sort_letter(mut k, v[at]) { return .None }
+        at += 1
+    }
+    .Some(k)
+}
+
+priv fn sort_count(v: [u8], mut at: u64) -> Option<u64> {
+    let start = at
+    let n: u64 = 0
+    while at < v.len() && sort_digit(v[at]) {
+        if at - start >= 18 { return .None }
+        n = n * 10 + (v[at] - '0').to_u64()
+        at += 1
+    }
+    if at == start { .None } else { .Some(n) }
+}
+
+// Reading.
+
+/// Reads every input into `d`, each ending in a line end. `false` leaves the call to the original,
+/// with standard input as it was. `ends` gets the place in `d` where each input ends.
+priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: std.bytes.Bytes, mut ends: Vec<u64>) -> bool needs { Sys, std.os.Libc } {
+    let most = if p.merge { SORT_TEXT_MOST } else { SORT_MEMORY }
+    for k in p.keys { if k.kind == .Text { most = SORT_TEXT_MOST } }
+    for k in p.keys { if k.translated() { most = SORT_CHANGED_MOST } }
+    let began: Option<u64> = .None
+    let stdin: u64 = 0
+    let size: u64 = 0
+    for n in names {
+        if std.bytes.eq(n, b"-") {
+            stdin += 1
+            began = seek(0, 0, std.os.SEEK_CUR)
+            if began is .Some(at) { if file_info(0) is .Some(i) { if i.regular() && i.size > at { size += i.size - at } } } else if most > SORT_PIPE_MOST { most = SORT_PIPE_MOST }
+        } else {
+            // What can't be read twice can't be handed over later.
+            let .Some(i) = path_info(n) else { return sort_missing(mut c, n) }
+            if !i.regular() { return false }
+            size += i.size
+        }
+    }
+    if stdin > 1 || size >= most { return false }
+    d.reserve(size + names.len() + 64)
+    let had_from: u64 = 0
+    let had_to: u64 = 0
+    let good = true
+    for n in names {
+        let from = d.len()
+        let fd: i32 = 0
+        if !std.bytes.eq(n, b"-") {
+            fd = try { open_read(n)? } catch { std.os.Errno { .. } => -1 }
+            if fd < 0 { good = false; break }
+        } else { c.read_in = true }
+        try {
+            loop {
+                // One byte more than is left, to meet the end without growing.
+                let room = d.cap() - d.len()
+                if fill_more(mut d, fd, if room > 32 { room } else { 1048576 })? == 0 || d.len() >= most { break }
+                continue()
+            }
+        } catch { std.os.Errno { .. } => good = false }
+        c.close(fd)
+        if fd == 0 { had_from = from; had_to = d.len() }
+        if !good || d.len() >= most { good = false; break }
+        if d.len() > from && d.view_of()[d.len() - 1] != p.eol { d.push_byte(p.eol) }
+        ends.push(d.len())
+    }
+    // Sorting needs every record twice, and the keys as they compare can be as long as the text.
+    if good && d.len() > 1 << 20 {
+        let text = d.len()
+        for k in p.keys { if k.translated() { text = d.len() * 2 } }
+        if text + std.bytes.count_byte(d, p.eol) * 64 > SORT_MEMORY { good = false }
+    }
+    if good { return true }
+    if c.read_in { c.give_back(d.view_range(had_from, had_to), began, 2) }
+    false
+}
+
+/// Reports a file that isn't there, which comes before anything is read. `d` stays empty, so nothing
+/// gets printed. A name that may need quotes is left to the original.
+priv fn sort_missing(mut c: Ctx, name: [u8]) -> bool needs { Sys, std.os.Libc } {
+    if name.len() == 0 { return false }
+    for b in name {
+        let up = sort_upper(b)
+        if !(up >= 'A' && up <= 'Z') && !sort_digit(b) && b != '.' && b != '_' && b != '-' && b != '/' { return false }
+    }
+    let code: i32 = try {
+        c.close(open_read(name)?)
+        0
+    } catch { std.os.Errno { code } => code }
+    if code == 0 { return false }
+    let m = own(b"cannot read: ")
+    m.push_bytes(name)
+    c.complain(m, code)
+    c.status = 2
+    true
+}
+
+// Ordering all lines.
+
+/// Orders `recs[lo..hi]`, alike in the first `level` keys, by the others. Lines alike in all of them
+/// may be in any order before the last step, because `line` still tells which came first.
+priv fn sort_level(mut recs: Vec<Rec>, d: [u8], p: SortPlan, lo: u64, hi: u64, level: u64) {
+    if hi - lo < 2 { return }
+    if level == p.keys.len() { sort_last(mut recs, d, p, lo, hi); return }
+    let k = p.keys[level]
+    for i in lo..hi {
+        let r = recs[i]
+        let end = if level == 0 { r.to } else { std.bytes.find_byte(d, r.line, d.len(), p.eol) }
+        let (from, to) = sort_span(d, r.line, end, k, p.sep)
+        recs[i].from = from
+        recs[i].to = to
+    }
+    if k.translated() {
+        // The keys as they compare, one after the other.
+        let size: u64 = 0
+        for i in lo..hi { size += recs[i].to - recs[i].from }
+        let side = std.bytes.Bytes.with_capacity(size)
+        for i in lo..hi {
+            let from = side.len()
+            sort_keep(d[recs[i].from..recs[i].to], k, mut side)
+            recs[i].from = from
+            recs[i].to = side.len()
+        }
+        if k.fold {
+            let len = side.len()
+            let map: Vec<u8> = Vec.with_capacity(256)
+            for b in 0..256 { map.push(sort_upper(b.to_u8())) }
+            ByteMap.new(map).apply(mut side.slice_mut(0, len))
+        }
+        sort_keyed(mut recs, d, side, p, lo, hi, level)
+    } else {
+        sort_keyed(mut recs, d, d, p, lo, hi, level)
+    }
+}
+
+/// The same once `from..to` is each line's key in `t`.
+priv fn sort_keyed(mut recs: Vec<Rec>, d: [u8], t: [u8], p: SortPlan, lo: u64, hi: u64, level: u64) {
+    let k = p.keys[level]
+    if k.kind == .Text {
+        sort_text(mut recs, t, lo, hi)
+        if k.reverse { sort_turn(mut recs, lo, hi) }
+    } else if k.kind == .Version {
+        sort_version_group(mut recs, t, lo, hi, k, 0)
+    } else {
+        let exact = sort_prime(mut recs, t, lo, hi, k)
+        sort_by_pre(mut recs, lo, hi)
+        if exact {
+            let i = lo
+            while i < hi {
+                let j = i + 1
+                while j < hi && recs[j].pre == recs[i].pre { j += 1 }
+                sort_level(mut recs, d, p, i, j, level + 1)
+                i = j
+            }
+            return
+        }
+        let i = lo
+        while i < hi {
+            let j = i + 1
+            while j < hi && recs[j].pre == recs[i].pre { j += 1 }
+            if j - i > 1 { std.slice.sort_by(mut recs.items.slice_mut(i, j)) { (a: Rec, b: Rec) -> Ordering => sort_compare(t[a.from..a.to], t[b.from..b.to], k) } }
+            i = j
+        }
+    }
+    let i = lo
+    while i < hi {
+        let j = i + 1
+        while j < hi && sort_same(t, recs[i], recs[j], k) { j += 1 }
+        sort_level(mut recs, d, p, i, j, level + 1)
+        i = j
+    }
+}
+
+@inline
+priv fn sort_same(t: [u8], a: Rec, b: Rec, k: SortKey) -> bool {
+    if k.kind == .Text { return a.pre == b.pre && a.to - a.from == b.to - b.from && std.bytes.eq(t[a.from..a.to], t[b.from..b.to]) }
+    // Versions are numbered group by group, so theirs say nothing here.
+    (a.pre == b.pre || k.kind == .Version) && sort_compare(t[a.from..a.to], t[b.from..b.to], k) is .Equal
+}
+
+/// Lines that no key tells apart.
+priv fn sort_last(mut recs: Vec<Rec>, d: [u8], p: SortPlan, lo: u64, hi: u64) {
+    if p.unique {
+        let first = SORT_GONE
+        for i in lo..hi {
+            if recs[i].line < first { first = recs[i].line }
+            recs[i].line = SORT_GONE
+        }
+        recs[lo].line = first
+        return
+    }
+    if p.stable {
+        for i in lo..hi { recs[i].pre = recs[i].line }
+        sort_by_pre(mut recs, lo, hi)
+        return
+    }
+    for i in lo..hi {
+        recs[i].from = recs[i].line
+        recs[i].to = std.bytes.find_byte(d, recs[i].line, d.len(), p.eol)
+    }
+    sort_text(mut recs, d, lo, hi)
+    if p.reverse { sort_turn(mut recs, lo, hi) }
+}
+
+priv fn sort_turn(mut recs: Vec<Rec>, lo: u64, hi: u64) {
+    let i = lo
+    let j = hi
+    while i + 1 < j {
+        j -= 1
+        let r = recs[i]
+        recs[i] = recs[j]
+        recs[j] = r
+        i += 1
+    }
+}
+
+priv fn sort_print(mut c: Ctx, p: SortPlan, d: [u8], recs: Vec<Rec>) needs { Sys, std.os.Libc } {
+    let n = recs.len()
+    let whole = p.keys.len() == 0
+    c.out.reserve(if d.len() < OUT_FULL { d.len() } else { OUT_FULL })
+    for i in 0..n {
+        let r = if whole && p.reverse { recs[n - 1 - i] } else { recs[i] }
+        if r.line == SORT_GONE { continue }
+        if whole && p.unique && i > 0 {
+            let b = if p.reverse { recs[n - i] } else { recs[i - 1] }
+            // `sort_text` gives equal lines equal numbers.
+            if b.pre == r.pre && b.to - b.from == r.to - r.from && std.bytes.eq(d[b.from..b.to], d[r.from..r.to]) { continue }
+        }
+        let end = if whole { r.to } else { std.bytes.find_byte(d, r.line, d.len(), p.eol) }
+        c.put(d[r.line..end + 1])
+    }
+}
+
+// Merging.
+
+/// `-m`: always the smallest of the lines that come next, the earlier input's if they are alike.
+/// Inputs that aren't in order come out as the original leaves them, too.
+priv fn sort_merge(mut c: Ctx, p: SortPlan, d: [u8], ends: Vec<u64>) needs { Sys, std.os.Libc } {
+    let next: Vec<Line> = []
+    let start: u64 = 0
+    for e in ends {
+        next.push(sort_next(d, start, e, p.eol))
+        start = e
+    }
+    let last: Option<Line> = .None
+    loop {
+        let best: Option<u64> = .None
+        for i in 0..next.len() {
+            if !next[i].closed { continue }
+            if best is .Some(k) { if !(sort_lines(d[next[i].from..next[i].to], d[next[k].from..next[k].to], p) is .Less) { continue } }
+            best = .Some(i)
+        }
+        let .Some(k) = best else { return }
+        let line = next[k]
+        next[k] = sort_next(d, line.to + 1, ends[k], p.eol)
+        if p.unique {
+            if last is .Some(l) { if sort_lines(d[l.from..l.to], d[line.from..line.to], p) is .Equal { continue() } }
+            last = .Some(line)
+        }
+        c.put(d[line.from..line.to + 1])
+        continue()
+    }
+}
+
+/// The line at `at`, not `closed` when the input ends there.
+priv fn sort_next(d: [u8], at: u64, end: u64, eol: u8) -> Line {
+    if at >= end { return Line { from: at, to: at, closed: false } }
+    Line { from: at, to: std.bytes.find_byte(d, at, end, eol), closed: true }
+}
+
+// Checking.
+
+/// `-c` and `-C`: looks at two lines at a time, so the input may be endless.
+priv fn sort_check(mut c: Ctx, p: SortPlan, name: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    let .Open { fd } = c.open(name, .Bare) else { return false }
+    let r = Reader.new(fd)
+    let count: u64 = 0
+    let failed: i32 = try {
+        loop {
+            let .Some(line) = r.line(mut c, p.eol)? else { break 0 }
+            count += 1
+            if r.kept is .Some(before) {
+                let order = sort_lines(r.buf.view_range(before.from, before.to), r.buf.view_range(line.from, line.to), p)
+                if order is .Greater || (p.unique && order is .Equal) {
+                    c.status = 1
+                    if p.quiet { return true }
+                    let m = name.clone()
+                    m.push_byte(':')
+                    m.push_u64(count)
+                    m.push_str(": disorder: ")
+                    m.push_bytes(r.buf.view_range(line.from, line.to))
+                    c.full_name = true
+                    c.complain_end(m, 0, p.eol)
+                    return true
+                }
+            }
+            r.kept = .Some(line)
+            continue()
+        }
+    } catch { std.os.Errno { code } => code }
+    c.close(fd)
+    if failed == 0 { return true }
+    // Nothing has been taken from the input if the first read fails.
+    if count == 0 && r.buf.len() == 0 { return false }
+    let m = own(b"read failed: ")
+    m.push_bytes(quoted(name, false))
+    c.complain(m, failed)
+    c.status = 2
+    true
+}
+
+/// Two whole lines by every key.
+priv fn sort_lines(a: [u8], b: [u8], p: SortPlan) -> Ordering {
+    for k in p.keys {
+        let (af, at) = sort_span(a, 0, a.len(), k, p.sep)
+        let (bf, bt) = sort_span(b, 0, b.len(), k, p.sep)
+        let order: Ordering = if k.translated() {
+            let x = sort_translate(a[af..at], k)
+            let y = sort_translate(b[bf..bt], k)
+            sort_compare(x, y, k)
+        } else { sort_compare(a[af..at], b[bf..bt], k) }
+        if !(order is .Equal) { return order }
+    }
+    if p.keys.len() > 0 && (p.unique || p.stable) { return .Equal }
+    if p.reverse { std.bytes.cmp(b, a) } else { std.bytes.cmp(a, b) }
+}
+
+// Keys.
+
+@inline
+priv fn sort_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' }
+
+@inline
+priv fn sort_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Where key `k` lies in the line `d[line..end]`.
+@inline
+priv fn sort_span(d: [u8], line: u64, end: u64, k: SortKey, sep: Option<u8>) -> (u64, u64) {
+    let from = sort_fields(d, line, end, k.from_field, sep)
+    if k.from_bare { while from < end && sort_blank(d[from]) { from += 1 } }
+    from = if k.from_char < end - from { from + k.from_char } else { end }
+    if k.to_field == 0 { return (from, end) }
+    let to = sort_fields(d, line, end, k.to_field - 1, sep)
+    if k.to_char > 0 {
+        if k.to_bare { while to < end && sort_blank(d[to]) { to += 1 } }
+        to = if k.to_char < end - to { to + k.to_char } else { end }
+    } else if sep is .Some(s) {
+        to = std.bytes.find_byte(d, to, end, s)
+    } else {
+        while to < end && sort_blank(d[to]) { to += 1 }
+        while to < end && !sort_blank(d[to]) { to += 1 }
+    }
+    (from, if to < from { from } else { to })
+}
+
+/// Skips `n` fields: up to and with a separator each, or blanks and what follows them.
+@inline
+priv fn sort_fields(d: [u8], from: u64, end: u64, n: u64, sep: Option<u8>) -> u64 {
+    let at = from
+    let left = n
+    if sep is .Some(s) {
+        while left > 0 && at < end {
+            at = std.bytes.find_byte(d, at, end, s)
+            if at < end { at += 1 }
+            left -= 1
+        }
+        return at
+    }
+    while left > 0 && at < end {
+        while at < end && sort_blank(d[at]) { at += 1 }
+        while at < end && !sort_blank(d[at]) { at += 1 }
+        left -= 1
+    }
+    at
+}
+
+/// Appends `key` without what `-d` or `-i` ignores.
+priv fn sort_keep(key: [u8], k: SortKey, mut out: std.bytes.Bytes) {
+    if !k.dictionary && !k.printing { out.push_bytes(key); return }
+    for b in key {
+        let up = sort_upper(b)
+        let keep = if k.dictionary { (up >= 'A' && up <= 'Z') || sort_digit(b) || sort_blank(b) } else { b >= 32 && b < 127 }
+        if keep { out.push_byte(b) }
+    }
+}
+
+@inline
+priv fn sort_upper(b: u8) -> u8 { if b >= 'a' && b <= 'z' { b - 32 } else { b } }
+
+/// One key as it compares.
+priv fn sort_translate(key: [u8], k: SortKey) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    sort_keep(key, k, mut out)
+    if k.fold { for i in 0..out.len() { out.set(i, sort_upper(out.byte(i))) } }
+    out
+}
+
+/// Two keys, already translated, with `-r` applied.
+priv fn sort_compare(a: [u8], b: [u8], k: SortKey) -> Ordering {
+    if k.reverse { sort_ascending(b, a, k) } else { sort_ascending(a, b, k) }
+}
+
+priv fn sort_ascending(a: [u8], b: [u8], k: SortKey) -> Ordering {
+    match k.kind {
+        .Text => std.bytes.cmp(a, b)
+        .Number | .Human => sort_numbers(a, b, k)
+        .Month => sort_order(sort_month(a), sort_month(b))
+        .Version => sort_versions(a, b)
+    }
+}
+
+@inline
+priv fn sort_order(a: u64, b: u64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Gives every record a number that orders as its key does. `false` means that different keys can
+/// share a number.
+priv fn sort_prime(mut recs: Vec<Rec>, t: [u8], lo: u64, hi: u64, k: SortKey) -> bool {
+    let flip: u64 = if k.reverse { std.u64.MAX } else { 0 }
+    let exact = true
+    if k.kind == .Month {
+        for i in lo..hi { recs[i].pre = sort_month(t[recs[i].from..recs[i].to]) ^ flip }
+        return true
+    }
+    // Whole numbers as they are take the fewest passes.
+    let whole = true
+    for i in lo..hi {
+        let .Some(v) = sort_whole(t, recs[i].from, recs[i].to, k) else { whole = false; break }
+        recs[i].pre = v ^ flip
+    }
+    if whole { return true }
+    for i in lo..hi {
+        let n = sort_number(t[recs[i].from..recs[i].to], k)
+        recs[i].pre = sort_scaled(t[recs[i].from..recs[i].to], n, mut exact) ^ flip
+    }
+    exact
+}
+
+// Numbers.
+
+/// A number as places in its key: digits without zeros in front, and decimals without zeros behind.
+/// `size` counts its unit, from 1 for K. Zero has no digits, no unit and no sign.
+@derive(Copy)
+priv struct SortNumber { minus: bool, from: u64, to: u64, dot: u64, last: u64, size: u64 }
+
+priv fn SortNumber.zero(n: SortNumber) -> bool { n.from == n.to && n.dot == n.last }
+
+priv fn sort_number(d: [u8], k: SortKey) -> SortNumber {
+    let len = d.len()
+    let i: u64 = 0
+    while i < len && sort_blank(d[i]) { i += 1 }
+    let minus = i < len && d[i] == '-'
+    if minus { i += 1 }
+    while i < len && d[i] == '0' { i += 1 }
+    let from = i
+    while i < len && sort_digit(d[i]) { i += 1 }
+    let to = i
+    let dot = i
+    let last = i
+    if i < len && d[i] == '.' {
+        i += 1
+        dot = i
+        last = i
+        while i < len && sort_digit(d[i]) {
+            i += 1
+            if d[i - 1] != '0' { last = i }
+        }
+    }
+    if from == to && dot == last { return SortNumber { minus: false, from: 0, to: 0, dot: 0, last: 0, size: 0 } }
+    let size: u64 = if k.kind == .Human && i < len { sort_unit(d[i], k.fold) } else { 0 }
+    SortNumber { minus, from, to, dot, last, size }
+}
+
+priv fn sort_unit(b: u8, fold: bool) -> u64 {
+    match if fold { sort_upper(b) } else { b } {
+        'k' | 'K' => 1
+        'M' => 2
+        'G' => 3
+        'T' => 4
+        'P' => 5
+        'E' => 6
+        'Z' => 7
+        'Y' => 8
+        'R' => 9
+        'Q' => 10
+        _ => 0
+    }
+}
+
+priv fn sort_numbers(a: [u8], b: [u8], k: SortKey) -> Ordering {
+    let x = sort_number(a, k)
+    let y = sort_number(b, k)
+    let xs: u64 = if x.zero() { 1 } else if x.minus { 0 } else { 2 }
+    let ys: u64 = if y.zero() { 1 } else if y.minus { 0 } else { 2 }
+    if xs != ys || xs == 1 { return sort_order(xs, ys) }
+    if xs == 0 { sort_sizes(b, y, a, x) } else { sort_sizes(a, x, b, y) }
+}
+
+/// The same without the signs.
+priv fn sort_sizes(a: [u8], x: SortNumber, b: [u8], y: SortNumber) -> Ordering {
+    if x.size != y.size { return sort_order(x.size, y.size) }
+    if x.to - x.from != y.to - y.from { return sort_order(x.to - x.from, y.to - y.from) }
+    let order = std.bytes.cmp(a[x.from..x.to], b[y.from..y.to])
+    if !(order is .Equal) { return order }
+    std.bytes.cmp(a[x.dot..x.last], b[y.dot..y.last])
+}
+
+priv const SORT_ZERO: u64 = 1 << 63
+
+/// The number itself, if it has no decimals and at most 17 digits, under its unit in four bits.
+@inline
+@overflow(wrap)
+priv fn sort_whole(d: [u8], from: u64, to: u64, k: SortKey) -> Option<u64> {
+    let i = from
+    while i < to && sort_blank(d[i]) { i += 1 }
+    let minus = i < to && d[i] == '-'
+    if minus { i += 1 }
+    while i < to && d[i] == '0' { i += 1 }
+    let start = i
+    let v: u64 = 0
+    while i < to && sort_digit(d[i]) {
+        v = v * 10 + (d[i] - '0').to_u64()
+        i += 1
+    }
+    if i - start > 17 { return .None }
+    if i < to {
+        if d[i] == '.' && i + 1 < to { return .None }
+        if k.kind == .Human && v > 0 { v = v | sort_unit(d[i], k.fold) << 59 }
+    }
+    .Some(if minus { SORT_ZERO - v } else { SORT_ZERO + v })
+}
+
+/// Any number: its unit in four bits, how many digits stand before the point in five, and its first
+/// 16 digits.
+@overflow(wrap)
+priv fn sort_scaled(d: [u8], n: SortNumber, mut exact: bool) -> u64 {
+    let digits = n.to - n.from
+    let v: u64 = 0
+    if digits < 31 {
+        let left: u64 = 16
+        for i in n.from..n.to { if left > 0 { v = v * 10 + (d[i] - '0').to_u64(); left -= 1 } else if d[i] != '0' { exact = false } }
+        for i in n.dot..n.last { if left > 0 { v = v * 10 + (d[i] - '0').to_u64(); left -= 1 } else { exact = false; break } }
+        while left > 0 { v *= 10; left -= 1 }
+        v = v | digits << 54
+    } else {
+        exact = false
+        v = 31 << 54
+    }
+    v = v | n.size << 59
+    if n.minus { SORT_ZERO - v } else { SORT_ZERO + v }
+}
+
+/// 1 to 12 for a month's first three letters, 0 for anything else.
+priv fn sort_month(d: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < d.len() && sort_blank(d[i]) { i += 1 }
+    if d.len() - i < 3 { return 0 }
+    let names: [u8] = b"JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC"
+    for m in 0..12 {
+        let same = true
+        for j in 0..3 {
+            if sort_upper(d[i + j]) != names[m * 3 + j] { same = false; break }
+        }
+        if same { return m + 1 }
+    }
+    0
+}
+
+// Versions, after the manual's chapter "Version sort ordering".
+
+/// What comes before everything else: nothing, `.`, `..`, and then names that begin with a dot.
+priv fn sort_version_class(d: [u8]) -> u64 {
+    if d.len() == 0 { return 0 }
+    if d[0] != '.' { return 4 }
+    if d.len() == 1 { return 1 }
+    if d.len() == 2 && d[1] == '.' { 2 } else { 3 }
+}
+
+priv fn sort_versions(a: [u8], b: [u8]) -> Ordering {
+    let class = sort_version_class(a)
+    let other = sort_version_class(b)
+    if class != other || class < 3 { return sort_order(class, other) }
+    let order = sort_version_parts(a[..sort_stem(a)], b[..sort_stem(b)])
+    if order is .Equal { sort_version_parts(a, b) } else { order }
+}
+
+/// Where the suffix starts: the longest run of parts such as `.tar` or `.gz` at the end.
+priv fn sort_stem(d: [u8]) -> u64 {
+    let stem = d.len()
+    let i = d.len()
+    while i > 1 {
+        i -= 1
+        let b = d[i]
+        if b == '.' {
+            if i + 1 == d.len() || sort_digit(d[i + 1]) || d[i + 1] == '.' { break }
+            stem = i
+        } else if !sort_letter_or_tilde(b) && !sort_digit(b) { break }
+    }
+    stem
+}
+
+priv fn sort_letter_or_tilde(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '~' }
+
+/// The rank of the byte at `i` among text: `~`, then the end of the text part, letters, the rest.
+@inline
+priv fn sort_rank(d: [u8], i: u64) -> u64 {
+    if i >= d.len() || sort_digit(d[i]) { return 1 }
+    let b = d[i]
+    if b == '~' { 0 } else if sort_letter_or_tilde(b) { b.to_u64() } else { b.to_u64() + 256 }
+}
+
+/// Text and numbers by turns.
+priv fn sort_version_parts(a: [u8], b: [u8]) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        loop {
+            let x = sort_rank(a, i)
+            let y = sort_rank(b, j)
+            if x != y { return sort_order(x, y) }
+            if x == 1 { break }
+            i += 1
+            j += 1
+            continue()
+        }
+        while i < a.len() && a[i] == '0' { i += 1 }
+        while j < b.len() && b[j] == '0' { j += 1 }
+        let x = i
+        let y = j
+        while i < a.len() && sort_digit(a[i]) { i += 1 }
+        while j < b.len() && sort_digit(b[j]) { j += 1 }
+        if i - x != j - y { return sort_order(i - x, j - y) }
+        let order = std.bytes.cmp(a[x..i], b[y..j])
+        if !(order is .Equal) { return order }
+    }
+    .Equal
+}
+
+/// Sorts `recs[lo..hi]` by version. Names often begin alike, so each group skips what it shares.
+priv fn sort_version_group(mut recs: Vec<Rec>, t: [u8], lo: u64, hi: u64, k: SortKey, round: u64) {
+    if hi - lo < 2 { return }
+    if hi - lo >= 24 && round < 32 {
+        let a = recs[lo]
+        let class = sort_version_class(t[a.from..a.to])
+        let same = sort_stem(t[a.from..a.to])
+        for i in lo + 1..hi {
+            let b: [u8] = t[recs[i].from..recs[i].to]
+            if same == 0 || sort_version_class(b) != class { same = 0; break }
+            let stem = sort_stem(b)
+            same = std.bytes.common_prefix_len(t[a.from..a.from + same], b[..stem])
+        }
+        // A number counts as a whole.
+        while same > 0 && sort_digit(t[a.from + same - 1]) { same -= 1 }
+        let flip: u64 = if k.reverse { std.u64.MAX } else { 0 }
+        for i in lo..hi { recs[i].pre = sort_version_pre(t[recs[i].from..recs[i].to], same) ^ flip }
+        sort_by_pre(mut recs, lo, hi)
+        if recs[lo].pre != recs[hi - 1].pre {
+            let i = lo
+            while i < hi {
+                let j = i + 1
+                while j < hi && recs[j].pre == recs[i].pre { j += 1 }
+                sort_version_group(mut recs, t, i, j, k, round + 1)
+                i = j
+            }
+            return
+        }
+    }
+    std.slice.sort_by(mut recs.items.slice_mut(lo, hi)) { (a: Rec, b: Rec) -> Ordering => sort_compare(t[a.from..a.to], t[b.from..b.to], k) }
+}
+
+/// The class and as much of the text before the suffix as fits, from `skip` on: nine bits for a rank, and for a
+/// number the count of its digits in five and four for each digit.
+@overflow(wrap)
+priv fn sort_version_pre(d: [u8], skip: u64) -> u64 {
+    let v = sort_version_class(d)
+    let room: u64 = 61
+    let stem = d[..sort_stem(d)]
+    let i = skip
+    while v > 2 {
+        let rank = sort_rank(stem, i)
+        if room < 9 { break }
+        v = v << 9 | rank
+        room -= 9
+        if rank != 1 { i += 1; continue }
+        while i < stem.len() && stem[i] == '0' { i += 1 }
+        let from = i
+        while i < stem.len() && sort_digit(stem[i]) { i += 1 }
+        if room < 5 { break }
+        let digits = i - from
+        v = v << 5 | (if digits < 31 { digits } else { 31 })
+        room -= 5
+        if digits > 30 { break }
+        let k = from
+        while k < i && room >= 4 {
+            v = v << 4 | (stem[k] - '0').to_u64()
+            room -= 4
+            k += 1
+        }
+        // A name that ends goes on as empty text and no number, which still come after `~`.
+        if k < i { break }
+    }
+    v << room
+}

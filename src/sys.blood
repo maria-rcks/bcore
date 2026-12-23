@@ -1,0 +1,220 @@
+/// The calls to the C library, and helpers around them.
+namespace bcore
+
+/// Linux's numbers for the errors that several tools treat in a way of their own.
+pub const ENOENT: i32 = 2
+pub const ENOTDIR: i32 = 20
+pub const ELOOP: i32 = 40
+
+pub const O_RDONLY: i32 = 0
+
+/// C's `struct tm`: the nine numbers from seconds to daylight saving, the offset from UTC, and the zone's name.
+@repr(C) @derive(Copy)
+pub struct Tm { f: [i32; 9], pad: i32, offset: i64, zone: u64 }
+
+/// `sigset_t`, with signal 1 in the lowest bit.
+@repr(C) @derive(Copy)
+pub struct SigSet { bits: [u64; 16] }
+
+@target(os: "linux", os: "macos")
+pub shareable extern service Sys {
+    fn sys_write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn sys_open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    fn sys_close(fd: i32) -> i32 = "close";
+    fn sys_lseek(fd: i32, off: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
+    fn sys_stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat";
+    fn sys_fd_flags(fd: i32, op: i32) -> i32 = "fcntl";
+    fn sys_access(@ptr path: [u8], mode: i32) -> i32 = "access";
+    fn sys_access_at(dir: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat";
+    fn sys_readlink(@ptr path: [u8], mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlink";
+    fn sys_getcwd(mut buf: [u8]) -> u64 = "getcwd";
+    fn sys_nanosleep(want: std.os.Timespec, mut left: std.os.Timespec) -> i32 = "nanosleep";
+    fn sys_execve(@ptr path: [u8], @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "execve";
+    fn sys_chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir";
+    fn sys_nice(by: i32) -> i32 = "nice";
+    fn sys_setpgid(pid: i32, group: i32) -> i32 = "setpgid";
+    fn sys_signal(sig: i32, handler: u64) -> u64 = "signal";
+    fn sys_sigprocmask(how: i32, set: SigSet, mut old: SigSet) -> i32 = "sigprocmask";
+    @target(os: "linux") fn sys_sigtimedwait(set: SigSet, info: u64, limit: std.os.Timespec) -> i32 = "sigtimedwait";
+    @target(os: "linux") fn sys_prctl(op: i32, ...a: u64, b: u64, d: u64, e: u64) -> i32 = "prctl";
+    fn sys_raise(sig: i32) -> i32 = "raise";
+    fn sys_kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn sys_waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
+    fn sys_clock(id: i32, mut t: std.os.Timespec) -> i32 = "clock_gettime";
+    fn sys_statat(dir: i32, @ptr path: [u8], mut st: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
+    fn sys_umask(mask: u32) -> u32 = "umask";
+    fn sys_mkdir(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdir";
+    fn sys_utimens(dir: i32, @ptr path: [u8], times: u64, flags: i32) -> i32 fails { std.os.Errno } = "utimensat";
+    @target(os: "linux") fn sys_getrandom(mut buf: [u8], flags: u32) -> i64 = "getrandom";
+    fn sys_symlink(@ptr text: [u8], @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlink";
+    fn sys_linkat(a: i32, @ptr from: [u8], b: i32, @ptr to: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat";
+    fn sys_chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    fn sys_ioctl(fd: i32, op: u64, ...arg: u64) -> i32 = "ioctl";
+    @target(os: "linux") fn sys_copy_range(from: i32, a: u64, to: i32, b: u64, n: u64, flags: u32) -> i64 fails { std.os.Errno } = "copy_file_range";
+    @target(os: "linux") fn sys_renameat2(nr: i64, ...a: i64, from: u64, b: i64, to: u64, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+    fn sys_rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
+    fn sys_access_at_quiet(dir: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 = "faccessat";
+    fn sys_unlinkat(dir: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat";
+    fn sys_openat(dir: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
+    @target(os: "linux") fn sys_getdents(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "getdents";
+    fn sys_poll(@ptr fds: [u64], n: u64, wait: i32) -> i32 = "poll";
+    fn sys_isatty(fd: i32) -> i32 = "isatty";
+    fn sys_unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
+    fn sys_dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn sys_putenv(@ptr text: [u8]) -> i32 = "putenv";
+    fn sys_localtime(@ptr t: [i64], mut tm: Tm) -> u64 = "localtime_r";
+    fn sys_spawnattr_init(@ptr mut attr: [u8]) -> i32 = "posix_spawnattr_init";
+    fn sys_spawnattr_setflags(@ptr mut attr: [u8], flags: i16) -> i32 = "posix_spawnattr_setflags";
+    fn sys_spawnattr_setsigdefault(@ptr mut attr: [u8], set: SigSet) -> i32 = "posix_spawnattr_setsigdefault";
+    fn sys_spawnattr_setsigmask(@ptr mut attr: [u8], set: SigSet) -> i32 = "posix_spawnattr_setsigmask";
+    fn sys_spawn(mut pid: i32, @ptr path: [u8], actions: u64, @ptr attr: [u8], @ptr argv: [u64], @ptr envp: [u64]) -> i32 = "posix_spawn";
+    fn sys_execv(@ptr path: [u8], @ptr argv: [u64]) -> i32 fails { std.os.Errno } = "execv";
+    fn sys_exit(code: i32) = "_exit";
+
+    // What only the helpers below need. `memmove` answers where it wrote, which is how an address is had, and
+    // it reads from an address that C gave.
+    fn sys_address(@ptr d: [u8], from: u64, n: u64) -> u64 = "memmove";
+    fn sys_fetch(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memmove";
+    fn sys_strlen(at: u64) -> u64 = "strlen";
+    fn sys_getenv(@ptr name: [u8]) -> u64 = "getenv";
+    fn sys_poll_back(@ptr mut fds: [u64], n: u64, wait: i32) -> i32 = "poll";
+    @target(os: "linux") fn sys_auxval(kind: u64) -> u64 = "getauxval";
+}
+
+/// Writes all of `data`, however many calls that takes.
+pub fn write_all(fd: i32, data: [u8]) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let at: u64 = 0
+    write_on(fd, data, mut at)?
+}
+
+/// Writes `data` from `at` on. Where it fails, `at` says how far it came.
+pub fn write_on(fd: i32, data: [u8], mut at: u64) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    while at < data.len() {
+        let n: i64 = try { Sys.sys_write(fd, data[at..])? } catch {
+            std.os.Errno { code } if code == std.os.EINTR => continue
+            _ => ?
+        }
+        // Nothing written and no error: whatever takes the bytes has no room, and asking again won't help.
+        if n == 0 { fail std.os.Errno { code: std.os.ENOSPC } }
+        at += n.to_u64()
+    }
+}
+
+// Text for C, and from it.
+
+/// `path` with a NUL at its end.
+pub fn cpath(path: [u8]) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.with_capacity(path.len() + 1)
+    p.push_bytes(path)
+    p.push_byte(0)
+    p
+}
+
+/// A copy of the C string at an address that C gave, empty for address 0.
+pub fn text_at(at: u64) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    if at == 0 { return std.bytes.Bytes.new() }
+    let n = Sys.sys_strlen(at)
+    let text = std.bytes.Bytes.zeroed(n)
+    if n > 0 { let _ = Sys.sys_fetch(mut text.slice_mut(0, n), at, n) }
+    text
+}
+
+/// The value of a variable, any bytes. `name` ends in a NUL. One that is set to nothing isn't `None`.
+pub fn env_get(name: [u8]) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let at = Sys.sys_getenv(name)
+    if at == 0 { .None } else { .Some(text_at(at)) }
+}
+
+/// Words as C wants them: `at` has the address of each and a 0 after the last. Blood can't see that C still
+/// looks there, so whoever passes an address on calls `alive` afterwards, which keeps the text until then.
+pub struct CWords {
+    at: Vec<u64>
+    priv text: std.bytes.Bytes
+}
+
+/// The words from the index `from` on. They lie one after the other in a single block.
+pub fn CWords.new(words: Vec<std.bytes.Bytes>, from: u64) -> CWords needs { Sys, std.os.Libc } {
+    let size: u64 = 1
+    for i in from..words.len() { size += words[i].len() + 1 }
+    let text = std.bytes.Bytes.with_capacity(size)
+    // One byte in front, so that there is a block to ask about even without a word.
+    text.push_byte(0)
+    for i in from..words.len() {
+        text.push_bytes(words[i])
+        text.push_byte(0)
+    }
+    let next = Sys.sys_address(text.view_of(), 0, 0) + 1
+    let at: Vec<u64> = Vec.with_capacity(words.len() + 1)
+    for i in from..words.len() {
+        at.push(next)
+        next += words[i].len() + 1
+    }
+    at.push(0)
+    CWords { at, text }
+}
+
+/// Always true. The last use of the words, and so the end of their promise to stay in place.
+@inline(never)
+pub fn CWords.alive(w: CWords) -> bool { w.text.len().black_box() > 0 }
+
+// Files.
+
+/// Opens a file for reading. `path` has no NUL. The original doesn't inherit it.
+pub fn open_read(path: [u8]) -> i32 needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    // Unlike musl's `open`, its `openat` needs no second call for this flag.
+    Sys.sys_openat(std.os.AT_FDCWD, cpath(path), O_RDONLY | (if std.os.linux() { O_CLOEXEC } else { 0x100_0000 }), 0)?
+}
+
+/// One read of at most `max` bytes that replaces what `b` held. Answers how many came, 0 at the end.
+pub fn fill(mut b: std.bytes.Bytes, fd: i32, max: u64) -> u64 needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    b.clear()
+    fill_more(mut b, fd, max)?
+}
+
+/// One read of at most `max` bytes behind what `b` holds. A signal doesn't end it.
+pub fn fill_more(mut b: std.bytes.Bytes, fd: i32, max: u64) -> u64 needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let file = std.os.from_raw(fd)
+    // The descriptor stays the caller's, whatever comes of this.
+    defer { let _ = std.os.into_raw(move file) }
+    b.read_from_fd_upto(file, max)?
+}
+
+/// Moves the read position and answers it, or `None` where that can't be.
+pub fn seek(fd: i32, off: i64, whence: i32) -> Option<u64> needs { Sys, std.os.Libc } {
+    try { .Some(Sys.sys_lseek(fd, off, whence)?.to_u64()) } catch { std.os.Errno { .. } => .None }
+}
+
+/// What is known of a file. `block` is the size to read and write in, and `full` says that it has no holes.
+@derive(Copy)
+pub struct Info { mode: u32, size: u64, block: u64, dev: u64, ino: u64, full: bool }
+
+/// Whether it is a regular file.
+pub fn Info.regular(i: Info) -> bool { i.mode & 0xf000 == 0x8000 }
+
+/// Of an open file.
+pub fn file_info(fd: i32) -> Option<Info> needs { Sys, std.os.Libc } {
+    let st = std.sys.zero_stat()
+    try { let _ = std.os.Libc.fstat(fd, mut st)?; .Some(info_of(st)) } catch { std.os.Errno { .. } => .None }
+}
+
+/// Of what a path leads to, links followed.
+pub fn path_info(path: [u8]) -> Option<Info> needs { Sys, std.os.Libc } {
+    let st = std.sys.zero_stat()
+    try { let _ = Sys.sys_stat(cpath(path), mut st)?; .Some(info_of(st)) } catch { std.os.Errno { .. } => .None }
+}
+
+/// The same from what `stat` filled in. The fields are read by their places in C's structure, on Linux those of
+/// x86-64: the library's own functions ask the system for the processor first, which is one more call.
+pub fn info_of(st: std.sys.CStat) -> Info {
+    let w = st.words
+    let (mode, size, block, blocks) = if std.os.linux() { (w[3] & 0xffff_ffff, w[6], w[7], w[8]) } else { (w[0] >> 32 & 0xffff, w[12], w[14] & 0xffff_ffff, w[13]) }
+    Info {
+        mode: mode.to_u32()
+        size: if size > 0 { size.to_u64() } else { 0 }
+        block: if block <= 0 || block > 1 << 30 { 4096 } else { block.to_u64() }
+        dev: if std.os.linux() { w[0].to_u64() } else { w[0].to_u64() & 0xffff_ffff }
+        ino: w[1].to_u64()
+        // Counted in 512 bytes whatever `block` is.
+        full: blocks >= size / 512 + (if size % 512 > 0 { 1 } else { 0 })
+    }
+}

@@ -1,0 +1,294 @@
+# Calls bcore answers itself, one a line. native.py runs each beside the original.
+# Files for the reading tools: f1 f2 f3 nums sums good b64 lines empty "we ird" it's é dir lnk loop dead deep up scr
+head f1
+head -n 5 f1 f2
+head -5 lines
+head -n5 lines
+head -3c lines
+head -c 100 lines
+head -c 1K lines
+head -n -5 lines
+head -c -100 lines
+head -qn 2 f1 lines
+head -v -n 1 lines
+head -z -n 2 f1
+head --lines=7
+head lines missing f1
+tail f1
+tail -n 5 f1 f2
+tail -5 lines
+tail +5 lines
+tail -n +20 lines
+tail -c 100 lines
+tail -c +100 lines
+tail -5c lines
+tail -qn 2 f1 lines
+tail -v lines
+tail -z -n 2 f1
+tail -n 3
+tail -n 0 lines
+tail lines missing f1
+cat f1
+cat f1 f2 - f3
+cat -n lines
+cat -b lines
+cat -s f1
+cat -A f1
+cat -e f1
+cat -t f1
+cat -v f2
+cat -E lines
+cat -T lines
+cat -ns f1 f2
+cat -u lines
+cat lines missing f1
+cat
+nl lines
+nl -ba lines
+nl -ba -w3 -s: lines
+nl -ba -nrz lines
+nl -ba -nln -v10 -i5 lines
+nl -ha -fa -p f1
+nl -ba -l2 f1
+nl -d xy f1
+nl lines f1
+cut -c1-10 lines
+cut -b 3- lines
+cut -d: -f2 lines
+cut -d ' ' -f1,3- lines
+cut -f2 lines
+cut -s -f2 lines
+cut -f1 --complement lines
+cut -d ' ' -f1,3 --output-delimiter=, lines
+cut -c1-3,5-7 --output-delimiter=_ lines
+cut -zf1 f1
+cut -c-5
+cut -c1 lines missing f1
+wc lines
+wc -l lines
+wc -w f1
+wc -c lines
+wc -m f1
+wc f1 f2 f3
+wc -lc lines
+wc -l
+wc
+wc lines missing f1
+LC_ALL=C wc -m f1
+uniq lines
+uniq -c f1
+uniq -d f1
+uniq -u f1
+uniq -D f1
+uniq -i f1
+uniq -z f1
+uniq -f1 lines
+uniq -s2 lines
+uniq --all-repeated=separate f1
+uniq --group f1
+uniq --group=both f1
+LC_ALL=C uniq -w3 f1
+uniq -c
+tr a-z A-Z
+tr -d o
+tr -d '0-9\n'
+tr -s ' '
+tr -s ' ' '\n'
+tr -cd '[:alnum:]'
+tr -c '[:alnum:]' '\n'
+tr -cs a-z '\n'
+tr '[:upper:]' '[:lower:]'
+tr '\t' ' '
+tr -d '[:space:]'
+tr -ds a ' '
+tr -t abc xy
+tr '\060' x
+sort lines
+sort f1 f2
+sort -r f1
+sort -u f1
+sort -n nums
+sort -rn nums
+sort -h nums
+sort -hr nums
+sort -V nums
+sort -M nums
+sort -f nums
+sort -d nums
+sort -i nums
+sort -b nums
+sort -z f1
+sort -s -k2 lines
+sort -k2 lines
+sort -k2,2n -k1,1r lines
+sort -k2.2,2.4 lines
+sort -k1.2b lines
+sort -t: -k2,2 lines
+sort -t ' ' -k1,1n lines
+sort -nu nums
+sort -c lines
+sort -C lines
+sort --sort=numeric nums
+sort --parallel=2 lines
+sort
+sort -k2,2V -k1n lines
+basename /a/b.c
+basename /a/b.c .c
+basename -a /a/b /c/d/
+basename -s .c /a/b.c x.c
+basename -z /a/b
+basename /
+basename //a//
+dirname /a/b
+dirname a
+dirname a/b/ /x //y//z
+dirname -z /a/b
+readlink lnk
+readlink -f lnk
+readlink -f missing
+readlink -e lnk deep
+readlink -m gone/x/../y
+readlink -n lnk
+readlink -z lnk deep
+readlink -f deep/.. up
+readlink lnk f1
+realpath f1
+realpath .
+realpath -e lnk
+realpath -m gone/x
+realpath -z f1 lnk
+realpath -q f1 gone/x
+base64 f1
+base64 -w0 f1
+base64 -w 20 lines
+base64
+base64 -d good
+base64 -d b64
+seq 10
+seq 3 12
+seq 10 -3 1
+seq 1 2 9
+seq -w 8 11
+seq -s, 5
+seq -s ' ' 1 5
+seq -5 5
+seq 5 1
+seq 95 1205
+env true
+env A=1 sh -c 'echo $A'
+env -i A=1 /usr/bin/printenv
+env -u PATH A=2 /bin/sh -c 'echo $A$PATH'
+env - B=2 printenv B
+env
+env -0
+env -C dir pwd
+env nosuch
+env A=1 sh -c 'exit 3'
+env ./scr x
+timeout 5 true
+timeout 5 sh -c 'exit 3'
+timeout 0.1 sleep 3
+timeout -s KILL 0.1 sleep 3
+timeout -k 0.1 0.1 sh -c "trap '' TERM; sleep 1; sleep 1"
+timeout --preserve-status 0.1 sleep 3
+timeout --foreground 5 echo a
+timeout 5 nosuch
+timeout 5 ./dir
+timeout 0 echo a
+timeout 1m sh -c 'kill -9 $$'
+nice echo a
+nice -n 5 sh -c 'ps -o ni= -p $$'
+nice -n5 true
+nice --adjustment=3 false
+nice nosuch
+sleep 0
+sleep 0.01
+sleep 0.01s 0.01
+sleep 0m
+date -d @0
+date -ud @1700000000
+date -u -d @1700000000 +%Y-%m-%dT%H:%M:%SZ
+date -d @1700000000 +%s
+date -r f1 +%Y
+date -R -d @0
+date -Iseconds -d @1700000000
+date -I -d @1700000000
+date --rfc-3339=seconds -d @1700000000
+date -ud @1700000000 '+%a %A %b %B %c %C %d %D %e %F %g %G %h %H %I %j %k %l %m %M %p %P %q %r %R %S %T %u %U %V %w %W %x %X %y %Z %z %:z %::z %%'
+date -ud @1700000000 '+%-d %_H %-m %-j %N %3N'
+TZ=America/New_York date -d @1700000000
+TZ=Asia/Kolkata date -d @0 +%z
+md5sum f1
+sha1sum f1 f2
+sha256sum f1
+sha256sum -b f1
+sha256sum --tag f1
+sha256sum -z f1
+sha256sum
+sha384sum f1
+sha512sum f1
+b2sum f1
+sha256sum 'we ird' "it's"
+sha256sum lines missing f1
+sha256sum -c good
+sha256sum --quiet -c good
+sha256sum --status -c good
+shasum f1
+shasum -a 256 f1 f2
+shasum -a512 f1
+shasum -a 256 -c good
+shasum -b f1
+# Files for the commands that change files: a b big empty x ro "sp ace" dir full other link dlink hard dead new names
+mkdir new
+mkdir -p new/x/y
+mkdir -p dir dir/sub
+mkdir -p new/x other/q/r/
+touch new
+touch a b
+touch -c a gone
+mktemp
+mktemp -d
+mktemp ./tXXXXXX
+mktemp -d ./tXXXX.d
+tee new
+tee new b
+tee -a b
+tee
+ln -s a new
+ln a new
+ln -sf b link
+ln -sfn b link
+ln -sfn other dlink
+ln -s gone/x new
+chmod +x a
+chmod 755 a b
+chmod u+x a
+chmod u=rwx,go=rx a
+chmod go-r a
+chmod a+rwx a
+chmod 600 a link
+cp a new
+cp a b
+cp big new
+cp a other
+cp a b big other/
+cp -f a b
+cp x new
+cp bits new
+cp link new
+cp 'sp ace' new
+mv a new
+mv a b
+mv -f a b
+mv a b other
+mv dir other
+mv big full
+mv dir new
+mv link new
+rm a
+rm -f a b gone
+rm -r dir
+rm -rf dir full gone
+rm -rf dlink
+rm -f
+rm link

@@ -1,0 +1,257 @@
+/// `uniq`: groups of neighbouring lines that are alike. An output file, `-N`, `+N` and, in UTF-8, `-w`
+/// go to the original.
+namespace bcore
+
+/// Which lines come out, and what stands around a group of them.
+@derive(Copy, Eq)
+priv enum UniqGap { Never, Before, Between, After, Around }
+
+@derive(Copy)
+priv struct Uniq {
+    count: bool = false
+    /// Print groups of one line, and of more.
+    single: bool = true
+    many: bool = true
+    /// Print every line of a group: only of those with more than one, or of all.
+    all: bool = false
+    grouped: bool = false
+    gap: UniqGap = .Never
+    fold: bool = false
+    eol: u8 = '\n'
+    fields: u64 = 0
+    chars: u64 = 0
+    most: u64 = std.u64.MAX
+    wide: bool = false
+}
+
+pub fn uniq(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs: [Long; 10] = [
+        Long { name: "count", takes: .Nothing, id: 'c' }, Long { name: "repeated", takes: .Nothing, id: 'd' },
+        Long { name: "all-repeated", takes: .Maybe, id: 'D' }, Long { name: "group", takes: .Maybe, id: 'g' },
+        Long { name: "unique", takes: .Nothing, id: 'u' }, Long { name: "ignore-case", takes: .Nothing, id: 'i' },
+        Long { name: "zero-terminated", takes: .Nothing, id: 'z' }, Long { name: "skip-fields", takes: .Value, id: 'f' },
+        Long { name: "skip-chars", takes: .Value, id: 's' }, Long { name: "check-chars", takes: .Value, id: 'w' },
+    ]
+    let .Some(p) = parse(c.words, 1, b"cdDuizf:s:w:", longs) else { return false }
+    // Which lines count as alike can also depend on the order a locale sorts in.
+    let .Some(wide) = utf8_locale() else { return false }
+    if known_locale(["LC_ALL\0", "LC_COLLATE\0", "LANG\0"]) is .None { return false }
+    let u = Uniq { wide }
+    for h in p.hits {
+        match h.id {
+            'c' => { u.count = true }
+            'd' => { u.single = false }
+            'u' => { u.many = false }
+            'i' => { u.fold = true }
+            'z' => { u.eol = 0 }
+            'D' | 'g' => {
+                let group = h.id == 'g'
+                if group { u.grouped = true } else { u.all = true }
+                u.gap = if group { .Between } else { .Never }
+                if h.value is .Some(v) {
+                    let .Some(gap) = uniq_gap(v, group) else { return false }
+                    u.gap = gap
+                }
+            }
+            _ => {
+                let .Some(v) = h.value else { return false }
+                for b in v.view_of() { if b < '0' || b > '9' { return false } }
+                let .Some(n) = count_of(v) else { return false }
+                if h.id == 'f' { u.fields = n } else if h.id == 's' { u.chars = n } else { u.most = n; if wide { return false } }
+            }
+        }
+    }
+    if u.grouped && (u.count || u.all || !u.single || !u.many) { return false }
+    if u.all && u.count { return false }
+    if p.rest.len() > 1 { return false }
+    if p.rest.len() == 0 { p.rest.push(own(b"-")) }
+    let name = p.rest[0].clone()
+    // `+N` is an old way to write `-s N`.
+    if name.len() > 1 && name.view_of()[0] == '+' { return false }
+    let .Open(fd) = c.open(name, .Bare) else { return false }
+    let r = Reader.new(fd)
+    let failed: i32 = try {
+        if u.grouped || u.all { uniq_groups(mut c, mut r, u)? } else { uniq_firsts(mut c, mut r, u)? }
+        0
+    } catch { std.os.Errno { code } => code }
+    if failed != 0 {
+        let m = own(b"error reading ")
+        m.push_bytes(quoted(name, true))
+        c.die(m, failed)
+    }
+    true
+}
+
+/// How `--all-repeated` or `--group` sets groups apart. A word may be shortened, and all of them
+/// begin with different letters.
+priv fn uniq_gap(word: [u8], group: bool) -> Option<UniqGap> {
+    if word.len() == 0 { return .None }
+    if uniq_short(word, "separate") { return .Some(.Between) }
+    if uniq_short(word, "prepend") { return .Some(.Before) }
+    if !group && uniq_short(word, "none") { return .Some(.Never) }
+    if group && uniq_short(word, "append") { return .Some(.After) }
+    if group && uniq_short(word, "both") { return .Some(.Around) }
+    .None
+}
+
+priv fn uniq_short(word: [u8], full: str) -> bool {
+    let f: [u8] = full
+    std.bytes.starts_with(f, word)
+}
+
+/// One line for each group: its first.
+priv fn uniq_firsts(mut c: Ctx, mut r: Reader, u: Uniq) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let .Some(first) = r.line(mut c, u.eol)? else { return }
+    r.kept = .Some(first)
+    let plain = !u.count && u.single && u.many
+    // How far into the kept line its key begins, and how long it is.
+    let (skip, size) = uniq_key(r.buf.view_of()[first.from..first.to], u)
+    let n: u64 = 1
+    if plain { uniq_put(mut c, r.buf, first, u.eol) }
+    loop {
+        let next = r.line(mut c, u.eol)?
+        let .Some(old) = r.kept else { break }
+        let .Some(line) = next else {
+            if !plain { uniq_first(mut c, r.buf, old, n, u) }
+            break
+        }
+        let d: [u8] = r.buf.view_of()
+        let (from, len) = uniq_key(d[line.from..line.to], u)
+        let a = d[old.from + skip..old.from + skip + size]
+        let b = d[line.from + from..line.from + from + len]
+        if uniq_same(a, b, u.fold) {
+            n += 1
+            continue()
+        }
+        if plain { uniq_put(mut c, r.buf, line, u.eol) } else { uniq_first(mut c, r.buf, old, n, u) }
+        r.kept = .Some(line)
+        skip = from
+        size = len
+        n = 1
+        continue()
+    }
+}
+
+/// Every line of the groups that are wanted.
+priv fn uniq_groups(mut c: Ctx, mut r: Reader, u: Uniq) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let .Some(first) = r.line(mut c, u.eol)? else { return }
+    // Here the kept line is the one before, not the first of its group.
+    r.kept = .Some(first)
+    let (skip, size) = uniq_key(r.buf.view_of()[first.from..first.to], u)
+    let more = false
+    let any = false
+    if u.grouped {
+        if u.gap == .Before || u.gap == .Around { c.out.push_byte(u.eol) }
+        uniq_put(mut c, r.buf, first, u.eol)
+    }
+    loop {
+        let next = r.line(mut c, u.eol)?
+        let .Some(old) = r.kept else { break }
+        let .Some(line) = next else {
+            if u.grouped {
+                if u.gap == .After || u.gap == .Around { c.out.push_byte(u.eol) }
+            } else if more && u.many {
+                uniq_put(mut c, r.buf, old, u.eol)
+            }
+            break
+        }
+        let d: [u8] = r.buf.view_of()
+        let (from, len) = uniq_key(d[line.from..line.to], u)
+        let same = uniq_same(d[old.from + skip..old.from + skip + size], d[line.from + from..line.from + from + len], u.fold)
+        if u.grouped {
+            if !same { c.out.push_byte(u.eol) }
+            uniq_put(mut c, r.buf, line, u.eol)
+        } else if same {
+            if !more && (u.gap == .Before || (u.gap == .Between && any)) { c.out.push_byte(u.eol) }
+            uniq_put(mut c, r.buf, old, u.eol)
+            more = true
+            any = true
+        } else {
+            // With `-u`, the last line of a group stays out.
+            if more && u.many { uniq_put(mut c, r.buf, old, u.eol) }
+            more = false
+        }
+        r.kept = .Some(line)
+        skip = from
+        size = len
+        continue()
+    }
+}
+
+@inline
+priv fn uniq_put(mut c: Ctx, buf: std.bytes.Bytes, l: Line, eol: u8) needs { Sys, std.os.Libc } {
+    c.put(buf.view_range(l.from, l.to))
+    c.out.push_byte(eol)
+}
+
+/// The first line of a group of `n`, if groups of that size are wanted.
+priv fn uniq_first(mut c: Ctx, buf: std.bytes.Bytes, l: Line, n: u64, u: Uniq) needs { Sys, std.os.Libc } {
+    if if n > 1 { !u.many } else { !u.single } { return }
+    if u.count {
+        if n < 10 { c.out.push_str("      ") } else { for _k in std.text.decimal_len(n)..7 { c.out.push_byte(' ') } }
+        if n < 10 { c.out.push_byte('0' + n.to_u8()) } else { c.out.push_u64(n) }
+        c.out.push_byte(' ')
+    }
+    uniq_put(mut c, buf, l, u.eol)
+}
+
+/// The part of a line that is compared: where it begins, and how long it is.
+@inline
+priv fn uniq_key(d: [u8], u: Uniq) -> (u64, u64) {
+    if u.fields == 0 && u.chars == 0 && u.most == std.u64.MAX { return (0, d.len()) }
+    uniq_part(d, u)
+}
+
+priv fn uniq_part(d: [u8], u: Uniq) -> (u64, u64) {
+    let at: u64 = 0
+    let k: u64 = 0
+    while k < u.fields && at < d.len() {
+        while at < d.len() {
+            let n = uniq_blank(d, at, u.wide)
+            if n == 0 { break }
+            at += n
+        }
+        while at < d.len() && uniq_blank(d, at, u.wide) == 0 { at += 1 }
+        k += 1
+    }
+    k = 0
+    while k < u.chars && at < d.len() {
+        let n: u64 = if u.wide && d[at] >= 0x80 { wc_char(d, at) } else { 1 }
+        // A byte that belongs to no character counts as one.
+        at += if n == 0 { 1 } else { n }
+        k += 1
+    }
+    let len = d.len() - at
+    (at, if u.most < len { u.most } else { len })
+}
+
+/// How many bytes the blank at `at` has, or 0. In UTF-8 the wider blanks count, except U+2007 and
+/// U+202F, which don't break.
+@inline
+priv fn uniq_blank(d: [u8], at: u64, wide: bool) -> u64 {
+    let b = d[at]
+    if b == ' ' || b == '\t' || b == '\n' { return 1 }
+    if !wide || b < 0xe1 || b > 0xe3 || d.len() - at < 3 { return 0 }
+    let x = d[at + 1]
+    let y = d[at + 2]
+    let hit = match b {
+        0xe1 => x == 0x9a && y == 0x80
+        0xe2 => (x == 0x80 && y >= 0x80 && y <= 0x8a && y != 0x87) || (x == 0x81 && y == 0x9f)
+        _ => x == 0x80 && y == 0x80
+    }
+    if hit { 3 } else { 0 }
+}
+
+priv fn uniq_same(a: [u8], b: [u8], fold: bool) -> bool {
+    if a.len() != b.len() { return false }
+    if std.bytes.eq(a, b) { return true }
+    if !fold { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x == y { continue }
+        let low = x | 32
+        if low != y | 32 || low < 'a' || low > 'z' { return false }
+    }
+    true
+}

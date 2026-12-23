@@ -1,0 +1,189 @@
+/// `seq` for whole numbers. Fractions, exponents and formats go to the original.
+namespace bcore
+
+/// A whole number as given, and the width it asks `-w` for. A plus sign takes no room, a minus sign does.
+@derive(Copy)
+priv struct SeqNumber { v: i64, width: u64 }
+
+pub fn seq(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs: Vec<Long> = [Long { name: "equal-width", takes: .Nothing, id: 'w' }, Long { name: "format", takes: .Value, id: 'f' }, Long { name: "separator", takes: .Value, id: 's' }]
+    let even = false
+    let sep = own(b"\n")
+    let i: u64 = 1
+    // `-5` is a number, so the options are read one by one until the first word that is none.
+    while i < c.words.len() {
+        let w: [u8] = c.words[i]
+        if w.len() < 2 || w[0] != '-' || w[1] == '.' || (w[1] >= '0' && w[1] <= '9') { break }
+        if w.len() == 2 && w[1] == '-' { i += 1; break }
+        let used: u64 = 1
+        let one = parse(c.words.slice(i, i + 1), 0, b"+wf:s:", longs)
+        if one is .None && i + 1 < c.words.len() {
+            used = 2
+            one = parse(c.words.slice(i, i + 2), 0, b"+wf:s:", longs)
+        }
+        let .Some(p) = one else { return false }
+        if p.rest.len() > 0 { return false }
+        for h in p.hits {
+            if h.id == 'f' { return false }
+            if h.id == 'w' { even = true }
+            if h.value is .Some(v) { sep = v.clone() }
+        }
+        i += used
+    }
+    let count = c.words.len() - i
+    if count == 0 || count > 3 { return false }
+    let given: Vec<SeqNumber> = []
+    for k in i..c.words.len() {
+        let .Some(n) = seq_number(c.words[k]) else { return false }
+        given.push(n)
+    }
+    let last = given[count - 1]
+    let first = if count > 1 { given[0] } else { SeqNumber { v: 1, width: 1 } }
+    let step: i64 = if count == 3 { given[1].v } else { 1 }
+    if step == 0 { return false }
+    let width: u64 = if !even { 0 } else if first.width > last.width { first.width } else { last.width }
+    seq_print(mut c, first.v, step, last.v, width, sep)
+    true
+}
+
+/// `None` for whatever isn't a plain whole number of at most 17 digits, and for `-0`, which keeps its sign.
+priv fn seq_number(w: [u8]) -> Option<SeqNumber> {
+    let from: u64 = if w.len() > 0 && (w[0] == '-' || w[0] == '+') { 1 } else { 0 }
+    let digits = w.len() - from
+    if digits == 0 || digits > 17 { return .None }
+    let v: i64 = 0
+    for b in w[from..] {
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_i64()
+    }
+    if from == 0 || w[0] == '+' { return .Some(SeqNumber { v, width: digits }) }
+    if v == 0 { return .None }
+    .Some(SeqNumber { v: 0 - v, width: digits + 1 })
+}
+
+priv fn seq_print(mut c: Ctx, first: i64, step: i64, last: i64, width: u64, sep: [u8]) needs { Sys, std.os.Libc } {
+    let x = first
+    let any = false
+    let runs = step == 1 && sep.len() == 1
+    let quick = sep.len() <= 8 && step > -SEQ_LOW && step < SEQ_LOW
+    while if step > 0 { x <= last } else { x >= last } {
+        // Whole hundreds are quick, as long as they need no zeros in front.
+        if runs && x >= 100 && x % 100 == 0 && last - x >= 99 && std.text.decimal_len(x.to_u64()) >= width {
+            x = put_hundreds(mut c, x.to_u64(), last.to_u64(), sep[0], any).to_i64()
+            any = true
+            continue
+        }
+        if quick && !runs && x > 0 {
+            let count = seq_alike(x, step, last, width)
+            if count > 16 {
+                seq_block(mut c, x, step, count, width, sep, any)
+                any = true
+                x += step * count.to_i64()
+                continue
+            }
+        }
+        if any { c.out.push_bytes(sep) }
+        any = true
+        if width == 0 { c.out.push_i64(x) } else { seq_padded(mut c.out, x, width) }
+        c.room()
+        x += step
+    }
+    if any { c.out.push_byte('\n') }
+}
+
+/// The last eight digits count by themselves. What is in front of them stays the same for a while.
+priv const SEQ_LOW: i64 = 100_000_000
+/// How many bytes `seq_block` makes at most in one go.
+priv const SEQ_BLOCK: u64 = 49152
+
+/// How many numbers from `x` on have the same number of digits and the same digits before the last eight, as
+/// far as one block goes. `x` is positive.
+priv fn seq_alike(x: i64, step: i64, last: i64, width: u64) -> u64 {
+    let low = x % SEQ_LOW
+    let from = x - low
+    let to = from + SEQ_LOW - 1
+    let digits = std.text.decimal_len(x.to_u64())
+    if digits <= 8 && digits > width {
+        // Without zeros in front, one digit more or less changes the length.
+        let ten: i64 = 1
+        for _k in 1..digits { ten *= 10 }
+        from = ten
+        to = ten * 10 - 1
+    }
+    let room = SEQ_BLOCK / (if digits > width { digits + 8 } else { width + 8 })
+    let count = if step > 0 { (if last < to { last } else { to }) - x } else { x - (if last > from { last } else { from }) }
+    if count < 0 { return 0 }
+    let n = count.to_u64() / (if step > 0 { step } else { 0 - step }).to_u64() + 1
+    if n < room { n } else { room }
+}
+
+/// Eight digits as eight bytes from 0 to 9, the last digit lowest.
+@overflow(wrap)
+priv fn seq_digits(v: u64) -> u64 {
+    let left = v
+    let all: u64 = 0
+    for k in 0..8 {
+        all = all | (left % 10) << (k * 8)
+        left /= 10
+    }
+    all
+}
+
+/// Prints `count` numbers that `seq_alike` found alike.
+@overflow(wrap)
+priv fn seq_block(mut c: Ctx, x: i64, step: i64, count: u64, width: u64, sep: [u8], any: bool) needs { Sys, std.os.Libc } {
+    let sixes: u64 = 0xf6f6_f6f6_f6f6_f6f6
+    let highs: u64 = 0x8080_8080_8080_8080
+    let digits = std.text.decimal_len(x.to_u64())
+    let size = if digits > width { digits } else { width }
+    // The front: all digits but the last eight, with their zeros. Short numbers have none.
+    let front = std.bytes.Bytes.with_capacity(64)
+    let tail = size
+    if size > 8 {
+        seq_padded(mut front, x / SEQ_LOW, size - 8)
+        tail = 8
+    }
+    let lead = front.len()
+    for _k in lead..32 { front.push_byte(0) }
+    let head = std.simd.u8x32.load_slice(front, 0)
+    let after: u64 = 0
+    for k in 0..sep.len() { after = after | sep[k].to_u64() << (k * 8) }
+    let gap = sep.len()
+    let drop = (8 - tail) * 8
+    let low = seq_digits((x % SEQ_LOW).to_u64())
+    let up = step > 0
+    let by = seq_digits((if up { step } else { 0 - step }).to_u64())
+    let need = count * (size + gap) + 64
+    let made = std.bytes.Bytes.zeroed(need)
+    let out = made.slice_mut(0, need)
+    let n: u64 = 0
+    for _i in 0..count {
+        if lead > 0 { std.simd.u8x32.store_slice(head, mut out, n) }
+        n += lead
+        std.bytes.store_u64_le_slice(mut out, n, (low + 0x3030_3030_3030_3030).swap_bytes() >> drop)
+        n += tail
+        std.bytes.store_u64_le_slice(mut out, n, after)
+        n += gap
+        // All eight digits at once. Adding 246 to each makes a ten carry into the next byte by itself. The
+        // others keep the 246, or what was borrowed, and have it taken off again.
+        let sum = if up { low + by + sixes } else { low - by }
+        low = sum - ((sum & highs) >> 7) * 0xf6
+    }
+    if any { c.out.push_bytes(sep) }
+    c.put(made.view_range(0, n - gap))
+}
+
+/// The number with zeros between its sign and its digits, `width` characters in all.
+priv fn seq_padded(mut out: std.bytes.Bytes, x: i64, width: u64) {
+    let v = (if x < 0 { 0 - x } else { x }).to_u64()
+    let used = std.text.decimal_len(v)
+    if x < 0 {
+        out.push_byte('-')
+        used += 1
+    }
+    while used < width {
+        out.push_byte('0')
+        used += 1
+    }
+    out.push_u64(v)
+}

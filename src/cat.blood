@@ -1,0 +1,218 @@
+/// `cat`: files one after another, with line numbers and marks if asked. What a read brings is written
+/// before the next one, as the original does.
+namespace bcore
+
+/// What to change on the way, and what carries over from one block and file to the next.
+priv struct CatShow {
+    /// Number the lines, or with `filled` only those with something in them.
+    number: bool = false
+    filled: bool = false
+    squeeze: bool = false
+    ends: bool = false
+    tabs: bool = false
+    marks: bool = false
+    line: u64 = 0
+    /// Whether the next byte starts a line, and how many empty lines came right before it.
+    fresh: bool = true
+    empty: u64 = 0
+    /// A carriage return at the end of a block, which `ends` shows only before a newline.
+    held: bool = false
+}
+
+pub fn cat(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "number-nonblank", takes: .Nothing, id: 'b' }, Long { name: "number", takes: .Nothing, id: 'n' },
+        Long { name: "squeeze-blank", takes: .Nothing, id: 's' }, Long { name: "show-nonprinting", takes: .Nothing, id: 'v' },
+        Long { name: "show-ends", takes: .Nothing, id: 'E' }, Long { name: "show-tabs", takes: .Nothing, id: 'T' },
+        Long { name: "show-all", takes: .Nothing, id: 'A' },
+    ]
+    let .Some(p) = parse(c.words, 1, b"AbeEnstTuv", longs) else { return false }
+    let s = CatShow { line: 0 }
+    for h in p.hits {
+        let o = h.id
+        if o == 'n' || o == 'b' { s.number = true }
+        if o == 'b' { s.filled = true }
+        if o == 's' { s.squeeze = true }
+        if o == 'e' || o == 'E' || o == 'A' { s.ends = true }
+        if o == 't' || o == 'T' || o == 'A' { s.tabs = true }
+        if o == 'e' || o == 't' || o == 'v' || o == 'A' { s.marks = true }
+    }
+    let plain = !(s.number || s.squeeze || s.ends || s.tabs || s.marks)
+    if p.rest.len() == 0 { p.rest.push(own(b"-")) }
+    let target = file_info(1)
+    let block = block_for(target)
+    if target is .Some(t) && !t.regular() { target = .None }
+    let most: u64 = 65536
+    let buf = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    for name in p.rest {
+        match c.open(name, .Bare) {
+            .Original => return false
+            .Skip => {}
+            .Open { fd } => {
+                if target is .Some(t) && cat_grows(fd, t) {
+                    let m = quoted(name, false)
+                    m.push_str(": input file is output file")
+                    c.complain(m, 0)
+                } else {
+                    try {
+                        if plain {
+                            if target is .Some(_) && cat_copied(mut c, fd)? { c.close(fd); continue }
+                            while true {
+                                // A small file is done with a small buffer.
+                                let got = fill(mut buf, fd, most)?
+                                if got == 0 { break }
+                                if got == most { most = block }
+                                c.put(buf)
+                                c.flush()
+                            }
+                        } else {
+                            while fill(mut buf, fd, 65536)? > 0 { cat_block(mut c, mut s, buf, mut out); c.flush() }
+                        }
+                    } catch { std.os.Errno { code } => c.complain(quoted(name, false), code) }
+                }
+                c.close(fd)
+            }
+        }
+    }
+    if s.held { c.put(b"\r") }
+    true
+}
+
+/// From file to file the kernel can copy by itself. Where it can't, this answers `false`, and the rest is
+/// left to do. Any other error is about the input, as with the original.
+priv fn cat_copied(mut c: Ctx, fd: i32) -> bool needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Linux {
+        let any = false
+        while true {
+            let n: i64 = try { Sys.sys_copy_range(fd, 0, 1, 0, 1 << 30, 0)? } catch {
+                // No permission, not for appending, other disks, not for this kind of file, being run, unknown.
+                std.os.Errno { code } if code == 1 || code == 9 || code == 18 || code == 22 || code == 26 || code == 38 || code == 95 => return false
+                _ => ?
+            }
+            if n <= 0 { return any }
+            c.wrote = true
+            any = true
+        }
+    }
+    false
+}
+
+/// Whether `fd` is the file being written and what is written would come up for reading.
+priv fn cat_grows(fd: i32, target: Info) -> bool needs { Sys, std.os.Libc } {
+    let .Some(i) = file_info(fd) else { return false }
+    if i.ino != target.ino || i.dev != target.dev { return false }
+    let from = seek(fd, 0, std.os.SEEK_CUR) ?? 0
+    // 3 asks for the flags, and 1024 among them is O_APPEND.
+    let to = if Sys.sys_fd_flags(1, 3) & 1024 != 0 { i.size } else { seek(1, 0, std.os.SEEK_CUR) ?? 0 }
+    from < to
+}
+
+/// Prints one block the way `s` asks for.
+priv fn cat_block(mut c: Ctx, mut s: CatShow, d: [u8], mut out: std.bytes.Bytes) needs { Sys, std.os.Libc } {
+    // A byte becomes four at most, and a line gets up to 20 digits, a tab, `^M$`.
+    let lines = if s.number || s.ends { std.bytes.count_byte(d, '\n') + 2 } else { 2 }
+    let most = d.len() * (if s.marks { 4 } else if s.tabs { 2 } else { 1 }) + lines * 24 + 64
+    if out.len() < most { out = std.bytes.Bytes.zeroed(most) }
+    let size = out.len()
+    let simple = s.number && !(s.filled || s.squeeze || s.ends || s.tabs || s.marks)
+    let n = if simple { copy_numbered(d, 0, d.len(), mut s.line, mut s.fresh, mut out.slice_mut(0, size)) } else { cat_show(d, mut s, mut out.slice_mut(0, size)) }
+    c.put(out.view_range(0, n))
+}
+
+@overflow(wrap)
+priv fn cat_show(d: [u8], mut s: CatShow, mut out: [u8]) -> u64 {
+    let len = d.len()
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < len {
+        if s.fresh {
+            let blank = d[at] == '\n'
+            if blank {
+                s.empty += 1
+                if s.squeeze && s.empty > 1 { at += 1; continue }
+            } else { s.empty = 0 }
+            if s.number && !(blank && s.filled) {
+                s.line += 1
+                n = cat_number(s.line, mut out, n)
+            }
+            s.fresh = false
+        }
+        if s.held {
+            s.held = false
+            if d[at] == '\n' { out[n] = '^'; out[n + 1] = 'M'; n += 2 } else { out[n] = '\r'; n += 1 }
+        }
+        if s.marks {
+            let run = copy_plain(d, at, len, mut out, n)
+            at += run
+            n += run
+            if at == len { break }
+            if d[at] != '\n' {
+                n = cat_mark(d[at], s.tabs, mut out, n)
+                at += 1
+                continue
+            }
+        } else {
+            let e = std.bytes.find_byte(d, at, len, '\n')
+            let to = if s.ends && e > at && d[e - 1] == '\r' { e - 1 } else { e }
+            n = if s.tabs { cat_tabs(d, at, to, mut out, n) } else { copy_span(d, at, to, mut out, n) }
+            if e == len {
+                s.held = to < e
+                break
+            }
+            if to < e { out[n] = '^'; out[n + 1] = 'M'; n += 2 }
+            at = e
+        }
+        if s.ends { out[n] = '$'; n += 1 }
+        out[n] = '\n'
+        n += 1
+        at += 1
+        s.fresh = true
+    }
+    n
+}
+
+/// The number of a line, right-aligned in six places, and a tab.
+@overflow(wrap)
+priv fn cat_number(line: u64, mut out: [u8], n: u64) -> u64 {
+    let digits = std.text.decimal_len(line)
+    let end = n + (if digits < 6 { 6 } else { digits })
+    let k = end
+    let left = line
+    while k > n {
+        k -= 1
+        out[k] = if left > 0 { '0' + (left % 10).to_u8() } else { ' ' }
+        left /= 10
+    }
+    out[end] = '\t'
+    end + 1
+}
+
+/// Copies `d[from..to]` with every tab as `^I`.
+@overflow(wrap)
+priv fn cat_tabs(d: [u8], from: u64, to: u64, mut out: [u8], n: u64) -> u64 {
+    let at = from
+    let k = n
+    while true {
+        let e = std.bytes.find_byte(d, at, to, '\t')
+        k = copy_span(d, at, e, mut out, k)
+        if e == to { break }
+        out[k] = '^'
+        out[k + 1] = 'I'
+        k += 2
+        at = e + 1
+    }
+    k
+}
+
+/// A byte outside 32 to 126 in `^` and `M-` notation.
+@overflow(wrap)
+priv fn cat_mark(b: u8, tabs: bool, mut out: [u8], n: u64) -> u64 {
+    let k = n
+    if b == '\t' && !tabs { out[k] = b; return k + 1 }
+    let low = b & 127
+    if b > 127 { out[k] = 'M'; out[k + 1] = '-'; k += 2 }
+    if low < 32 || low == 127 { out[k] = '^'; out[k + 1] = low ^ 64; return k + 2 }
+    out[k] = low
+    k + 1
+}

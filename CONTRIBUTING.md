@@ -1,0 +1,40 @@
+# Contributing
+
+## Don't read the source of what we replace
+
+GNU coreutils is under the GPL, and bcore is not. If you have read the source of GNU coreutils or gnulib, BusyBox, or a copy or port of them in any language, please don't write code for the same job here. Their test files count as source too. Bug reports and test cases of your own are welcome from everyone.
+
+Good places to look are the [manual](https://www.gnu.org/software/coreutils/manual/), POSIX, man pages, and above all the programs themselves, also under `strace`. Say in your pull request what you used.
+
+## One rule for every tool
+
+An answer has to be the original's, byte for byte: output, messages, exit status, and what is left of standard input. What a tool isn't sure of, it hands over, by returning `false`. **It may do that only while nothing has been written and nothing read from standard input.** The commands that change files may also hand over the operand at hand and all after it.
+
+| File in `src/` | What it is for |
+|---|---|
+| `main` | picks the tool, and starts the original |
+| `ctx` | output, messages, opening files, and what counts as lost output |
+| `opts` | command lines |
+| `quote` | names in messages |
+| `reader` | whole lines from a file or pipe |
+| `fast` | engines that work on large blocks |
+| `sys` | the calls to the C library |
+
+All files share one namespace, so names of your own begin with the tool's: `head_lines`, `cut_fields`. Error texts come from `reason`, because musl's differ from glibc's.
+
+## Testing
+
+The tests compare with GNU coreutils **9.7**. Debian 13 has that version, so there the folder with the originals is `/usr/bin`. They need `python3`, `strace` and room in `/dev/shm`, and work only in folders they make themselves.
+
+    ./build.sh ./bcore
+    python3 test/native.py ./bcore /usr/bin                  # the calls in forms.txt: right, and not handed over
+    python3 test/fuzz.py ./bcore /usr/bin --seconds 60       # random calls of the tools that read
+    python3 test/change.py fuzz ./bcore /usr/bin 60          # random calls of the tools that change files
+    python3 test/change.py crash ./bcore /usr/bin            # killed at every system call: no data may be lost
+    python3 test/live.py ./bcore /usr/bin                    # output of a slow pipe must not come later
+    python3 test/pipes.py ./bcore /usr/bin                   # large pipes, long lines, short writes
+    python3 test/limits.py ./bcore /usr/bin                  # what is said when the output takes only a part
+    python3 test/engines.py ./bcore /usr/bin                 # large sorts, block edges, odd maps, names, old processors (needs qemu-user)
+    python3 test/speed.py ./bcore /usr/bin [--big]
+
+Run `fuzz.py` with several seeds. For a change to the commands that change files, run `change.py` as an ordinary user and as root, in a virtual machine.

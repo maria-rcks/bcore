@@ -1,0 +1,348 @@
+/// `tr`: up to three steps over each block read, in this order: delete, replace, squeeze. It works on
+/// bytes in every locale. Whatever the original refuses or warns about is left to it.
+namespace bcore
+
+priv const TR_BLOCK: u64 = 131072
+
+pub fn tr(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs: [Long; 4] = [
+        Long { name: "complement", takes: .Nothing, id: 'c' }, Long { name: "delete", takes: .Nothing, id: 'd' },
+        Long { name: "squeeze-repeats", takes: .Nothing, id: 's' }, Long { name: "truncate-set1", takes: .Nothing, id: 't' },
+    ]
+    let .Some(p) = parse(c.words, 1, b"+cCdst", longs) else { return false }
+    let invert = false
+    let drop = false
+    let squeeze = false
+    let cut_short = false
+    for h in p.hits {
+        match h.id {
+            'd' => { drop = true }
+            's' => { squeeze = true }
+            't' => { cut_short = true }
+            _ => { invert = true }
+        }
+    }
+    let count = p.rest.len()
+    let two = count == 2
+    if count == 0 || count > 2 { return false }
+    if drop && two != squeeze { return false }
+    if !drop && !squeeze && !two { return false }
+    let translate = two && !drop
+
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    let classes_a = false
+    let classes_b = false
+    let none: Option<TrFill> = .None
+    let fills: Option<TrFill> = .None
+    if !tr_set(p.rest[0], mut a, mut classes_a, mut none) || none is .Some(_) { return false }
+    if two && !tr_set(p.rest[1], mut b, mut classes_b, mut fills) { return false }
+    // A character and all its equals only stand in a second set that isn't translated to.
+    if translate && std.bytes.find(p.rest[1], 0, p.rest[1].len(), b"[=") < p.rest[1].len() { return false }
+    // Which bytes a class holds is the locale's to say.
+    if (classes_a || classes_b) && utf8_locale() is .None { return false }
+    // Between two sets a class is only ours as a whole set facing another whole set.
+    if translate && classes_b && (invert || !tr_case(p.rest[0]) || !tr_case(p.rest[1])) { return false }
+    if invert { a = tr_others(a) }
+    if fills is .Some(f) {
+        if !translate || b.len() >= a.len() { return false }
+        let full: Vec<u8> = []
+        for i in 0..f.at { full.push(b[i]) }
+        for _k in b.len()..a.len() { full.push(f.byte) }
+        for i in f.at..b.len() { full.push(b[i]) }
+        b = move full
+    }
+    // A complemented class may only turn into one byte, in a set that isn't the longer one.
+    if translate && classes_a && invert {
+        if cut_short || b.len() == 0 || b.len() > a.len() { return false }
+        for v in b { if v != b[0] { return false } }
+    }
+
+    let gone: Option<ByteSet> = .None
+    let map: Option<ByteMap> = .None
+    let once: Option<ByteSet> = .None
+    if drop { gone = .Some(ByteSet.new(a)) }
+    if translate {
+        if b.len() == 0 && !cut_short { return false }
+        let table: Vec<u8> = []
+        for v in 0..256 { table.push(v.to_u8()) }
+        for i in 0..a.len() {
+            if i >= b.len() && cut_short { break }
+            table[a[i].to_u64()] = if i < b.len() { b[i] } else { b[b.len() - 1] }
+        }
+        map = .Some(ByteMap.new(table))
+    }
+    if squeeze { once = .Some(ByteSet.new(if two { b } else { a })) }
+
+    c.read_in = true
+    let buf = std.bytes.Bytes.with_capacity(TR_BLOCK)
+    let next = std.bytes.Bytes.new()
+    // The last byte passed on, for a run that goes on in the next block; 256 is none yet.
+    let last: u64 = 256
+    loop {
+        c.tick(0)
+        let failed: i32 = try { let _ = fill(mut buf, 0, TR_BLOCK)?; 0 } catch { std.os.Errno { code } => code }
+        if failed != 0 { c.die("read error", failed) }
+        let len = buf.len()
+        if len == 0 { break }
+        if gone is .Some(_) || once is .Some(_) { cut_grow(mut next, len + 32) }
+        let size = next.len()
+        if gone is .Some(set) {
+            len = tr_drop(buf.view_range(0, len), set, mut next.slice_mut(0, size))
+            if once is .None { c.put(next.view_range(0, len)); continue() }
+            buf.clear()
+            buf.push_bytes(next.view_range(0, len))
+        }
+        if map is .Some(m) { m.apply(mut buf.slice_mut(0, len)) }
+        if once is .Some(set) {
+            if len > 0 {
+                let end = buf.view_of()[len - 1].to_u64()
+                let made = tr_squeeze(buf.view_range(0, len), set, last, mut next.slice_mut(0, size))
+                last = end
+                c.put(next.view_range(0, made))
+            }
+        } else {
+            c.put(buf.view_range(0, len))
+        }
+        continue()
+    }
+    true
+}
+
+/// `[:upper:]` or `[:lower:]` and nothing else.
+priv fn tr_case(text: [u8]) -> bool { std.bytes.eq(text, b"[:upper:]") || std.bytes.eq(text, b"[:lower:]") }
+
+/// Every byte that isn't in `set`, going up.
+priv fn tr_others(set: Vec<u8>) -> Vec<u8> {
+    let has: [bool; 256] = [false; 256]
+    for b in set { has[b.to_u64()] = true }
+    let out: Vec<u8> = []
+    for v in 0..256 { if !has[v] { out.push(v.to_u8()) } }
+    out
+}
+
+/// `[c*]` in a second set: `byte` goes in at `at`, as often as it takes to make both sets equally long.
+@derive(Copy)
+priv struct TrFill { at: u64, byte: u8 }
+
+/// Spells out a set, or answers `false` where the original has to read it.
+priv fn tr_set(text: [u8], mut out: Vec<u8>, mut classes: bool, mut fills: Option<TrFill>) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] == '[' && at + 1 < text.len() {
+            let kind = text[at + 1]
+            let star = at + 1
+            let byte: u8 = 0
+            if tr_byte(text, mut star, mut byte) && star < text.len() && text[star] == '*' {
+                let close = std.bytes.find_byte(text, star, text.len(), ']')
+                if close == text.len() || kind == ':' || kind == '=' || byte == ']' { return false }
+                if close == star + 1 {
+                    if fills is .Some(_) { return false }
+                    fills = .Some(TrFill { at: out.len(), byte })
+                } else {
+                    // A leading zero makes the number octal.
+                    if text[star + 1] == '0' { return false }
+                    let n = cut_number(text[star + 1..close]) ?? std.u64.MAX
+                    if n > 65536 { return false }
+                    for _k in 0..n { out.push(byte) }
+                }
+                at = close + 1
+                continue
+            }
+            if kind == ':' || kind == '=' {
+                let end: [u8; 2] = [kind, ']']
+                let close = std.bytes.find(text, at + 1, text.len(), end)
+                if close < text.len() {
+                    if close < at + 2 { return false }
+                    if kind == '=' {
+                        // No byte has equals besides itself.
+                        if close != at + 3 || text[at + 2] == '\\' { return false }
+                        out.push(text[at + 2])
+                        at = close + 2
+                        continue
+                    }
+                    if !tr_class(text[at + 2..close], mut out) { return false }
+                    classes = true
+                    at = close + 2
+                    continue
+                }
+            }
+        }
+        let lo: u8 = 0
+        if !tr_byte(text, mut at, mut lo) { return false }
+        if at + 1 < text.len() && text[at] == '-' {
+            at += 1
+            if text[at] == '[' && at + 1 < text.len() { return false }
+            let hi: u8 = 0
+            if !tr_byte(text, mut at, mut hi) || hi < lo { return false }
+            for v in lo.to_u64()..=hi.to_u64() { out.push(v.to_u8()) }
+        } else {
+            out.push(lo)
+        }
+    }
+    true
+}
+
+/// One byte of a set, which may be written with a backslash.
+priv fn tr_byte(text: [u8], mut at: u64, mut b: u8) -> bool {
+    b = text[at]
+    at += 1
+    if b != '\\' { return true }
+    if at >= text.len() { return false }
+    b = text[at]
+    at += 1
+    if b >= '0' && b <= '7' {
+        let v: u64 = (b - '0').to_u64()
+        for _k in 0..2 {
+            if at < text.len() && text[at] >= '0' && text[at] <= '7' {
+                v = v * 8 + (text[at] - '0').to_u64()
+                at += 1
+            }
+        }
+        if v > 255 { return false }
+        b = v.to_u8()
+        return true
+    }
+    b = match b {
+        'a' => 7
+        'b' => 8
+        't' => 9
+        'n' => 10
+        'v' => 11
+        'f' => 12
+        'r' => 13
+        _ => b
+    }
+    true
+}
+
+/// Adds the bytes of a class, going up. The C locale and UTF-8 have the same ones.
+priv fn tr_class(name: [u8], mut out: Vec<u8>) -> bool {
+    let kind: u8 = 0
+    let names: [str; 12] = ["alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "xdigit"]
+    for k in 0..12 { if std.bytes.eq(name, names[k]) { kind = k.to_u8() + 1 } }
+    if kind == 0 { return false }
+    for v in 0..128 {
+        let b = v.to_u8()
+        let upper = b >= 'A' && b <= 'Z'
+        let lower = b >= 'a' && b <= 'z'
+        let digit = b >= '0' && b <= '9'
+        let graph = b > 32 && b < 127
+        let hit = match kind {
+            1 => upper || lower || digit
+            2 => upper || lower
+            3 => b == ' ' || b == 9
+            4 => b < 32 || b == 127
+            5 => digit
+            6 => graph
+            7 => lower
+            8 => graph || b == ' '
+            9 => graph && !(upper || lower || digit)
+            10 => b == ' ' || (b >= 9 && b <= 13)
+            11 => upper
+            _ => digit || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')
+        }
+        if hit { out.push(b) }
+    }
+    true
+}
+
+/// A set of bytes that 32 of them can be looked up in at once. For the low half of a byte, `low` and
+/// `high` hold a bit for each upper half it goes with: 0 to 7, and 8 to 15.
+priv struct ByteSet { has: [bool; 256], low: [u8; 32], high: [u8; 32] }
+
+priv fn ByteSet.new(bytes: Vec<u8>) -> ByteSet {
+    let s = ByteSet { has: [false; 256], low: [0; 32], high: [0; 32] }
+    for b in bytes {
+        s.has[b.to_u64()] = true
+        let lo = (b & 15).to_u64()
+        let hi = b >> 4
+        let bit: u8 = 1 << (hi & 7)
+        // Both halves of the table are alike, since a lookup may stay within 16 bytes.
+        for at in [lo, lo + 16] { if hi < 8 { s.low[at] = s.low[at] | bit } else { s.high[at] = s.high[at] | bit } }
+    }
+    s
+}
+
+/// A bit for each of the 32 bytes at `at` that is in the set.
+@inline
+priv fn ByteSet.hits(s: ByteSet, d: [u8], at: u64) -> u32 {
+    let v = std.simd.u8x32.load_slice(d, at)
+    let lo = v & std.simd.u8x32.splat(15)
+    let hi = (v >> std.simd.u8x32.splat(4)) & std.simd.u8x32.splat(15)
+    let bits: [u8; 32] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]
+    let bit = std.simd.u8x32.swizzle(std.simd.u8x32.from_array(bits), hi)
+    let row_low = std.simd.u8x32.swizzle(std.simd.u8x32.from_array(s.low), lo)
+    let row_high = std.simd.u8x32.swizzle(std.simd.u8x32.from_array(s.high), lo)
+    let row = std.simd.u8x32.select(v >= std.simd.u8x32.splat(128), row_high, row_low)
+    ((row & bit) == std.simd.u8x32.splat(0)).bitmask() ^ 0xffff_ffff
+}
+
+/// Copies the 32 bytes at `at` without those marked in `out_of`.
+@inline
+@overflow(wrap)
+priv fn tr_keep(d: [u8], at: u64, out_of: u32, mut out: [u8], from: u64) -> u64 {
+    let n = from
+    if out_of == 0 {
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(d, at), mut out, n)
+        return n + 32
+    }
+    if out_of.popcount() > 6 {
+        let keep = out_of ^ 0xffff_ffff
+        for i in 0..32 {
+            out[n] = d[at + i]
+            n += ((keep >> i.to_u32()) & 1).to_u64()
+        }
+        return n
+    }
+    let i = at
+    let left = out_of
+    while left != 0 {
+        let e = at + left.trailing_zeros().to_u64()
+        left = left & (left - 1)
+        n = copy_span(d, i, e, mut out, n)
+        i = e + 1
+    }
+    copy_span(d, i, at + 32, mut out, n)
+}
+
+/// Copies `d` without the bytes in `set`.
+@overflow(wrap)
+priv fn tr_drop(d: [u8], set: ByteSet, mut out: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at + 32 <= d.len() {
+        n = tr_keep(d, at, set.hits(d, at), mut out, n)
+        at += 32
+    }
+    while at < d.len() {
+        out[n] = d[at]
+        if !set.has[d[at].to_u64()] { n += 1 }
+        at += 1
+    }
+    n
+}
+
+/// Copies `d`, and of a run of one byte in `set` only the first. `last` is the byte before `d`.
+@overflow(wrap)
+priv fn tr_squeeze(d: [u8], set: ByteSet, last: u64, mut out: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    if d.len() > 0 {
+        out[0] = d[0]
+        if !(d[0].to_u64() == last && set.has[d[0].to_u64()]) { n = 1 }
+        at = 1
+    }
+    while at + 32 <= d.len() {
+        let again = (std.simd.u8x32.load_slice(d, at) == std.simd.u8x32.load_slice(d, at - 1)).bitmask()
+        if again != 0 { again = again & set.hits(d, at) }
+        n = tr_keep(d, at, again, mut out, n)
+        at += 32
+    }
+    while at < d.len() {
+        out[n] = d[at]
+        if !(d[at] == d[at - 1] && set.has[d[at].to_u64()]) { n += 1 }
+        at += 1
+    }
+    n
+}

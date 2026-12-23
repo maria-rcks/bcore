@@ -1,0 +1,125 @@
+/* The first code to run. The rest is compiled for x86-64-v3, so this asks whether the processor can do that,
+ * and starts the original if not. It must run on any x86-64 processor and before the C library is set up, so it
+ * calls nothing and makes its system calls itself.
+ *
+ * What it may read is on the stack as the kernel left it: the number of words, the words, a 0, the environment,
+ * a 0, and pairs of a kind and a value (System V ABI for x86-64, "Initial Stack and Register State"). */
+
+typedef unsigned long word;
+
+/* Keeps every register that C may change, asks, and goes on as if nothing had been. */
+__asm__(
+    ".text\n.globl core_start\n.type core_start,@function\ncore_start:\n"
+    " push %rax\n push %rcx\n push %rdx\n push %rsi\n push %rdi\n push %r8\n push %r9\n push %r10\n push %r11\n push %rbp\n"
+    " lea 80(%rsp), %rdi\n"
+    " mov %rsp, %rbp\n"
+    " and $-16, %rsp\n"
+    " call start_check\n"
+    " mov %rbp, %rsp\n"
+    " pop %rbp\n pop %r11\n pop %r10\n pop %r9\n pop %r8\n pop %rdi\n pop %rsi\n pop %rdx\n pop %rcx\n pop %rax\n"
+    " jmp _start\n");
+
+static long start_call(long number, long a, long b, long c) {
+    long result;
+    __asm__ volatile("syscall" : "=a"(result) : "a"(number), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return result;
+}
+
+static void start_cpuid(unsigned leaf, unsigned *a, unsigned *b, unsigned *c) {
+    unsigned d;
+    __asm__ volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(d) : "a"(leaf), "c"(0));
+}
+
+/* Whether the processor has all of x86-64-v3, as the psABI lists it, and the system saves the wide registers. */
+static int start_able(void) {
+    unsigned most, a, b, c;
+    start_cpuid(0, &most, &b, &c);
+    if (most < 7) return 0;
+    /* SSE3, SSSE3, FMA, CMPXCHG16B, SSE4.1, SSE4.2, MOVBE, POPCNT, XSAVE, OSXSAVE, AVX, F16C */
+    const unsigned one = 1u << 0 | 1u << 9 | 1u << 12 | 1u << 13 | 1u << 19 | 1u << 20 | 1u << 22 | 1u << 23 | 1u << 26 | 1u << 27 | 1u << 28 | 1u << 29;
+    start_cpuid(1, &a, &b, &c);
+    if ((c & one) != one) return 0;
+    /* BMI1, AVX2, BMI2 */
+    const unsigned seven = 1u << 3 | 1u << 5 | 1u << 8;
+    start_cpuid(7, &a, &b, &c);
+    if ((b & seven) != seven) return 0;
+    /* LAHF and LZCNT. Whatever runs 64-bit code has this leaf, for it says so there. */
+    const unsigned more = 1u << 0 | 1u << 5;
+    start_cpuid(0x80000001u, &a, &b, &c);
+    if ((c & more) != more) return 0;
+    /* The low and the high halves of the wide registers. */
+    unsigned low, high;
+    __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+    return (low & 6) == 6;
+}
+
+static word start_length(const char *s) {
+    word n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static const char *start_last(const char *path) {
+    const char *last = path;
+    for (; *path; path++) if (*path == '/') last = path + 1;
+    return last;
+}
+
+/* The same names as in main.blood, with a space around each. */
+static const char start_names[] = " base64 basename b2sum cat chmod cp cut date dirname env false head ln md5sum mkdir mktemp mv nice nl readlink realpath rm seq sha1sum sha256sum sha384sum sha512sum shasum sleep sort tail tee timeout touch tr true uniq wc ";
+
+static int start_known(const char *name) {
+    const char *at = start_names;
+    while (*at == ' ' && at[1]) {
+        const char *n = name;
+        at++;
+        while (*n && *at == *n) { at++; n++; }
+        if (*at == ' ' && !*n) return n != name;
+        while (*at != ' ') at++;
+    }
+    return 0;
+}
+
+static int start_program(const char *name) { return name[0] == 'b' && name[1] == 'c' && name[2] == 'o' && name[3] == 'r' && name[4] == 'e' && !name[5]; }
+
+struct start_part { const char *at; word size; };
+
+__attribute__((noreturn)) static void start_end(const char *text, const char *name, int status) {
+    struct start_part parts[3] = {{text, start_length(text)}, {name, start_length(name)}, {"\n", 1}};
+    start_call(20, 2, (long)parts, 3); /* writev */
+    for (;;) start_call(231, status, 0, 0); /* exit_group */
+}
+
+/* Becomes the original, picked by the rules of main.blood. */
+__attribute__((noreturn)) static void start_original(char **words, char **vars, const char *started) {
+    static const char *const folders[] = {"/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"};
+    const char *name = started ? start_last(started) : "";
+    if (!start_known(name)) {
+        name = *words ? start_last(*words) : "";
+        while (start_program(name)) {
+            if (!words[1]) start_end("usage: bcore NAME [WORD]...", "", 2);
+            words++;
+            name = start_last(*words);
+        }
+    }
+    word size = start_length(name);
+    /* No file has a longer name. */
+    if (size > 0 && size <= 255) for (int i = 0; i < 4; i++) {
+        char path[272];
+        word n = 0;
+        for (const char *f = folders[i]; *f; f++) path[n++] = *f;
+        for (word k = 0; k <= size; k++) path[n++] = name[k];
+        start_call(59, (long)path, (long)words, (long)vars); /* execve */
+    }
+    start_end("bcore: cannot start the original ", name, 127);
+}
+
+__attribute__((used)) static void start_check(word *stack) {
+    if (start_able()) return;
+    char **words = (char **)(stack + 1), **vars = words + stack[0] + 1;
+    word *pairs = (word *)vars;
+    while (*pairs) pairs++;
+    const char *started = 0;
+    for (pairs++; pairs[0]; pairs += 2) if (pairs[0] == 31) started = (const char *)pairs[1]; /* AT_EXECFN */
+    start_original(words, vars, started);
+}

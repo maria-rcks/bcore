@@ -1,0 +1,175 @@
+/// Where the program starts: it picks the tool, or starts the original.
+namespace bcore
+
+/// Whether messages may come in another language than the English these tools speak. `LANGUAGE` lists the
+/// languages to look for, but not where the locale is one of C's.
+priv fn translated() -> bool needs { Sys, std.os.Libc } {
+    if known_locale(["LC_ALL\0", "LC_MESSAGES\0", "LANG\0"]) is .Some(_) { return false }
+    for name in ["LC_ALL\0", "LC_MESSAGES\0", "LANG\0"] {
+        if env_get(name) is .Some(v) && v.len() > 0 {
+            if !american(v) { return true }
+            break
+        }
+    }
+    let .Some(list) = env_get("LANGUAGE\0") else { return false }
+    let at: u64 = 0
+    while at < list.len() {
+        let e = std.bytes.find_byte(list, at, list.len(), ':')
+        if e > at && !american(list.view_range(at, e)) { return true }
+        at = e + 1
+    }
+    false
+}
+
+/// `en`, or `en_US` with anything after it. Other kinds of English have messages of their own.
+priv fn american(name: [u8]) -> bool { std.bytes.eq(name, b"en") || std.bytes.starts_with(name, b"en_US") }
+
+/// `true` and `false`, which ignore their arguments. Only a lone `--help` or `--version` prints something.
+priv fn truth(mut c: Ctx, status: u8) -> bool {
+    if c.words.len() == 2 && (std.bytes.eq(c.words[1], b"--help") || std.bytes.eq(c.words[1], b"--version")) { return false }
+    c.status = status
+    true
+}
+
+/// Every name this program answers to, with a space around each.
+priv const MAIN_NAMES: str = " base64 basename b2sum cat chmod cp cut date dirname env false head ln md5sum mkdir mktemp mv nice nl readlink realpath rm seq sha1sum sha256sum sha384sum sha512sum shasum sleep sort tail tee timeout touch tr true uniq wc "
+
+/// Where the originals are, in the order they are looked for. Never `PATH`, which leads back here.
+priv const MAIN_FOLDERS: [str; 4] = ["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"]
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Sys, std.os.Libc } {
+        let words = std.os.args_bytes()
+        let first = std.os.argv0_bytes() ?? std.bytes.Bytes.new()
+        let _ = words.insert(0, move first) ?? ()
+        let c = Ctx { words, tool: main_started(), out: std.bytes.Bytes.new() }
+        if !main_known(c.tool) {
+            // `bcore` passes the call on to the name after it.
+            let at: u64 = 0
+            while at < c.words.len() && std.bytes.eq(main_last(c.words[at]), b"bcore") { at += 1 }
+            if at == c.words.len() {
+                let _ = try write_all(2, b"usage: bcore NAME [WORD]...\n")
+                return 2
+            }
+            c.words.drop_front(at)
+            c.tool = own(main_last(c.words[0]))
+        }
+        if main_ours(c) && main_run(mut c) {
+            c.finish()
+            // Nothing is left to do, and giving back the memory would only take time.
+            Sys.sys_exit(c.status.to_i32())
+        }
+        main_original(c)
+        127
+    }
+}
+
+/// The last part of the path this program was started by, as Linux tells it. Empty if it doesn't.
+priv fn main_started() -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    // 31 is AT_EXECFN.
+    if std.os.target() is .Linux { own(main_last(text_at(Sys.sys_auxval(31)))) } else { std.bytes.Bytes.new() }
+}
+
+/// `path` without the folders before its last part.
+priv fn main_last(path: [u8]) -> [u8] { if std.bytes.rfind_byte(path, '/') is .Some(k) { path[k + 1..] } else { path } }
+
+/// Whether `name` is one of the tools.
+priv fn main_known(name: [u8]) -> bool {
+    if name.len() == 0 || std.bytes.find_byte(name, 0, name.len(), ' ') < name.len() { return false }
+    let key = own(b" ")
+    key.push_bytes(name)
+    key.push_byte(' ')
+    let all: [u8] = MAIN_NAMES
+    std.bytes.find(all, 0, all.len(), key) < all.len()
+}
+
+/// Whether this call may be answered here, as far as that can be said before looking at the options.
+priv fn main_ours(c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if !main_known(c.tool) { return false }
+    if !std.os.linux() {
+        let one = c.words.len() == 2 && c.words[1].len() > 0 && c.words[1].byte(0) != '-'
+        if !(std.bytes.eq(c.tool, b"shasum") || std.bytes.eq(c.tool, b"basename") && one) { return false }
+    }
+    if env_get("BLOOD_TOOLS_OFF\0") is .Some(v) && std.bytes.eq(v, b"1") { return false }
+    if env_get("POSIXLY_CORRECT\0") is .Some(_) { return false }
+    if env_get("LD_PRELOAD\0") is .Some(v) && v.len() > 0 { return false }
+    if main_closed() || translated() { return false }
+    if utf8_locale() is .None { for w in c.words { if !std.bytes.is_ascii(w) { return false } } }
+    true
+}
+
+/// Whether standard input, output or error is closed. One call asks about all three.
+priv fn main_closed() -> bool needs { Sys, std.os.Libc } {
+    // Each entry is the descriptor, 16 bits for what to wait for, and 16 for the answer.
+    let asks: [u64; 3] = [0, 1, 2]
+    if Sys.sys_poll_back(mut asks, 3, 0) < 0 { return true }
+    // POLLNVAL
+    for a in asks { if a >> 48 & 0x20 != 0 { return true } }
+    false
+}
+
+/// Runs the tool. `false` leaves the call to the original.
+priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
+    let name = c.tool.to_str() ?? ""
+    match name {
+        "base64" => base64(mut c)
+        "basename" => basename(mut c)
+        "b2sum" => sums(mut c, .Blake2)
+        "cat" => cat(mut c)
+        "chmod" => chmod(mut c)
+        "cp" => cp(mut c)
+        "cut" => cut(mut c)
+        "date" => date(mut c)
+        "dirname" => dirname(mut c)
+        "env" => env(mut c)
+        "false" => truth(mut c, 1)
+        "head" => head(mut c)
+        "ln" => ln(mut c)
+        "md5sum" => sums(mut c, .Md5)
+        "mkdir" => mkdir(mut c)
+        "mktemp" => mktemp(mut c)
+        "mv" => mv(mut c)
+        "nice" => nice(mut c)
+        "nl" => nl(mut c)
+        "readlink" => readlink(mut c)
+        "realpath" => realpath(mut c)
+        "rm" => rm(mut c)
+        "seq" => seq(mut c)
+        "sha1sum" => sums(mut c, .Sha1)
+        "sha256sum" => sums(mut c, .Sha256)
+        "sha384sum" => sums(mut c, .Sha384)
+        "sha512sum" => sums(mut c, .Sha512)
+        "shasum" => shasum(mut c)
+        "sleep" => sleep(mut c)
+        "sort" => sort(mut c)
+        "tail" => tail(mut c)
+        "tee" => tee(mut c)
+        "timeout" => timeout(mut c)
+        "touch" => touch(mut c)
+        "tr" => tr(mut c)
+        "true" => truth(mut c, 0)
+        "uniq" => uniq(mut c)
+        "wc" => wc(mut c)
+        _ => false
+    }
+}
+
+/// Becomes the original, with the words as they are now. Comes back only if there is none, and says so.
+priv fn main_original(c: Ctx) needs { Sys, std.os.Libc } {
+    let args = CWords.new(c.words, 0)
+    let why = ENOENT
+    for folder in MAIN_FOLDERS {
+        let path = std.bytes.of_str(folder)
+        path.push_bytes(c.tool)
+        path.push_byte(0)
+        let code: i32 = try { Sys.sys_execv(path, args.at.view_of())? } catch { std.os.Errno { code } => code }
+        if why == ENOENT { why = code }
+    }
+    let _ = args.alive()
+    let m = own(b"bcore: cannot start the original ")
+    m.push_bytes(c.tool)
+    m.push_str(": ")
+    m.push_str(reason(why))
+    m.push_byte('\n')
+    let _ = try write_all(2, m)
+}

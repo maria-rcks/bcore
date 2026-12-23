@@ -1,0 +1,65 @@
+/// Whole lines from a descriptor, of any length, in memory that depends only on the longest.
+namespace bcore
+
+priv const READER_BLOCK: u64 = 65536
+
+pub struct Reader {
+    fd: i32
+    buf: std.bytes.Bytes
+    /// The one line that stays readable. Its place may change with each call.
+    kept: Option<Line> = .None
+    /// Where the next line starts, how far its end was looked for, and whether the input is at its end.
+    next: u64 = 0
+    seen: u64 = 0
+    ended: bool = false
+}
+
+/// A line is `buf[from..to]`, without its end. Only the last of an input can lack one.
+@derive(Copy)
+pub struct Line { from: u64, to: u64, closed: bool }
+
+pub fn Reader.new(fd: i32) -> Reader { Reader { fd, buf: std.bytes.Bytes.new() } }
+
+/// The next line, or `None` after the last.
+@inline
+pub fn Reader.line(mut r: Reader, mut c: Ctx, eol: u8) -> Option<Line> needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    while true {
+        let len = r.buf.len()
+        let from = r.next
+        let e = std.bytes.find_byte(r.buf, r.seen, len, eol)
+        if e < len {
+            r.next = e + 1
+            r.seen = e + 1
+            return .Some(Line { from, to: e, closed: true })
+        }
+        r.seen = len
+        if r.ended {
+            r.next = len
+            return if from < len { .Some(Line { from, to: len, closed: false }) } else { .None }
+        }
+        reader_more(mut r, mut c)?
+    }
+    .None
+}
+
+/// Moves the kept line and what there is of the next one to the front, and reads once.
+priv fn reader_more(mut r: Reader, mut c: Ctx) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    c.tick(r.fd)
+    let to: u64 = 0
+    if r.kept is .Some(k) {
+        to = k.to - k.from
+        // Once both are in place, a long line that comes in small pieces isn't moved again.
+        if k.from > 0 { r.buf.copy_within(0, k.from, to) }
+        r.kept = .Some(Line { from: 0, to, closed: k.closed })
+    }
+    if r.next > to {
+        let part = r.buf.len() - r.next
+        r.buf.copy_within(to, r.next, part)
+        r.buf.truncate(to + part)
+        r.next = to
+        r.seen = to + part
+    }
+    // Room that is there already will do, if it isn't much too small.
+    let room = r.buf.cap() - r.buf.len()
+    if fill_more(mut r.buf, r.fd, if room > READER_BLOCK / 2 { room } else { READER_BLOCK })? == 0 { r.ended = true }
+}

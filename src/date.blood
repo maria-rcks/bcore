@@ -1,0 +1,401 @@
+/// `date`, for showing the time. Setting the clock, and dates written in words, go to the original.
+///
+/// musl works out the local time. It and glibc read the same zone files, so only `TZ` values that name
+/// such a file, or UTC, are answered here.
+namespace bcore
+
+/// The moment to show, taken apart in its zone.
+priv struct DateParts { at: i64, nano: i64, tm: Tm, zone: std.bytes.Bytes }
+
+priv const DATE_DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+priv const DATE_MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+pub fn date(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if known_locale(["LC_ALL\0", "LC_TIME\0", "LANG\0"]) is .None { return false }
+    let .Some(p) = parse(c.words, 1, b"d:f:I::r:Rs:u", [
+        Long { name: "date", takes: .Value, id: 'd' }, Long { name: "debug", takes: .Nothing, id: 'D' },
+        Long { name: "file", takes: .Value, id: 'f' }, Long { name: "iso-8601", takes: .Maybe, id: 'I' },
+        Long { name: "reference", takes: .Value, id: 'r' }, Long { name: "resolution", takes: .Nothing, id: 'p' },
+        Long { name: "rfc-email", takes: .Nothing, id: 'R' }, Long { name: "rfc-822", takes: .Nothing, id: 'R' },
+        Long { name: "rfc-2822", takes: .Nothing, id: 'R' }, Long { name: "rfc-3339", takes: .Value, id: '3' },
+        Long { name: "set", takes: .Value, id: 's' }, Long { name: "utc", takes: .Nothing, id: 'u' },
+        Long { name: "universal", takes: .Nothing, id: 'u' }]) else { return false }
+    let utc = false
+    let given: Option<std.bytes.Bytes> = .None
+    let file: Option<std.bytes.Bytes> = .None
+    let format = std.bytes.Bytes.new()
+    let formats: u64 = 0
+    for h in p.hits {
+        match h.id {
+            'u' => { utc = true }
+            'd' => { given = h.value.clone() }
+            'r' => { file = h.value.clone() }
+            'R' => { format = own(b"%a, %d %b %Y %H:%M:%S %z"); formats += 1 }
+            'I' => {
+                let word = if h.value is .Some(v) { v.clone() } else { own(b"date") }
+                let .Some(f) = date_iso(word) else { return false }
+                format = own(f)
+                formats += 1
+            }
+            '3' => {
+                let .Some(v) = h.value else { return false }
+                let .Some(f) = date_rfc3339(v) else { return false }
+                format = own(f)
+                formats += 1
+            }
+            _ => return false
+        }
+    }
+    for w in p.rest {
+        if w.len() == 0 || w.view_of()[0] != '+' { return false }
+        format = own(w.view_of()[1..])
+        formats += 1
+    }
+    if formats > 1 || (given.is_some() && file.is_some()) { return false }
+    if formats == 0 { format = own(b"%a %b %e %H:%M:%S %Z %Y") }
+    let when = std.os.Timespec { sec: 0, nsec: 0 }
+    if given is .Some(text) {
+        let .Some(at) = date_seconds(text) else { return false }
+        when.sec = at
+    } else if file is .Some(name) {
+        let st = std.sys.zero_stat()
+        let path = cpath(name)
+        let failed: i32 = try { Sys.sys_stat(path.view_of(), mut st)? } catch { std.os.Errno { code } => code }
+        if failed != 0 {
+            if !sum_bare(name) { return false }
+            c.complain(name, failed)
+            return true
+        }
+        when = std.sys.stat_mtime(st)
+    } else if Sys.sys_clock(0, mut when) != 0 { return false }
+    // Far enough inside the years of four digits that no zone and no ISO week leaves them.
+    if when.sec < -30_578_000_000 || when.sec > 253_370_000_000 { return false }
+    let .Some(zone) = date_zone(utc) else { return false }
+    let counts = std.bytes.find_byte(format, 0, format.len(), 's') < format.len()
+    if (when.sec < 1_500_000_000 || counts) && !date_agreed(zone, when.sec, counts) { return false }
+    // Whether we know every part of the format has to be clear before `TZ` changes: the original
+    // would inherit it.
+    let tm = Tm { f: [0; 9], pad: 0, offset: 0, zone: 0 }
+    let said = std.bytes.Bytes.new()
+    if !date_format(mut said, format, DateParts { at: 0, nano: 0, tm, zone: std.bytes.Bytes.new() }) { return false }
+    said.clear()
+    // C keeps the address of this text, so it has to live until the time is taken apart.
+    if zone.len() > 0 { let _ = Sys.sys_putenv(zone.view_of()) }
+    if Sys.sys_localtime([when.sec], mut tm) == 0 { c.die(b"cannot work out the local time", 0) }
+    let _ = date_format(mut said, format, DateParts { at: when.sec, nano: when.nsec, tm, zone: text_at(tm.zone) })
+    let _ = zone.len().black_box()
+    said.push_byte('\n')
+    c.put(said)
+    true
+}
+
+/// `@SECONDS`, the only date taken from words here.
+priv fn date_seconds(text: [u8]) -> Option<i64> {
+    if text.len() < 2 || text[0] != '@' { return .None }
+    let from: u64 = if text[1] == '-' { 2 } else { 1 }
+    if text.len() == from || text.len() > from + 12 { return .None }
+    let v: i64 = 0
+    for b in text[from..] {
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_i64()
+    }
+    .Some(if from == 2 { -v } else { v })
+}
+
+/// Whether `word` is `full` or the beginning of it.
+priv fn date_short_for(word: [u8], full: str) -> bool {
+    let f: [u8] = full
+    word.len() > 0 && word.len() <= f.len() && std.bytes.eq(f[0..word.len()], word)
+}
+
+priv fn date_iso(word: [u8]) -> Option<str> {
+    if date_short_for(word, "date") { return .Some("%Y-%m-%d") }
+    if date_short_for(word, "hours") { return .Some("%Y-%m-%dT%H%:z") }
+    if date_short_for(word, "minutes") { return .Some("%Y-%m-%dT%H:%M%:z") }
+    if date_short_for(word, "seconds") { return .Some("%Y-%m-%dT%H:%M:%S%:z") }
+    if date_short_for(word, "ns") { return .Some("%Y-%m-%dT%H:%M:%S,%N%:z") }
+    .None
+}
+
+priv fn date_rfc3339(word: [u8]) -> Option<str> {
+    if date_short_for(word, "date") { return .Some("%Y-%m-%d") }
+    if date_short_for(word, "seconds") { return .Some("%Y-%m-%d %H:%M:%S%:z") }
+    if date_short_for(word, "ns") { return .Some("%Y-%m-%d %H:%M:%S.%N%:z") }
+    .None
+}
+
+/// What `TZ` has to be for musl, as `TZ=VALUE` with its NUL: empty to leave it unset, `None` for a
+/// value that only the original can judge.
+priv fn date_zone(utc: bool) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    if utc { return .Some(own(b"TZ=UTC0\0")) }
+    let .Some(tz) = env_get("TZ\0") else { return .Some(std.bytes.Bytes.new()) }
+    if std.bytes.eq(tz, b"UTC0") { return .Some(own(b"TZ=UTC0\0")) }
+    // glibc can be told to look elsewhere.
+    if env_get("TZDIR\0") is .Some(_) { return .None }
+    let all: [u8] = tz.view_of()
+    let name = if all.len() > 0 && all[0] == ':' { all[1..] } else { all }
+    if name.len() == 0 || name.len() > 100 || name[0] == '/' { return .None }
+    for b in name {
+        let letter = b | 32
+        if !((letter >= 'a' && letter <= 'z') || (b >= '0' && b <= '9') || b == '/' || b == '_' || b == '+' || b == '-') { return .None }
+    }
+    // These count leap seconds, and the two libraries may not agree on them.
+    if name.len() > 6 && std.bytes.eq(name[0..6], b"right/") { return .None }
+    let path = own(b"/usr/share/zoneinfo/")
+    path.push_bytes(name)
+    let .Some(i) = path_info(path) else { return .None }
+    if !i.regular() { return .None }
+    // With the colon it can only be a file, also where the name could be a rule, such as `EST5EDT`.
+    let set = own(b"TZ=:")
+    set.push_bytes(name)
+    set.push_byte(0)
+    .Some(set)
+}
+
+/// Whether the original shows the same as musl at `at`. The two don't always agree on the zone before
+/// the first change that its file lists, which no zone has later than the time this is asked for. And
+/// where a change makes the clock repeat an hour and both are winter time, or both summer time, `%s`
+/// of the original (`counts`) may answer with the other of the two moments.
+priv fn date_agreed(zone: [u8], at: i64, counts: bool) -> bool needs { Sys, std.os.Libc } {
+    let path = own(b"/etc/localtime")
+    if zone.len() > 0 {
+        if zone[3] != ':' { return true }
+        path = own(b"/usr/share/zoneinfo/")
+        path.push_bytes(zone[4..zone.len() - 1])
+    }
+    let data = std.bytes.Bytes.with_capacity(8192)
+    let read = try {
+        let fd = open_read(path)?
+        defer { let _ = Sys.sys_close(fd) }
+        while data.len() < 65536 && fill_more(mut data, fd, 8192)? > 0 {}
+        true
+    } catch { std.os.Errno { .. } => false }
+    // Without the system's own file both mean UTC.
+    if !read { return zone.len() == 0 }
+    // RFC 8536: a header with six counts and a block with times of 32 bits, then both again with 64.
+    let d: [u8] = data.view_of()
+    if d.len() < 44 || d[4] < '2' { return false }
+    let marks = date_big(d, 20, 4) + date_big(d, 24, 4)
+    let second = 44 + marks + date_big(d, 28, 4) * 8 + date_big(d, 32, 4) * 5 + date_big(d, 36, 4) * 6 + date_big(d, 40, 4)
+    if d.len() < second + 44 || date_big(d, second + 28, 4) != 0 { return false }
+    let changes = date_big(d, second + 32, 4)
+    let kinds = date_big(d, second + 36, 4)
+    if changes == 0 { return true }
+    let times = second + 44
+    let picks = times + changes * 8
+    let table = picks + changes
+    if d.len() < table + kinds * 6 { return false }
+    if at < date_signed(d, times, 8) { return false }
+    if !counts { return true }
+    let before: u64 = 0
+    for k in 0..changes {
+        let after = d[picks + k].to_u64()
+        if before >= kinds || after >= kinds { return false }
+        let back = date_signed(d, table + before * 6, 4) - date_signed(d, table + after * 6, 4)
+        let change = date_signed(d, times + k * 8, 8)
+        let summer = d[table + before * 6 + 4] != d[table + after * 6 + 4]
+        if back > 0 && !summer && at >= change - back && at < change + back { return false }
+        before = after
+    }
+    true
+}
+
+/// The same as a number with a sign.
+priv fn date_signed(d: [u8], from: u64, n: u64) -> i64 {
+    let v: i64 = if d[from] >= 128 { -1 } else { 0 }
+    for k in 0..n { v = v * 256 + d[from + k].to_i64() }
+    v
+}
+
+/// The number in `n` bytes at `from`, the highest byte first.
+priv fn date_big(d: [u8], from: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..n { v = v << 8 | d[from + k].to_u64() }
+    v
+}
+
+/// Appends the moment as `f` says, or answers `false` for a format with a part we don't know. That
+/// must not depend on the moment.
+priv fn date_format(mut out: std.bytes.Bytes, f: [u8], d: DateParts) -> bool {
+    let i: u64 = 0
+    while i < f.len() {
+        let plain = std.bytes.find_byte(f, i, f.len(), '%')
+        out.push_bytes(f[i..plain])
+        i = plain + 1
+        if plain == f.len() { break }
+        // `^` asks for capitals. Of the others, which say how to fill up a field, the last one counts; 0 is none.
+        let flag: u8 = 0
+        let capitals = false
+        while i < f.len() && (f[i] == '-' || f[i] == '_' || f[i] == '0' || f[i] == '^') {
+            if f[i] == '^' { capitals = true } else { flag = f[i] }
+            i += 1
+        }
+        let width: u64 = 0
+        while i < f.len() && f[i] >= '0' && f[i] <= '9' && width < 100 { width = width * 10 + (f[i] - '0').to_u64(); i += 1 }
+        let colons: u64 = 0
+        while i < f.len() && f[i] == ':' { colons += 1; i += 1 }
+        if i == f.len() { return false }
+        let what = f[i]
+        i += 1
+        if width > 99 || (colons > 0 && what != 'z') || colons > 3 { return false }
+        if what == 'N' {
+            // How many digits `%-N` leaves depends on the clock.
+            if width > 9 || (flag == '-' && width == 0) || capitals { return false }
+            date_nano(mut out, d.nano, if width == 0 { 9 } else { width }, flag)
+            continue()
+        }
+        let word = what == 'a' || what == 'A' || what == 'b' || what == 'B' || what == 'h'
+        if word {
+            let text = std.bytes.Bytes.new()
+            let _ = date_part(mut text, what, 0, 0, 0, d)
+            let gap = if flag != '-' && width > text.len() { width - text.len() } else { 0 }
+            for _k in 0..gap { out.push_byte(if flag == '0' { '0' } else { ' ' }) }
+            for b in text.view_of() { out.push_byte(if capitals && b >= 'a' { b - 32 } else { b }) }
+            continue()
+        }
+        let number = std.bytes.find_byte(b"YCymdejqHkIlMSuwUWVGg", 0, 21, what) < 21
+        if (width > 0 || capitals) && !number { return false }
+        if !date_part(mut out, what, flag, width, colons, d) { return false }
+    }
+    true
+}
+
+/// One part of a format. `width` counts only for numbers, and 0 leaves them their usual one.
+priv fn date_part(mut out: std.bytes.Bytes, what: u8, flag: u8, width: u64, colons: u64, d: DateParts) -> bool {
+    let year = d.tm.f[5].to_i64() + 1900
+    let hour = d.tm.f[2].to_i64()
+    let half: i64 = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let weekday = d.tm.f[6].to_i64()
+    let monday = (weekday + 6) % 7
+    let day = d.tm.f[7].to_i64()
+    match what {
+        '%' => { if flag != 0 { return false }; out.push_byte('%') }
+        'n' => out.push_byte('\n')
+        't' => out.push_byte('\t')
+        'Y' => date_number(mut out, year, 4, '0', flag, width)
+        'C' => date_number(mut out, year / 100, 2, '0', flag, width)
+        'y' => date_number(mut out, year % 100, 2, '0', flag, width)
+        'm' => date_number(mut out, d.tm.f[4].to_i64() + 1, 2, '0', flag, width)
+        'd' => date_number(mut out, d.tm.f[3].to_i64(), 2, '0', flag, width)
+        'e' => date_number(mut out, d.tm.f[3].to_i64(), 2, ' ', flag, width)
+        'j' => date_number(mut out, day + 1, 3, '0', flag, width)
+        'q' => date_number(mut out, d.tm.f[4].to_i64() / 3 + 1, 1, '0', flag, width)
+        'H' => date_number(mut out, hour, 2, '0', flag, width)
+        'k' => date_number(mut out, hour, 2, ' ', flag, width)
+        'I' => date_number(mut out, half, 2, '0', flag, width)
+        'l' => date_number(mut out, half, 2, ' ', flag, width)
+        'M' => date_number(mut out, d.tm.f[1].to_i64(), 2, '0', flag, width)
+        'S' => date_number(mut out, d.tm.f[0].to_i64(), 2, '0', flag, width)
+        's' => out.push_i64(d.at)
+        'u' => date_number(mut out, monday + 1, 1, '0', flag, width)
+        'w' => date_number(mut out, weekday, 1, '0', flag, width)
+        // The weeks of a year start at its first Sunday, or its first Monday.
+        'U' => date_number(mut out, (day + 7 - weekday) / 7, 2, '0', flag, width)
+        'W' => date_number(mut out, (day + 7 - monday) / 7, 2, '0', flag, width)
+        'V' | 'G' | 'g' => {
+            // An ISO week belongs to the year that has its Thursday.
+            let thursday = day - monday + 3
+            let of = year
+            if thursday < 0 {
+                of = year - 1
+                thursday += date_year_days(of)
+            } else if thursday >= date_year_days(year) {
+                thursday -= date_year_days(year)
+                of = year + 1
+            }
+            if what == 'V' { date_number(mut out, thursday / 7 + 1, 2, '0', flag, width) }
+            else if what == 'G' { date_number(mut out, of, 4, '0', flag, width) }
+            else { date_number(mut out, of % 100, 2, '0', flag, width) }
+        }
+        'a' => out.push_str(DATE_DAYS[weekday.to_u64()][0..3])
+        'A' => out.push_str(DATE_DAYS[weekday.to_u64()])
+        'b' | 'h' => out.push_str(DATE_MONTHS[d.tm.f[4].to_u64()][0..3])
+        'B' => out.push_str(DATE_MONTHS[d.tm.f[4].to_u64()])
+        'p' => out.push_str(if hour < 12 { "AM" } else { "PM" })
+        'P' => out.push_str(if hour < 12 { "am" } else { "pm" })
+        'Z' => out.push_bytes(d.zone)
+        'z' => date_offset(mut out, d, colons, flag)
+        'c' => return date_format(mut out, b"%a %b %e %H:%M:%S %Y", d)
+        // The flag reaches the year of `%D`, though nothing else inside a combined format.
+        'D' => {
+            let _ = date_format(mut out, b"%m/%d/", d)
+            date_number(mut out, year % 100, 2, '0', flag, width)
+        }
+        'x' => return date_format(mut out, b"%m/%d/%y", d)
+        'F' => return date_format(mut out, b"%Y-%m-%d", d)
+        'T' | 'X' => return date_format(mut out, b"%H:%M:%S", d)
+        'R' => return date_format(mut out, b"%H:%M", d)
+        'r' => return date_format(mut out, b"%I:%M:%S %p", d)
+        _ => return false
+    }
+    true
+}
+
+priv fn date_year_days(year: i64) -> i64 {
+    if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 366 } else { 365 }
+}
+
+/// `v`, which is never negative, in at least `usual` places, or `width` if that isn't 0. They are filled
+/// with `pad` unless the flag says otherwise.
+priv fn date_number(mut out: std.bytes.Bytes, v: i64, usual: u64, pad: u8, flag: u8, width: u64) {
+    let least = if width > 0 { width } else { usual }
+    let fill_with = if flag == '_' { ' ' } else if flag == '0' { '0' } else { pad }
+    let places: u64 = 1
+    let rest = v / 10
+    while rest > 0 { places += 1; rest = rest / 10 }
+    if flag != '-' { while places < least { out.push_byte(fill_with); places += 1 } }
+    out.push_i64(v)
+}
+
+/// The first `width` digits of the nanoseconds. Flags change only the zeros at the end, and never the first digit.
+priv fn date_nano(mut out: std.bytes.Bytes, nano: i64, width: u64, flag: u8) {
+    let unit: i64 = 100_000_000
+    let kept: u64 = 1
+    let left = nano
+    for k in 0..width {
+        if left / unit > 0 { kept = k + 1 }
+        left = left % unit
+        if unit > 1 { unit = unit / 10 }
+    }
+    left = nano
+    unit = 100_000_000
+    for k in 0..width {
+        if k < kept || (flag != '-' && flag != '_') { out.push_i64(left / unit) } else if flag == '_' { out.push_byte(' ') }
+        left = left % unit
+        if unit > 1 { unit = unit / 10 }
+    }
+}
+
+/// `%z`, with as many colons as were given.
+priv fn date_offset(mut out: std.bytes.Bytes, d: DateParts, colons: u64, flag: u8) {
+    // A zone without a known offset has a name such as `-00`.
+    let unknown = d.tm.offset == 0 && d.zone.len() > 0 && d.zone.view_of()[0] == '-'
+    let sign: u8 = if d.tm.offset < 0 || unknown { '-' } else { '+' }
+    let s = if d.tm.offset < 0 { -d.tm.offset } else { d.tm.offset }
+    let hours = s / 3600
+    let minutes = s / 60 % 60
+    let text = std.bytes.Bytes.new()
+    let width: u64 = 2
+    if colons == 0 {
+        text.push_i64(hours * 100 + minutes)
+        width = 4
+    } else {
+        text.push_i64(hours)
+        let short = colons == 3
+        if !short || minutes > 0 || s % 60 > 0 {
+            text.push_byte(':')
+            date_number(mut text, minutes, 2, '0', 0, 0)
+            width += 3
+        }
+        if colons == 2 || (short && s % 60 > 0) {
+            text.push_byte(':')
+            date_number(mut text, s % 60, 2, '0', 0, 0)
+            width += 3
+        }
+    }
+    let gap = if text.len() < width { width - text.len() } else { 0 }
+    if flag == '_' { for _k in 0..gap { out.push_byte(' ') } }
+    out.push_byte(sign)
+    if flag != '-' && flag != '_' { for _k in 0..gap { out.push_byte('0') } }
+    out.push_bytes(text)
+}

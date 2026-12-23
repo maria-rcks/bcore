@@ -1,0 +1,302 @@
+/// `basename`, `dirname`, `readlink` and `realpath`. The first two only look at the text.
+namespace bcore
+
+pub fn basename(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs: Vec<Long> = [Long { name: "multiple", takes: .Nothing, id: 'a' }, Long { name: "suffix", takes: .Value, id: 's' }, Long { name: "zero", takes: .Nothing, id: 'z' }]
+    let .Some(p) = parse(c.words, 1, b"+as:z", longs) else { return false }
+    let many = false
+    let end: u8 = '\n'
+    let suffix = std.bytes.Bytes.new()
+    for h in p.hits {
+        if h.id == 'z' { end = 0 } else { many = true }
+        if h.value is .Some(v) { suffix = v.clone() }
+    }
+    let count = p.rest.len()
+    if count == 0 || (!many && count > 2) { return false }
+    if !many && count == 2 {
+        suffix = p.rest[1].clone()
+        count = 1
+    }
+    for i in 0..count {
+        let name = names_last(p.rest[i])
+        let keep = name.len()
+        if suffix.len() < keep && std.bytes.eq(name[keep - suffix.len()..], suffix) { keep -= suffix.len() }
+        c.out.push_bytes(name[..keep])
+        c.out.push_byte(end)
+        c.room()
+    }
+    true
+}
+
+pub fn dirname(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs: Vec<Long> = [Long { name: "zero", takes: .Nothing, id: 'z' }]
+    let .Some(p) = parse(c.words, 1, b"z", longs) else { return false }
+    if p.rest.len() == 0 { return false }
+    let end: u8 = if p.hits.len() > 0 { 0 } else { '\n' }
+    for w in p.rest {
+        let d: [u8] = w.view_of()
+        let to = names_unslashed(d, d.len())
+        if to == 0 {
+            c.out.push_byte(if d.len() > 0 { '/' } else { '.' })
+        } else {
+            while to > 0 && d[to - 1] != '/' { to -= 1 }
+            if to == 0 { c.out.push_byte('.') } else {
+                to = names_unslashed(d, to)
+                if to == 0 { c.out.push_byte('/') } else { c.out.push_bytes(d[..to]) }
+            }
+        }
+        c.out.push_byte(end)
+        c.room()
+    }
+    true
+}
+
+/// Where `d[..to]` ends without its trailing slashes.
+priv fn names_unslashed(d: [u8], to: u64) -> u64 {
+    let n = to
+    while n > 0 && d[n - 1] == '/' { n -= 1 }
+    n
+}
+
+/// The last part of a name without the slashes after it. A name of slashes alone is `/`.
+priv fn names_last(d: [u8]) -> [u8] {
+    let to = names_unslashed(d, d.len())
+    if to == 0 {
+        let one: u64 = if d.len() > 0 { 1 } else { 0 }
+        return d[..one]
+    }
+    let from = to
+    while from > 0 && d[from - 1] != '/' { from -= 1 }
+    d[from..to]
+}
+
+/// What has to exist: everything, everything but the last part, or nothing.
+@derive(Copy, Eq)
+priv enum Must { All, Parents, Nothing }
+
+pub fn readlink(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs: Vec<Long> = [
+        Long { name: "canonicalize", takes: .Nothing, id: 'f' }, Long { name: "canonicalize-existing", takes: .Nothing, id: 'e' },
+        Long { name: "canonicalize-missing", takes: .Nothing, id: 'm' }, Long { name: "no-newline", takes: .Nothing, id: 'n' },
+        Long { name: "quiet", takes: .Nothing, id: 'q' }, Long { name: "silent", takes: .Nothing, id: 'q' },
+        Long { name: "verbose", takes: .Nothing, id: 'v' }, Long { name: "zero", takes: .Nothing, id: 'z' }]
+    let .Some(p) = parse(c.words, 1, b"femnqsvz", longs) else { return false }
+    let must: Option<Must> = .None
+    let r = NameRun { end: .Some('\n'), loud: false }
+    let bare = false
+    for h in p.hits {
+        match h.id {
+            'f' => { must = .Some(.Parents) }
+            'e' => { must = .Some(.All) }
+            'm' => { must = .Some(.Nothing) }
+            'n' => { bare = true }
+            'v' => { r.loud = true }
+            'z' => { r.end = .Some(0) }
+            _ => { r.loud = false }
+        }
+    }
+    if p.rest.len() == 0 { return false }
+    if must is .Some(m) { return names_resolve_all(mut c, p.rest, m, mut r, bare) }
+    names_bare(mut c, p.rest, mut r, bare)
+    let buf = std.bytes.Bytes.zeroed(256)
+    for w in p.rest {
+        let n = names_link(cpath(w), mut buf)
+        if n < 0 {
+            if !names_failed(mut c, mut r, w, (0 - n).to_i32()) { return false }
+        } else {
+            names_print(mut c, r, buf.view_range(0, n.to_u64()))
+        }
+    }
+    true
+}
+
+pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs: Vec<Long> = [
+        Long { name: "canonicalize-existing", takes: .Nothing, id: 'e' }, Long { name: "canonicalize-missing", takes: .Nothing, id: 'm' },
+        Long { name: "logical", takes: .Nothing, id: 'L' }, Long { name: "physical", takes: .Nothing, id: 'P' },
+        Long { name: "quiet", takes: .Nothing, id: 'q' }, Long { name: "strip", takes: .Nothing, id: 's' },
+        Long { name: "no-symlinks", takes: .Nothing, id: 's' }, Long { name: "relative-to", takes: .Value, id: 'r' },
+        Long { name: "relative-base", takes: .Value, id: 'b' }, Long { name: "zero", takes: .Nothing, id: 'z' }]
+    let .Some(p) = parse(c.words, 1, b"emLPqsz", longs) else { return false }
+    let must: Must = .Parents
+    let r = NameRun { end: .Some('\n'), loud: true }
+    for h in p.hits {
+        match h.id {
+            'e' => { must = .All }
+            'm' => { must = .Nothing }
+            'P' => {}
+            'q' => { r.loud = false }
+            'z' => { r.end = .Some(0) }
+            _ => return false
+        }
+    }
+    if p.rest.len() == 0 { return false }
+    names_resolve_all(mut c, p.rest, must, mut r, false)
+}
+
+/// `end` follows each name; `loud` says whether failures are reported, and `said` whether one was.
+priv struct NameRun { end: Option<u8>, loud: bool, said: bool = false }
+
+/// `-n` leaves out the end of a single name. With more it only earns a warning.
+priv fn names_bare(mut c: Ctx, names: Vec<std.bytes.Bytes>, mut r: NameRun, bare: bool) needs { Sys, std.os.Libc } {
+    if !bare { return }
+    if names.len() == 1 { r.end = .None; return }
+    c.complain("ignoring --no-newline with multiple arguments", 0)
+    c.status = 0
+    r.said = true
+}
+
+priv fn names_print(mut c: Ctx, r: NameRun, name: [u8]) needs { Sys, std.os.Libc } {
+    c.out.push_bytes(name)
+    if r.end is .Some(b) { c.out.push_byte(b) }
+    c.room()
+}
+
+/// Reports a name, or answers `false` when the original should run instead: it knows best how to
+/// quote an odd name, and as long as nothing has left this process it can still start over.
+priv fn names_failed(mut c: Ctx, mut r: NameRun, name: [u8], code: i32) -> bool needs { Sys, std.os.Libc } {
+    if r.loud {
+        if !r.said && !c.wrote && !names_plain(name) { return false }
+        c.complain(quoted(name, false), code)
+        r.said = true
+    }
+    c.status = 1
+    true
+}
+
+priv fn names_plain(name: [u8]) -> bool {
+    for b in name {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '_' || b == '-') { return false }
+    }
+    name.len() > 0
+}
+
+priv fn names_resolve_all(mut c: Ctx, names: Vec<std.bytes.Bytes>, must: Must, mut r: NameRun, bare: bool) -> bool needs { Sys, std.os.Libc } {
+    let here = std.bytes.Bytes.new()
+    for w in names {
+        if w.len() == 0 || w.view_of()[0] == '/' { continue }
+        // Without a current folder every relative name fails, for reasons the original words.
+        here = std.bytes.Bytes.zeroed(256)
+        if Sys.sys_getcwd(mut here.slice_mut(0, 256)) == 0 {
+            here = std.bytes.Bytes.zeroed(4097)
+            if Sys.sys_getcwd(mut here.slice_mut(0, 4097)) == 0 { return false }
+        }
+        let n = std.bytes.find_byte(here, 0, here.len(), 0)
+        if n < 2 { n = 0 }
+        here.truncate(n)
+        break
+    }
+    names_bare(mut c, names, mut r, bare)
+    let buf = std.bytes.Bytes.zeroed(256)
+    let path = std.bytes.Bytes.with_capacity(256)
+    for w in names {
+        let code = names_resolve(w, must, here, mut path, mut buf)
+        if code == ENDLESS && !r.said && !c.wrote { return false }
+        if code != 0 {
+            if !names_failed(mut c, mut r, w, if code == ENDLESS { ELOOP } else { code }) { return false }
+        } else {
+            names_print(mut c, r, path)
+        }
+    }
+    true
+}
+
+priv const EINVAL: i32 = 22
+/// Not an error of the system: links that lead on and on without ever coming back to the same place.
+priv const ENDLESS: i32 = -1
+/// So many links are followed before circles are looked for. It decides which name of a circle `-m` prints.
+priv const FREE_LINKS: u64 = 20
+priv const MOST_LINKS: u64 = 4000
+
+/// Puts the full name behind `name` into `path` and returns 0, or returns the error. `rest` is what is
+/// still to be walked; a link's text takes the place of its name there.
+priv fn names_resolve(name: [u8], must: Must, here: [u8], mut path: std.bytes.Bytes, mut buf: std.bytes.Bytes) -> i32 needs { Sys, std.os.Libc } {
+    path.clear()
+    if name.len() == 0 { return ENOENT }
+    if name[0] != '/' { path.push_bytes(here) }
+    let rest = own(name)
+    let at: u64 = 0
+    let links: u64 = 0
+    let seen: Vec<std.bytes.Bytes> = []
+    loop {
+        at = names_skip(rest, at)
+        if at == rest.len() { break }
+        let e = std.bytes.find_byte(rest, at, rest.len(), '/')
+        if names_dots(rest, at, 1) { at = e; continue() }
+        let parent = path.len()
+        if names_dots(rest, at, 2) {
+            while parent > 0 && path.view_of()[parent - 1] != '/' { parent -= 1 }
+            path.truncate(if parent > 0 { parent - 1 } else { 0 })
+            at = e
+            continue()
+        }
+        path.push_byte('/')
+        path.push_bytes(rest.view_range(at, e))
+        path.push_byte(0)
+        let n = names_link(path, mut buf)
+        path.truncate(path.len() - 1)
+        if n >= 0 {
+            links += 1
+            if links > MOST_LINKS { return ENDLESS }
+            let round = false
+            if links > FREE_LINKS {
+                let place = own(path.view_range(0, parent))
+                place.push_byte(0)
+                place.push_bytes(rest.view_range(at, rest.len()))
+                for s in seen { if std.bytes.eq(s, place) { round = true; break } }
+                if !round { seen.push(move place) }
+            }
+            if !round {
+                let next = std.bytes.Bytes.with_capacity(n.to_u64() + rest.len() - e)
+                next.push_bytes(buf.view_range(0, n.to_u64()))
+                next.push_bytes(rest.view_range(e, rest.len()))
+                path.truncate(if next.len() > 0 && next.view_of()[0] == '/' { 0 } else { parent })
+                rest = move next
+                at = 0
+                continue()
+            }
+            if must != .Nothing { return ELOOP }
+        } else if must != .Nothing {
+            let code = (0 - n).to_i32()
+            let after = names_skip(rest, e)
+            if code != EINVAL {
+                if must == .All || code != ENOENT || after < rest.len() { return code }
+            } else if e < rest.len() && (after == rest.len() || names_dots(rest, after, 1) || names_dots(rest, after, 2)) {
+                // It exists and isn't a link. What follows asks for a folder without looking inside.
+                path.push_str("/\0")
+                let bad: i32 = try { let _ = Sys.sys_access_at(-100, path.view_of(), 0, 0)?; 0 } catch { std.os.Errno { code } => code }
+                path.truncate(path.len() - 2)
+                if bad != 0 { return bad }
+            }
+        }
+        at = e
+        continue()
+    }
+    if path.len() == 0 { path.push_byte('/') }
+    0
+}
+
+priv fn names_skip(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && d[at] == '/' { at += 1 }
+    at
+}
+
+/// Whether the part of a name at `at` is exactly `count` dots.
+priv fn names_dots(d: [u8], at: u64, count: u64) -> bool {
+    if d.len() < at + count || (d.len() > at + count && d[at + count] != '/') { return false }
+    for i in at..at + count { if d[i] != '.' { return false } }
+    true
+}
+
+/// The length of the link's text, now in `buf`, or the error below zero. `path` ends in a NUL.
+priv fn names_link(path: [u8], mut buf: std.bytes.Bytes) -> i64 needs { Sys, std.os.Libc } {
+    loop {
+        let size = buf.len()
+        let n: i64 = try { Sys.sys_readlink(path, mut buf.slice_mut(0, size))? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+        // A full buffer may have cut the text short.
+        if n < size.to_i64() { break n }
+        buf = std.bytes.Bytes.zeroed(size * 4)
+        continue()
+    }
+}

@@ -1,0 +1,138 @@
+/// Command lines, read the way POSIX describes `getopt`, with long options besides.
+namespace bcore
+
+/// Whether an option has a value. `Maybe` is one that only counts in the same word.
+@derive(Copy, Eq)
+pub enum Takes { Nothing, Value, Maybe }
+
+pub struct Long { name: str, takes: Takes, id: u8 }
+
+pub struct Hit { id: u8, value: Option<std.bytes.Bytes> }
+
+/// The options and the operands, each in the order given.
+pub struct Parsed { hits: Vec<Hit>, rest: Vec<std.bytes.Bytes> }
+
+/// Reads `words` without the first `skip`. `shorts` is a list as `getopt` takes it. `None` is for what the
+/// original has to answer: all that it refuses, `--help` and `--version`.
+pub fn parse(words: Vec<std.bytes.Bytes>, skip: u64, shorts: [u8], longs: [Long]) -> Option<Parsed> {
+    let p = Parsed { hits: [], rest: [] }
+    let early = shorts.len() > 0 && shorts[0] == '+'
+    let ended = false
+    let i = skip
+    while i < words.len() {
+        let w: [u8] = words[i]
+        i += 1
+        if ended || w.len() < 2 || w[0] != '-' {
+            p.rest.push(own(w))
+            if early { ended = true }
+            continue
+        }
+        if w[1] == '-' {
+            if w.len() == 2 { ended = true; continue }
+            let eq = std.bytes.find_byte(w, 2, w.len(), '=')
+            let k = opts_long(w[2..eq], longs)?
+            let value: Option<std.bytes.Bytes> = .None
+            if eq < w.len() {
+                if longs[k].takes == .Nothing { return .None }
+                value = .Some(own(w[eq + 1..]))
+            } else if longs[k].takes == .Value {
+                if i >= words.len() { return .None }
+                value = .Some(own(words[i]))
+                i += 1
+            }
+            p.hits.push(Hit { id: longs[k].id, value: move value })
+            continue
+        }
+        let at: u64 = 1
+        while at < w.len() {
+            let id = w[at]
+            at += 1
+            let takes = opts_short(shorts, id)?
+            let value: Option<std.bytes.Bytes> = .None
+            if takes != .Nothing && at < w.len() {
+                value = .Some(own(w[at..]))
+                at = w.len()
+            } else if takes == .Value {
+                if i >= words.len() { return .None }
+                value = .Some(own(words[i]))
+                i += 1
+            }
+            p.hits.push(Hit { id, value: move value })
+        }
+    }
+    .Some(p)
+}
+
+/// What the letter takes, or `None` if it isn't in the list.
+priv fn opts_short(shorts: [u8], letter: u8) -> Option<Takes> {
+    let at: u64 = if shorts.len() > 0 && shorts[0] == '+' { 1 } else { 0 }
+    while at < shorts.len() {
+        let id = shorts[at]
+        let marks: u64 = 0
+        at += 1
+        while at < shorts.len() && shorts[at] == ':' { marks += 1; at += 1 }
+        if id == letter { return .Some(if marks == 0 { .Nothing } else if marks == 1 { .Value } else { .Maybe }) }
+    }
+    .None
+}
+
+/// Which option `name` means, spelled out or shortened. `None` if there is none, more than one, or if it
+/// could be `--help` or `--version`.
+priv fn opts_long(name: [u8], longs: [Long]) -> Option<u64> {
+    for k in 0..longs.len() { if std.bytes.eq(longs[k].name, name) { return .Some(k) } }
+    if std.bytes.starts_with(b"help", name) || std.bytes.starts_with(b"version", name) { return .None }
+    let found: Option<u64> = .None
+    for k in 0..longs.len() {
+        if !std.bytes.starts_with(longs[k].name, name) { continue }
+        if found is .Some(f) {
+            // Two names for the same thing don't stand in each other's way.
+            if longs[f].id != longs[k].id || longs[f].takes != longs[k].takes { return .None }
+        } else { found = .Some(k) }
+    }
+    found
+}
+
+/// A copy that belongs to the caller.
+pub fn own(d: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(d.len())
+    b.push_bytes(d)
+    b
+}
+
+/// A number as `head -c` takes it: blanks, a plus sign, digits and a unit. What is too large becomes the
+/// largest number.
+pub fn count_of(text: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at < text.len() && std.bytes.is_space(text[at]) { at += 1 }
+    if at < text.len() && text[at] == '+' { at += 1 }
+    let first = at
+    let n: u64 = 0
+    let huge = false
+    while at < text.len() && text[at] >= '0' && text[at] <= '9' {
+        let v = (text[at] - '0').to_u64()
+        if n > (std.u64.MAX - v) / 10 { huge = true } else { n = n * 10 + v }
+        at += 1
+    }
+    if at == first { return .None }
+    let unit = opts_unit(text[at..])?
+    .Some(if huge || n > std.u64.MAX / unit { std.u64.MAX } else { n * unit })
+}
+
+/// How much a unit stands for, 1 if there is none.
+priv fn opts_unit(d: [u8]) -> Option<u64> {
+    if d.len() == 0 { return .Some(1) }
+    if std.bytes.eq(d, b"b") { return .Some(512) }
+    let power: u64 = match d[0] {
+        'k' | 'K' => 1
+        'm' | 'M' => 2
+        'G' => 3
+        'T' => 4
+        'P' => 5
+        'E' => 6
+        _ => return .None
+    }
+    let base: u64 = if d.len() == 1 || std.bytes.eq(d[1..], b"iB") { 1024 } else if std.bytes.eq(d[1..], b"B") { 1000 } else { return .None }
+    let n: u64 = 1
+    for _k in 0..power { n *= base }
+    .Some(n)
+}

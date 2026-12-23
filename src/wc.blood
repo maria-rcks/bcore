@@ -1,0 +1,271 @@
+/// `wc`: lines, words, characters and bytes. `-L`, `--total` and `--files0-from` go to the original,
+/// and so do names that it would refuse or print in quotes.
+namespace bcore
+
+priv const WC_BLOCK: u64 = 262144
+
+@derive(Copy)
+priv struct Wc {
+    lines: bool = false
+    words: bool = false
+    chars: bool = false
+    bytes: bool = false
+    /// Whether characters are UTF-8 rather than single bytes.
+    wide: bool = false
+}
+
+@derive(Copy)
+priv struct WcSum { lines: u64, words: u64, chars: u64, bytes: u64 }
+
+pub fn wc(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs: [Long; 4] = [
+        Long { name: "lines", takes: .Nothing, id: 'l' }, Long { name: "words", takes: .Nothing, id: 'w' },
+        Long { name: "chars", takes: .Nothing, id: 'm' }, Long { name: "bytes", takes: .Nothing, id: 'c' },
+    ]
+    let .Some(p) = parse(c.words, 1, b"clmw", longs) else { return false }
+    let w = Wc {}
+    for h in p.hits {
+        match h.id {
+            'l' => { w.lines = true }
+            'w' => { w.words = true }
+            'm' => { w.chars = true }
+            _ => { w.bytes = true }
+        }
+    }
+    if p.hits.len() == 0 { w.lines = true; w.words = true; w.bytes = true }
+    if w.words || w.chars {
+        let .Some(utf8) = utf8_locale() else { return false }
+        w.wide = utf8
+    }
+    for name in p.rest { if name.len() == 0 || std.bytes.find_byte(name, 0, name.len(), '\n') < name.len() { return false } }
+
+    if !w.lines && !w.words && !w.chars && wc_odd_start(p.rest) { return false }
+    let named = p.rest.len() > 0
+    if !named { p.rest.push(own(b"-")) }
+    let width = wc_width(p.rest, w)
+    let buf = std.bytes.Bytes.with_capacity(if w.lines || w.words || w.chars { WC_BLOCK } else { 4096 })
+    let total = WcSum { lines: 0, words: 0, chars: 0, bytes: 0 }
+    for name in p.rest {
+        match c.open(name, .Bare) {
+            .Original => return false
+            .Skip => {}
+            .Open(fd) => {
+                let sum = WcSum { lines: 0, words: 0, chars: 0, bytes: 0 }
+                let failed: i32 = try { wc_file(fd, w, mut buf, mut sum)?; 0 } catch { std.os.Errno { code } => code }
+                wc_print(mut c, w, sum, width, if named { name.clone() } else { std.bytes.Bytes.new() })
+                if failed != 0 { if named { c.complain(quoted(name, false), failed) } else { c.complain("'standard input'", failed) } }
+                c.close(fd)
+                total.lines += sum.lines
+                total.words += sum.words
+                total.chars += sum.chars
+                total.bytes += sum.bytes
+            }
+        }
+    }
+    if p.rest.len() > 1 { wc_print(mut c, w, total, width, b"total") }
+    true
+}
+
+/// Whether standard input is a file of whole pages that was already read in part. The original's `-c`
+/// gives a number of its own for what is left of one.
+priv fn wc_odd_start(names: Vec<std.bytes.Bytes>) -> bool needs { Sys, std.os.Libc } {
+    let used = names.len() == 0
+    for name in names { if std.bytes.eq(name, b"-") { used = true } }
+    if !used { return false }
+    let .Some(i) = file_info(0) else { return false }
+    if !i.regular() || i.size % 4096 != 0 { return false }
+    (seek(0, 0, std.os.SEEK_CUR) ?? 0) > 0
+}
+
+/// How wide every number is printed: as wide as the size of all the regular files together, and at
+/// least 7 if anything else is among them. A single number for a single file stands alone.
+priv fn wc_width(names: Vec<std.bytes.Bytes>, w: Wc) -> u64 needs { Sys, std.os.Libc } {
+    let columns: u64 = 0
+    for on in [w.lines, w.words, w.chars, w.bytes] { if on { columns += 1 } }
+    if columns == 1 && names.len() == 1 { return 1 }
+    let least: u64 = 1
+    let size: u64 = 0
+    for name in names {
+        let info = if std.bytes.eq(name, b"-") { file_info(0) } else { path_info(name) }
+        if info is .Some(i) { if i.regular() { size += i.size } else { least = 7 } }
+    }
+    let digits = std.text.decimal_len(size)
+    if digits > least { digits } else { least }
+}
+
+/// Prints one row, which the original writes out at once.
+priv fn wc_print(mut c: Ctx, w: Wc, s: WcSum, width: u64, name: [u8]) needs { Sys, std.os.Libc } {
+    let first = true
+    for (on, v) in [(w.lines, s.lines), (w.words, s.words), (w.chars, s.chars), (w.bytes, s.bytes)] {
+        if !on { continue }
+        if !first { c.out.push_byte(' ') }
+        first = false
+        for _k in std.text.decimal_len(v)..width { c.out.push_byte(' ') }
+        c.out.push_u64(v)
+    }
+    if name.len() > 0 {
+        c.out.push_byte(' ')
+        c.out.push_bytes(name)
+    }
+    c.out.push_byte('\n')
+    c.flush_unseen()
+}
+
+priv fn wc_file(fd: i32, w: Wc, mut buf: std.bytes.Bytes, mut s: WcSum) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    if !w.lines && !w.words && !w.chars { s.bytes = wc_size(fd, mut buf)?; return }
+    let in_word = false
+    buf.clear()
+    loop {
+        // What the last read left of a character that goes on in this one.
+        let held = buf.len()
+        let got = fill_more(mut buf, fd, WC_BLOCK - held)?
+        s.bytes += got
+        let d = buf.view_of()
+        // A character may go on in the next read. At the end, what is left of one is just bytes.
+        let stop = if got > 0 && w.wide { wc_whole(d) } else { d.len() }
+        if w.lines && !w.words { s.lines += std.bytes.count_byte(d[0..stop], '\n') }
+        if w.words {
+            let from: u64 = 0
+            // A wider blank that two reads share ends a word, and to the original it is also the first
+            // character of the next one.
+            if held > 0 && stop > 0 {
+                let len = wc_char(d, 0)
+                if wc_gap(d, 0, len) {
+                    s.words += 1
+                    in_word = true
+                    from = len
+                }
+            }
+            wc_words(d[from..stop], w, mut s, mut in_word)
+        }
+        if w.chars { s.chars += if w.wide { wc_chars(d[0..stop]) } else { stop } }
+        if got == 0 { break }
+        buf.consume(stop)
+        continue()
+    }
+}
+
+/// The bytes from the current position to the end. A file that knows its size isn't read, only
+/// passed over. Whole pages are read after all: the kernel's own files claim one and hold less.
+priv fn wc_size(fd: i32, mut buf: std.bytes.Bytes) -> u64 needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let n: u64 = 0
+    if file_info(fd) is .Some(i) && i.regular() && i.size > 0 && (i.size % 4096 != 0 || i.size > 1048576) {
+        if seek(fd, 0, std.os.SEEK_CUR) is .Some(at) && at < i.size {
+            if seek(fd, i.size.to_i64(), std.os.SEEK_SET) is .Some(_) { return i.size - at }
+        }
+    }
+    loop {
+        let got = fill(mut buf, fd, WC_BLOCK)?
+        if got == 0 { break n }
+        n += got
+        continue()
+    }
+}
+
+/// How long a character is that starts with `b`, as glibc has it: up to six bytes. 0 if none does.
+@inline
+priv fn wc_long(b: u8) -> u64 {
+    if b < 0x80 { 1 } else if b < 0xc2 { 0 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else if b < 0xf8 { 4 } else if b < 0xfc { 5 } else if b < 0xfe { 6 } else { 0 }
+}
+
+/// The length of the character at `at`, or 0 for a byte that belongs to none.
+priv fn wc_char(d: [u8], at: u64) -> u64 {
+    let n = wc_long(d[at])
+    if n < 2 { return n }
+    if d.len() - at < n { return 0 }
+    for k in 1..n { if d[at + k] & 0xc0 != 0x80 { return 0 } }
+    let c = d[at + 1]
+    let bad = match d[at] {
+        0xe0 => c < 0xa0
+        0xed => c >= 0xa0
+        0xf0 => c < 0x90
+        0xf8 => c < 0x88
+        0xfc => c < 0x84
+        _ => false
+    }
+    if bad { 0 } else { n }
+}
+
+/// Where the last character begins if `d` ends before it does, or else the end of `d`.
+priv fn wc_whole(d: [u8]) -> u64 {
+    for back in 1..6 {
+        if back > d.len() { break }
+        let at = d.len() - back
+        if d[at] & 0xc0 == 0x80 { continue }
+        return if wc_long(d[at]) > back { at } else { d.len() }
+    }
+    d.len()
+}
+
+@overflow(wrap)
+priv fn wc_chars(all: [u8]) -> u64 {
+    // As long as there is only ASCII, every byte is a character.
+    let plain: u64 = 0
+    while plain + 128 <= all.len() {
+        let a = std.simd.u8x32.load_slice(all, plain) | std.simd.u8x32.load_slice(all, plain + 32)
+        let b = std.simd.u8x32.load_slice(all, plain + 64) | std.simd.u8x32.load_slice(all, plain + 96)
+        if (a | b >= std.simd.u8x32.splat(128)).bitmask() != 0 { break }
+        plain += 128
+    }
+    plain + wc_wide_chars(all[plain..])
+}
+
+@overflow(wrap)
+priv fn wc_wide_chars(d: [u8]) -> u64 {
+    // In sound text, every byte that doesn't continue a character is one.
+    if std.bytes.is_valid_utf8(d) {
+        let inner: u64 = 0
+        let at: u64 = 0
+        while at + 32 <= d.len() {
+            inner += std.simd.u8x32.in_range(std.simd.u8x32.load_slice(d, at), 0x80, 0xbf).bitmask().popcount().to_u64()
+            at += 32
+        }
+        while at < d.len() { if d[at] & 0xc0 == 0x80 { inner += 1 }; at += 1 }
+        return d.len() - inner
+    }
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let len = wc_char(d, at)
+        if len > 0 { n += 1; at += len } else { at += 1 }
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn wc_words(d: [u8], w: Wc, mut s: WcSum, mut in_word: bool) {
+    let at: u64 = 0
+    while at < d.len() {
+        at = count_words(d, at, w.wide, w.lines, mut s.words, mut s.lines, mut in_word)
+        // What the engine left: a block with wider characters, or the last few bytes.
+        let stop = if at + 32 < d.len() { at + 32 } else { d.len() }
+        while at < stop {
+            let b = d[at]
+            let len: u64 = 1
+            let gap = false
+            if b < 0x80 || !w.wide {
+                gap = b == ' ' || (b >= 9 && b <= 13) || (b == 0xa0 && !w.wide)
+                if b == '\n' && w.lines { s.lines += 1 }
+            } else {
+                len = wc_char(d, at)
+                gap = wc_gap(d, at, len)
+                if len == 0 { len = 1 }
+            }
+            if gap { in_word = false } else if !in_word { in_word = true; s.words += 1 }
+            at += len
+        }
+    }
+}
+
+/// Whether the character of `len` bytes at `at` is a blank past ASCII: U+00A0, U+1680, U+2000 to U+200A,
+/// U+2028, U+2029, U+202F, U+205F, U+2060 or U+3000.
+@inline
+priv fn wc_gap(d: [u8], at: u64, len: u64) -> bool {
+    if len == 2 { return d[at] == 0xc2 && d[at + 1] == 0xa0 }
+    if len != 3 { return false }
+    let a = d[at]
+    let b = d[at + 1]
+    let c = d[at + 2]
+    if a == 0xe2 { return (b == 0x80 && (c <= 0x8a || c == 0xa8 || c == 0xa9 || c == 0xaf)) || (b == 0x81 && (c == 0x9f || c == 0xa0)) }
+    (a == 0xe1 && b == 0x9a && c == 0x80) || (a == 0xe3 && b == 0x80 && c == 0x80)
+}

@@ -1,0 +1,210 @@
+/// `nl`: lines with numbers, counted anew in each section of a logical page.
+namespace bcore
+
+@derive(Copy, Eq)
+priv enum NlAlign { Left, Right, Zeros }
+
+/// The options, and where the numbering is.
+priv struct Nl {
+    /// Which lines get a number in the footer, body and header: `a`, `t` or `n`.
+    styles: [u8; 3]
+    /// What marks a section when it is a line by itself: once for a footer, twice, or three times. Empty for never.
+    mark: std.bytes.Bytes
+    align: NlAlign = .Right
+    width: u64 = 6
+    /// What comes after a number, and what stands in for both. Each has 32 bytes to spare, for `copy_span`.
+    sep: std.bytes.Bytes
+    pad: std.bytes.Bytes
+    first: i64 = 1
+    step: i64 = 1
+    join: u64 = 1
+    keep: bool = false
+    next: i64 = 1
+    /// The next number would be too large, which matters only once a line needs it.
+    over: bool = false
+    style: u8 = 't'
+    empty: u64 = 0
+}
+
+pub fn nl(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "header-numbering", takes: .Value, id: 'h' }, Long { name: "body-numbering", takes: .Value, id: 'b' },
+        Long { name: "footer-numbering", takes: .Value, id: 'f' }, Long { name: "starting-line-number", takes: .Value, id: 'v' },
+        Long { name: "line-increment", takes: .Value, id: 'i' }, Long { name: "no-renumber", takes: .Nothing, id: 'p' },
+        Long { name: "join-blank-lines", takes: .Value, id: 'l' }, Long { name: "number-separator", takes: .Value, id: 's' },
+        Long { name: "number-width", takes: .Value, id: 'w' }, Long { name: "number-format", takes: .Value, id: 'n' },
+        Long { name: "section-delimiter", takes: .Value, id: 'd' },
+    ]
+    let .Some(p) = parse(c.words, 1, b"h:b:f:v:i:pl:s:w:n:d:", longs) else { return false }
+    let s = Nl { styles: ['n', 't', 'n'], mark: own(b"\\:"), sep: own(b"\t"), pad: std.bytes.Bytes.new() }
+    for h in p.hits {
+        if h.value is .Some(v) { if !nl_option(mut s, h.id, v) { return false } } else { s.keep = true }
+    }
+    s.next = s.first
+    s.style = s.styles[1]
+    let spare: [u8; 32] = [0; 32]
+    for _i in 0..s.width + s.sep.len() { s.pad.push_byte(' ') }
+    s.pad.push_bytes(spare)
+    s.sep.push_bytes(spare)
+    if p.rest.len() == 0 { p.rest.push(own(b"-")) }
+    c.unseen = true
+    let buf = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    for name in p.rest {
+        match c.open(name, .Bare) {
+            .Original => return false
+            .Skip => {}
+            .Open { fd } => {
+                try { nl_file(mut c, mut s, fd, mut buf, mut out)? } catch { std.os.Errno { code } => c.complain(quoted(name, false), code) }
+                c.close(fd)
+            }
+        }
+    }
+    true
+}
+
+/// Takes an option with a value, or answers `false` for what the original has to judge.
+priv fn nl_option(mut s: Nl, id: u8, v: [u8]) -> bool {
+    match id {
+        'h' | 'b' | 'f' => {
+            if v.len() == 0 || (v[0] != 'a' && v[0] != 't' && v[0] != 'n') { return false }
+            let part: u64 = if id == 'f' { 0 } else if id == 'b' { 1 } else { 2 }
+            s.styles[part] = v[0]
+        }
+        'n' => { s.align = if std.bytes.eq(v, b"ln") { .Left } else if std.bytes.eq(v, b"rn") { .Right } else if std.bytes.eq(v, b"rz") { .Zeros } else { return false } }
+        's' => { s.sep = own(v) }
+        'd' => {
+            // What one character is depends on the locale.
+            if !std.bytes.is_ascii(v) { return false }
+            s.mark = own(v)
+            if v.len() == 1 { s.mark.push_byte(':') }
+        }
+        _ => {
+            let .Some(n) = nl_number(v) else { return false }
+            if id == 'v' { s.first = n; return true }
+            if id == 'i' { s.step = n; return true }
+            if n < 0 { return false }
+            if id == 'l' { s.join = n.to_u64(); return true }
+            if n == 0 || n > 4096 { return false }
+            s.width = n.to_u64()
+        }
+    }
+    true
+}
+
+/// A whole number, perhaps with blanks before it and a sign. `None` for anything else.
+priv fn nl_number(v: [u8]) -> Option<i64> {
+    let i: u64 = 0
+    while i < v.len() && std.bytes.is_space(v[i]) { i += 1 }
+    let minus = i < v.len() && v[i] == '-'
+    if minus || (i < v.len() && v[i] == '+') { i += 1 }
+    // Up to 18 digits always fit.
+    if i == v.len() || lines_digits(v, i) != v.len() || v.len() - i > 18 { return .None }
+    let .Some(n) = count_of(v[i..]) else { return .None }
+    .Some(if minus { 0 - n.to_i64() } else { n.to_i64() })
+}
+
+priv fn nl_file(mut c: Ctx, mut s: Nl, fd: i32, mut buf: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    buf.clear()
+    while true {
+        c.tick(fd)
+        let had = buf.len()
+        let got = fill_more(mut buf, fd, 65536)?
+        let to = buf.len()
+        if got > 0 {
+            let .Some(k) = std.bytes.rfind_byte(buf.view_range(had, to), '\n') else { continue }
+            to = had + k + 1
+        }
+        if to > 0 { nl_block(mut c, mut s, buf.view_range(0, to), mut out) }
+        if got == 0 { break }
+        buf.consume(to)
+    }
+}
+
+/// Prints whole lines. Only the last one of a file may lack its end, and gets one.
+priv fn nl_block(mut c: Ctx, mut s: Nl, d: [u8], mut out: std.bytes.Bytes) needs { Sys, std.os.Libc } {
+    let most = d.len() + (std.bytes.count_byte(d, '\n') + 1) * (s.pad.len() + 24) + 64
+    if out.len() < most { out = std.bytes.Bytes.zeroed(most) }
+    let size = out.len()
+    let stuck = false
+    let n = nl_lines(mut s, d, mut out.slice_mut(0, size), mut stuck)
+    c.put(out.view_range(0, n))
+    if stuck { c.die(b"line number overflow", 0) }
+}
+
+@overflow(wrap)
+priv fn nl_lines(mut s: Nl, d: [u8], mut out: [u8], mut stuck: bool) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 0
+    let unit = s.mark.len()
+    let lead: u8 = if unit > 0 { s.mark.view_of()[0] } else { 0 }
+    let after = s.sep.len() - 32
+    let gap = s.pad.len() - 32
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        let len = e - at
+        if unit > 0 && len > 0 && d[at] == lead && len <= unit * 3 {
+            let part = nl_section(d[at..e], s.mark)
+            if part > 0 {
+                s.style = s.styles[part - 1]
+                if !s.keep { s.next = s.first; s.over = false }
+                out[n] = '\n'
+                n += 1
+                at = e + 1
+                continue
+            }
+        }
+        let counts = false
+        if s.style == 'a' {
+            counts = true
+            if s.join > 1 {
+                s.empty = if len > 0 { 0 } else { s.empty + 1 }
+                if len == 0 { counts = s.empty == s.join }
+                if counts { s.empty = 0 }
+            }
+        } else if s.style == 't' { counts = len > 0 }
+        if counts {
+            if s.over { stuck = true; return n }
+            n = nl_put(s.next, s.align, s.width, mut out, n)
+            n = copy_span(s.sep, 0, after, mut out, n)
+            let next = s.next + s.step
+            s.over = if s.step >= 0 { next < s.next } else { next > s.next }
+            s.next = next
+        } else { n = copy_span(s.pad, 0, gap, mut out, n) }
+        n = copy_span(d, at, e, mut out, n)
+        out[n] = '\n'
+        n += 1
+        at = e + 1
+    }
+    n
+}
+
+/// How often `line` repeats the mark, if it is nothing else, and 0 if not.
+priv fn nl_section(line: [u8], mark: [u8]) -> u64 {
+    let unit = mark.len()
+    if line.len() % unit != 0 { return 0 }
+    for i in 0..line.len() { if line[i] != mark[i % unit] { return 0 } }
+    line.len() / unit
+}
+
+@overflow(wrap)
+priv fn nl_put(v: i64, align: NlAlign, width: u64, mut out: [u8], n: u64) -> u64 {
+    let minus = v < 0
+    let left: u64 = if minus { (0 - (v + 1)).to_u64() + 1 } else { v.to_u64() }
+    let size = std.text.decimal_len(left) + (if minus { 1 } else { 0 })
+    let full = if size < width { width } else { size }
+    let k = n + full
+    if align == .Left {
+        while k > n + size { k -= 1; out[k] = ' ' }
+    }
+    let stop = k - size + (if minus { 1 } else { 0 })
+    while k > stop {
+        k -= 1
+        out[k] = '0' + (left % 10).to_u8()
+        left /= 10
+    }
+    if align == .Zeros { while k > n { k -= 1; out[k] = '0' } }
+    if minus { if align == .Zeros { out[n] = '-' } else { k -= 1; out[k] = '-' } }
+    while k > n { k -= 1; out[k] = ' ' }
+    n + full
+}

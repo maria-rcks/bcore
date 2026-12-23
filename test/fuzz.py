@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Run our binary and GNU's on the same random command lines and compare everything visible.
+
+usage: fuzz.py OURS ORIGINALS_DIR [--tools head,cat] [--seconds 40] [--jobs N] [--seed N]
+OURS is the multi-call binary. Prints each distinct difference with the command that shows it.
+"""
+import argparse, base64, collections, fcntl, hashlib, multiprocessing as mp, os, random, shutil, subprocess, sys, tempfile, time
+
+WORDS = [b"a", b"b", b"foo", b"bar baz", b"", b"", b"\t", b" x", b"x ", b"10", b"9", b"-3", b"1.5", b"\\:", b"\\:\\:",
+         b"\\:\\:\\:", b"a:b:c", b"a,b,,c", b":::", b"\xc3\xa9t\xc3\xa9", b"\xff\xfe", b"\x00", b"\r", b"A", b"Foo", b"\x7f\x01", b"one\ttwo\tthree", b"\xe2\x80\x83", b"\xe2\x80\xaf", b"\xc2\xa0", b"\xc2\x85", b"\xe3\x80", b"\xf0\x9f\x98\x80", b"\xe3\x80\x80"]
+
+def blob(r):
+    k = r.random()
+    if k < .05: return b""
+    if k < .12: return bytes(r.randrange(256) for _ in range(r.choice([1, 5, 300, 9000])))
+    n = r.choice([0, 1, 2, 3, 5, 11, 12, 40, 900, 5000]) if k < .95 else r.choice([30000, 60000, 300000])
+    lines = [r.choice(WORDS) + (r.choice(WORDS) if r.random() < .4 else b"") for _ in range(n)]
+    if r.random() < .08: lines.insert(r.randrange(len(lines) + 1), b"x" * r.choice([4095, 8191, 8192, 8193, 70000, 140000]))
+    eol = b"\n" if r.random() < .9 else r.choice([b"\0", b"\r\n"])
+    d = eol.join(lines)
+    return d + (eol if r.random() < .8 else b"")
+
+def b64(r):
+    d = base64.b64encode(bytes(r.randrange(256) for _ in range(r.choice([0, 1, 2, 3, 57, 58, 100, 3000]))))
+    if r.random() < .6: d = b"\n".join(d[i:i + 76] for i in range(0, len(d), 76)) + b"\n"
+    d = bytearray(d)
+    for _ in range(r.choice([0, 0, 0, 1, 2])):
+        if d: k = r.randrange(len(d)); d[k:k + 1] = r.choice([b"", b"=", b"\n", b"!", b"A", b"==", b" "])
+    return bytes(d) if r.random() < .8 else bytes(d).rstrip(b"=\n")
+
+def nums(r):
+    n = lambda: r.choice(["", "", "-", " ", "-", "  -"]) + str(r.choice([0, 1, 2, 9, 10, 10, 11, 99, 100, 1000, 7, 12345678901234567890, "007", "", "x"])) + r.choice(["", "", "", ".5", ".50", ".05", ".", ".12345678901234567890"]) + r.choice(["", "", "", "K", "M", "k", "G", "Ki", "T", "z"])
+    w = ["jan", "FEB", " mar", "Dec", "v1.10", "v1.9", "a-1.2.tar.gz", "a-1.10.tar.gz", "a.b", ".", "..", ".x", "a~", "a", "A", "B b", "a_b", "file10", "file9", "file010"]
+    part = lambda: r.choice(["", "", "a", "b", "~", ".", "-", "+", "_", ":", "0", "00", "Z"]) + str(r.choice([0, 1, 1, 2, 9, 10, 11, 99, 100, 20240101, "01", "001", ""])) + r.choice([".", ".", "-", "~", "+", "", "rc", "a", "_"])
+    ver = lambda: r.choice(["", "", "v", "lib-", "foo_", ".", "~"]) + "".join(part() for _ in range(r.randrange(1, 5))) + r.choice(["", "", "", ".tar.gz", ".so.1", ".c", ".7z", "~", ".x~", ".0", ".~1~"])
+    if r.random() < .3: return "\n".join(r.choice(["", "", "", "x ", "x\t", "  "]) + ver() + r.choice(["", "", "", " " + ver(), ":" + ver()]) for _ in range(r.choice([2, 5, 20, 60, 300]))).encode() + b"\n"
+    return "\n".join(r.choice([n(), n(), r.choice(w), n() + r.choice([" ", "\t", ":", ","]) + r.choice(w) + r.choice([" ", ":", ""]) + n()]) for _ in range(r.choice([0, 1, 3, 20, 20, 60, 700]))).encode() + r.choice([b"", b"\n"])
+
+def sums(r, data):
+    h = r.choice([hashlib.sha1, hashlib.sha256, hashlib.sha256, hashlib.sha512]); out = []
+    for n in r.sample(["f1", "f2", "f3", "empty", "nums"], r.randrange(1, 5)): out.append(h(data[n]).hexdigest() + r.choice(["  ", "  ", " *"]) + n)
+    if r.random() < .35: out[r.randrange(len(out))] = r.choice(["bad", "", "0" * 64 + "  f1", "0" * 40 + "  gone", h(data["f1"]).hexdigest().upper() + "  f1", "SHA256 (f1) = " + "0" * 64, h(data["f1"]).hexdigest() + "  dir"])
+    return ("\n".join(out) + r.choice(["\n", "\n", ""])).encode()
+
+def num(r): return str(r.choice([0, 1, 2, 3, 5, 7, 10, 11, 12, 100, 900, 4096, 8191, 8192, 8193, 20000, 99999999]))
+def size(r): return num(r) + (r.choice(["b", "k", "K", "kB", "KiB", "M", "MB", "x", ""]) if r.random() < .15 else "")
+# Names of files that aren't there, for how messages quote them.
+ODD = ["", "a:b", "a b/c", "x\ny", "\x01\x7f", "tab\t'", "a'b\"c", "#x", "~", "{}", "}", "a=b", "$x`", "\\", "gone/é", "\udcff\udce9", "\u2028", "\u0378x", "😀'", "\udce2\udc80", "f1/x", "x" * 300]
+def files(r, lo=0): return [r.choice(["f1", "f1", "f2", "f3", "empty", "-", "missing", "dir", "we ird", "it's", "é", "é\u00a0x"] if r.random() < .9 else ODD) for _ in range(r.choice([lo, 1, 1, 1, 2, 3]))]
+def some(r, opts, most=3): return [o() if callable(o) else o for o in r.sample(opts, r.randrange(min(most, len(opts)) + 1))]
+def flat(xs): return [y for x in xs for y in (x if isinstance(x, list) else [x])]
+
+def g_head(r):
+    if r.random() < .3: return ["-" + num(r) + r.choice(["", "", "", "c", "q", "v", "k", "l", "cq", "z"])] + files(r)
+    s = lambda: r.choice(["", "", "", "-", "+"])
+    return flat(some(r, [lambda: ["-n", s() + size(r)], lambda: "-n" + s() + num(r), lambda: ["-c", s() + size(r)], lambda: "--lines=" + s() + num(r),
+                         lambda: "--byt=" + num(r), "-q", "-v", "-z", "--quiet", "--silent", "--verb"], 2)) + files(r)
+def g_tail(r):
+    if r.random() < .25: return [r.choice("-+") + num(r) + r.choice(["", "", "", "c", "l"])] + files(r)
+    s = lambda: r.choice(["", "", "-", "+", "+"])
+    return flat(some(r, [lambda: ["-n", s() + size(r)], lambda: "-n" + s() + num(r), lambda: ["-c", s() + size(r)], lambda: "--lines=" + s() + num(r), "-q", "-v", "-z", "--verbose"], 2)) + files(r)
+def g_cat(r): return flat(some(r, ["-n", "-b", "-s", "-E", "-T", "-v", "-A", "-e", "-t", "-u", "--number", "--squeeze", "--show-e", "--show"], 3)) + files(r)
+def g_nl(r):
+    st = lambda: r.choice(["a", "a", "t", "n", "pfoo"])
+    return flat(some(r, [lambda: "-b" + st(), lambda: "-ba", lambda: "-h" + st(), lambda: "-f" + st(), lambda: "-v" + r.choice(["0", "5", "-3", "100000", "+7", " 4", "x"]),
+                         lambda: "-i" + r.choice(["0", "2", "-1", "10"]), "-p", lambda: "-l" + r.choice(["1", "2", "3", "0"]), lambda: "-s" + r.choice(["", ":", "  ", "é"]),
+                         lambda: "-w" + r.choice(["1", "3", "10", "0"]), lambda: "-n" + r.choice(["ln", "rn", "rz", "zz"]), lambda: "-d" + r.choice(["x", "ab", "abc", ""])], 4)) + files(r)
+def g_cut(r):
+    one = lambda: r.choice(["1", "2", "3", "7", "1-", "2-", "-2", "2-3", "3-10", "5-", "10-20", "0", "3-1", "-", "8000-"])
+    l = lambda: r.choice([",", ",", " "]).join(one() for _ in range(r.choice([1, 1, 2, 3])))
+    mode = r.choice([["-f", l()], ["-f" + l()], ["-f", l()], ["-c", l()], ["-c" + l()], ["-b" + l()], ["--fields=" + l()]])
+    d = some(r, [lambda: "-d" + r.choice([":", ",", " ", "a", "xy"]), lambda: ["-d", r.choice([":", ",", " ", "", "\n"])]], 1) if mode[0][1] in "f-" or r.random() < .05 else []
+    return flat(d) + mode + some(r, ["-s", "--complement", "-z", "-n", lambda: "--output-delimiter=" + r.choice(["", "|", "<>"])], 2 if r.random() < .4 else 0) + files(r)
+def g_wc(r): return some(r, ["-l", "-l", "-c", "-w", "-m", "-L", "-lc", "-lw", "--lines", "--words", "--total=always", "--char"], 2) + files(r)
+
+def g_uniq(r):
+    m = lambda: r.choice(["none", "prepend", "separate", "append", "both", "x"])
+    return flat(some(r, ["-c", "-d", "-u", "-D", "-i", "-z", "-c", lambda: "--all-repeated=" + m(), lambda: "--group=" + m(), "--group", lambda: "-f" + r.choice("0123"), lambda: ["-s", r.choice("0123")], lambda: "-w" + r.choice("0123")], 3)) + r.choice([[], ["f1"], ["f2"], ["f1"], ["-"], ["missing"], ["dir"], ["+1"]])
+def g_tr(r):
+    s = lambda: r.choice(["a-z", "A-Z", "[:upper:]", "[:lower:]", "[:space:]", "[:digit:]", "[:alnum:]", "[:punct:]", "abc", "\\n", " ", "\\t ", "\\0", "\\012", "a-", "-a", "z-a", "[a-c]", "[:foo:]", "[=a=]", "[x*]", "[x*3]", "\\\\", "é", "", "0-9:", "\\-", "\\377", "\\400", "\\"]) + (r.choice(["b", "", "", "0-9", "_"]))
+    return r.choice([["-d", s()], ["-s", s()], [s(), s()], [s(), s()], ["-c", s(), s()], ["-cd", s()], ["-ds", s(), s()], ["-s", s(), s()], ["-t", s(), s()], ["-cs", s(), s()], ["-dc", s()], [s()], ["-cs", s()]])
+def g_base64(r):
+    return flat(some(r, ["-d", "-d", "-i", lambda: "-w" + r.choice(["0", "1", "4", "76", "77", "-1", "x"]), "--decode", "--wrap=20"], 2)) + r.choice([[], ["f1"], ["b64"], ["b64"], ["b64"], ["-"], ["missing"], ["f1", "f2"], ["dir"]])
+def g_seq(r):
+    n = lambda: r.choice(["1", "0", "5", "10", "-3", "100", "007", "1.5", "1e2", "+4", "-0", "x", "3", "2", "1000"])
+    return flat(some(r, ["-w", lambda: ["-s", r.choice([",", " ", "", "ab"])], lambda: "-s" + r.choice(",;"), "--equal-width", "--separator=:", "-f%g"], 1)) + [n() for _ in range(r.choice([1, 1, 2, 2, 3, 3, 0, 4]))]
+def g_paths(r):
+    c = lambda: r.choice(["/", "//", "a", "b.c", ".", "..", "dir", "f1", "lnk", "loop", "dead", "deep", "up", "we ird", "missing", ""])
+    return "/".join(c() for _ in range(r.randrange(1, 6))) if r.random() < .95 else r.choice(ODD)
+def g_basename(r): return flat(some(r, ["-a", "-z", ["-s", ".c"], "--suffix=c"], 1)) + [g_paths(r) for _ in range(r.choice([1, 1, 1, 2, 3, 0]))] + ([".c"] if r.random() < .3 else [])
+def g_dirname(r): return some(r, ["-z", "--zero"], 1) + [g_paths(r) for _ in range(r.choice([1, 1, 2, 0]))]
+def g_readlink(r): return some(r, ["-f", "-f", "-e", "-m", "-n", "-v", "-z", "-q"], 2) + [g_paths(r) for _ in range(r.choice([1, 1, 2, 0]))]
+def g_realpath(r): return some(r, ["-e", "-m", "-q", "-z", "-s", "-P", "--relative-to=."], 2) + [g_paths(r) for _ in range(r.choice([1, 1, 2, 0]))]
+def g_true(r): return r.choice([[], ["x"], ["--help"], ["--x"], ["--version", "x"]])
+g_false = g_true
+def g_sleep(r): return [r.choice(["0", "0.001", ".002", "0.001s", "0m", "x", "", "-1", "1e-3", "0x0", "0ss"]) for _ in range(r.choice([1, 1, 2, 0]))]
+def g_run(r):
+    sh = lambda x: ["sh", "-c", x]
+    return r.choice([["true"], ["false"], ["printf", "%s|", "a b", ""], sh("exit 3"), sh("kill -9 $$"), sh("kill -TERM $$"), ["nosuch"], ["./dir"], ["./f1"], ["dir"], ["./scr", "a b"], ["scr"], [""], ["no such"],
+                     ["cat"], sh("echo out; echo err >&2"), sh("echo $A,$B"), ["sleep", "0.01"], ["env"], sh("ps -o ni= -p $$"), sh("cat; exit 7"), []])
+def g_timeout(r):
+    slow = lambda: r.choice([["sleep", "3"], ["sh", "-c", "trap 'echo got; exit 9' TERM; sleep 3 & wait"], ["sh", "-c", "trap '' TERM; sleep 0.12; echo end"], ["sh", "-c", "sleep 3 & sleep 3"]])
+    o = flat(some(r, ["--foreground", "--preserve-status", "-p", ["-k", "0.03"], "-k5", ["-s", "KILL"], "-sINT", ["-s", "SIGHUP"], "-s9", "-sfoo", "--signal=TERM", "-v"], 2))
+    return o + (["0.04"] + slow() if r.random() < .25 else [r.choice(["5", "5", "0", "1m", "9.5s", "x", "1e1", "-1", "2d"])] + g_run(r))
+def g_env(r):
+    return flat(some(r, ["-i", "-", ["-u", "A"], "-uPATH", "--unset=B", "-0", ["-C", "dir"], "-Cgone", "-v", "-Strue x", "--ignore-env"], 2)) + some(r, ["A=1", "B=x y", "A=", "C=é", "PATH=/bin", "PATH=.:/usr/bin", "=x"], 3) + g_run(r)
+def g_nice(r): return flat(some(r, [["-n", "5"], "-n3", "-n0", "--adjustment=19", "-5", "-n-1", "-nx", "-n99"], 1)) + g_run(r)
+def g_sort(r):
+    k = lambda: str(r.choice([1, 1, 2, 2, 3, 4])) + r.choice(["", "", "", ".2", ".1", ".3"]) + r.choice(["", "", "n", "r", "nr", "b", "f", "h", "V", "V", "Vr", "Vf", "Vb", "d", "df", "i", "M", "bn", "fr", "bf"]) + r.choice(["", "", "," + str(r.choice([1, 2, 3])) + r.choice(["", ".0", ".1", ".3", "n", "b", "r", "V", ".2b"])])
+    return flat(some(r, ["-n", "-r", "-u", "-h", "-V", "-f", "-b", "-d", "-i", "-M", "-s", "-z", "-c", "-C", "-rn", "-hr", "-nu", "-g", "-m", lambda: "-k" + k(), lambda: ["-k", k()], lambda: ["-k" + k(), "-k", k()], lambda: ["-k" + k(), "-k" + k(), "--key=" + k()], "-V", "-Vr", "-Vu", "-fd", lambda: "-t" + r.choice([":", ",", " ", "", "\\0"]), "--sort=version", "--check=quiet", "--parallel=2"], 3)) + r.choice([[], ["f1"], ["f1"], ["f2"], ["nums"], ["nums"], ["nums"], ["f1", "f2"], ["-"], ["missing"], ["dir"], ["nums", "f1", "nums"]])
+def g_date(r):
+    f = lambda: "+" + "".join(r.choice(["%" + x for x in "aAbBcCdDeFgGhHIjklmMnpPqrRsStTuUVwWxXyYzZ%"] + ["%:z", "%::z", "%-d", "%_H", "%0e", "%-m", "%5Y", "%^a", "%E", " ", "x", ":"]) for _ in range(r.randrange(1, 6)))
+    at = lambda: "@" + str(r.choice([0, -1, 86399, 951782400, 1e9, 1735689599, 1767225600, 4102444800, r.randrange(-2 * 10**9, 5 * 10**9)])).split(".")[0]
+    return flat([r.choice([["-d", at()], ["-d", at()], ["-d" + at()], ["-r", "f1"], ["-d", "2024-02-29"], ["-r", "missing"], ["-d", "@x"]])] + some(r, ["-u", "-u", "-R", "-I", "-Iseconds", "-Ins", "--rfc-3339=seconds", "--utc", "-Ix"], 2) + some(r, [f, f], 1))
+def g_sha256sum(r): return g_check(r) if r.random() < .25 else some(r, ["-b", "-t", "-z", "--tag", "-c", "--bin", "-w"], 1 if r.random() < .5 else 0) + files(r)
+g_md5sum = g_sha1sum = g_sha384sum = g_sha512sum = g_b2sum = g_sha256sum
+def g_check(r): return r.choice([[], [], ["--quiet"], ["--status"], ["-s"], ["-q"], ["-w"]]) + ["-c"] + r.choice([["sums"], ["sums"], ["sums"], [], ["-"], ["missing"], ["sums", "sums"], ["f1"]])
+def g_shasum(r):
+    if r.random() < .4: return g_check(r)
+    return flat(some(r, [["-a", "256"], "-a256", ["-a", "512"], "-a384", "-a224", "-a1", "-a7", "-b", "-t", "--tag", "-U", "--algorithm=256"], 2)) + files(r)
+def g_handover(r):
+    """Not a tool: forms nobody covers natively, so the original must get every word unharmed."""
+    return [r.choice(["%s\\n", "[%s]", "%s|"])] + [r.choice(["", "a", "it's", "x" * r.choice([1, 23, 24, 200, 5000]), "é", "a b", "-n", "$HOME", "*"]) for _ in range(r.randrange(40))]
+
+GEN = {k[2:]: v for k, v in list(globals().items()) if k.startswith("g_") and k not in ("g_paths", "g_run", "g_check")}
+LOCALES = [{}, {"TZ": "America/New_York"}, {"TZ": "Asia/Kolkata"}, {"TZ": "Foo/Bar"}, {"LC_ALL": "C", "A": "0", "B": "b"}, {"LC_ALL": "C.UTF-8"}, {"LANG": "C.UTF-8"}, {"LANG": "en_US.UTF-8"}, {"LC_ALL": "xx_YY.UTF-8"}]
+
+def setup(d, data):
+    with open(os.path.join(d, "scr"), "w") as f: f.write("echo script $1\n")
+    os.chmod(os.path.join(d, "scr"), 0o755)
+    for n, b in data.items():
+        with open(os.path.join(d, n), "wb") as f: f.write(b)
+    open(os.path.join(d, "é"), "w").write("x\n")
+    os.mkdir(os.path.join(d, "dir")); os.mkdir(os.path.join(d, "dir", "deep"))
+    for a, b in {"lnk": "f1", "loop": "loop", "dead": "gone/x", "deep": "dir/deep/", "up": "../d/dir/../lnk"}.items(): os.symlink(b, os.path.join(d, a))
+
+def tree(d):
+    out = {}
+    for n in sorted(os.listdir(d)):
+        p = os.path.join(d, n)
+        out[n] = open(p, "rb").read() if os.path.isfile(p) else "dir"
+    return out
+
+FULL = os.open("/dev/full", os.O_WRONLY)
+def one(binary, name, args, d, inp, mode, env, full=False):
+    e = {"PATH": "/usr/bin:/bin", **env}
+    kw = dict(executable=binary, cwd=d, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if full: kw["stdout"] = FULL
+    try:
+        if mode == "file":
+            with open(os.path.join(d, "f1"), "rb") as f:
+                p = subprocess.run([name] + args, stdin=f, timeout=4, **kw)
+                pos = os.lseek(f.fileno(), 0, os.SEEK_CUR)
+        else:
+            # The whole input waits in the pipe, so both programs see the same reads.
+            a, b = os.pipe(); fcntl.fcntl(b, 1031, 1 << 20); os.write(b, inp); os.close(b)
+            try: p = subprocess.run([name] + args, stdin=a, timeout=4, **kw)
+            finally: rest = os.read(a, 1 << 20); os.close(a)
+            pos = len(rest)
+    except subprocess.TimeoutExpired: return ("timeout",) * 4
+    return p.returncode, p.stdout, p.stderr, pos
+
+def original(folder, t):
+    # `shasum` comes with Perl, not with coreutils.
+    p = os.path.join(folder, t); return p if os.path.exists(p) else "/usr/bin/" + t
+
+def work(a):
+    ours, orig, tools, seconds, seed = a
+    r = random.Random(seed); end = time.time() + seconds; n = collections.Counter(); bad = []; seen = set()
+    base = tempfile.mkdtemp(prefix="bt-fuzz-", dir="/dev/shm")
+    try:
+        while time.time() < end:
+            data = {k: blob(r) for k in ["f1", "f2", "f3", "we ird", "it's"]}; data["empty"] = b""; data["b64"] = b64(r); data["nums"] = nums(r); data["sums"] = sums(r, data)
+            d = os.path.join(base, "d"); setup(d if not os.mkdir(d) else d, data)
+            for _ in range(40):
+                t = r.choice(tools); args = GEN[t](r); t = {"handover": "printf"}.get(t, t); inp = data["sums"] if t.startswith("sha") and r.random() < .7 else data["f2"][:1 << 20]; env = r.choice(LOCALES); mode = r.choice(["file", "pipe"]); inp = data["f2"][:1 << 20]
+                full = r.random() < .06 and t not in ("nice", "timeout"); as_ = r.choice([t, t, "/usr/bin/" + t, "./x/" + t]); g = one(original(orig, t), as_, args, d, inp, mode, env, full); o = one(ours, as_, args, d, inp, mode, env, full); n[t] += 1
+                # After bad input the original's stdio seeks a file back to wherever its buffer began.
+                if t == "base64" and mode == "file" and g[0] == o[0] == 1: g, o = g[:3], o[:3]
+                # How far `sort -c` or a failed read got into a file is nobody's business.
+                if t == "sort" or full: g, o = g[:3], o[:3]
+                # Whether a foreign locale is installed decides how later messages spell a name past ASCII.
+                if any(not x.isascii() for x in args) and any(v[:2] in ("en", "xx") for v in env.values()): g, o = (g[0], g[1]) + g[3:], (o[0], o[1]) + o[3:]
+                # Whether `nl` knows why a write failed depends on which of stdio's buffers it was.
+                if t == "nl" and full and len(g) > 2 and isinstance(g[2], bytes): g, o = ((x[0], x[1], x[2].replace(b": No space left on device", b"")) for x in (g, o))
+                # The signal reaches a command twice, by itself and with its group. Whether a trap runs once or twice is a matter of luck.
+                if t == "timeout": g, o = ((x[0], x[1].replace(b"got\ngot\n", b"got\n")) + x[2:] if isinstance(x[1], bytes) else x for x in (g, o))
+                if g != o:
+                    what = [k for k, x, y in zip(("exit", "stdout", "stderr", "stdin position"), g, o) if x != y]
+                    key = (t, tuple(what), tuple(sorted(x[:2] for x in args if x.startswith("-"))))
+                    if key in seen: continue
+                    seen.add(key); bad.append((t, args, env, mode + (" full" if full else ""), what, [(x[:160] if isinstance(x, bytes) else x) for x in g], [(x[:160] if isinstance(x, bytes) else x) for x in o]))
+            shutil.rmtree(d)
+    finally: shutil.rmtree(base, ignore_errors=True)
+    return n, bad
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__); ap.add_argument("ours"); ap.add_argument("originals")
+    ap.add_argument("--tools", default=",".join(GEN)); ap.add_argument("--seconds", type=float, default=40)
+    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2)); ap.add_argument("--seed", type=int, default=int(time.time())); ap.add_argument("--show", type=int, default=12)
+    a = ap.parse_args(); print("seed", a.seed)
+    with mp.Pool(a.jobs) as p: res = p.map(work, [(os.path.abspath(a.ours), a.originals, a.tools.split(","), a.seconds, a.seed * 1000 + i) for i in range(a.jobs)])
+    n = collections.Counter(); bad = {}
+    for c, b in res:
+        n += c
+        for x in b: bad.setdefault((x[0], tuple(x[4]), tuple(sorted(y[:2] for y in x[1] if y.startswith("-")))), x)
+    print("cases", dict(n), "distinct differences", len(bad))
+    for x in sorted(bad.values(), key=lambda x: len(str(x[1])))[: a.show]:
+        print(f"\n{x[0]} {x[1]} env={x[2]} stdin={x[3]} differs in {x[4]}\n  gnu  {x[5]}\n  ours {x[6]}")
+    sys.exit(1 if bad else 0)

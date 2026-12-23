@@ -1,0 +1,5 @@
+.blood/
+out/
+*.log
+__pycache__/
+/bcore

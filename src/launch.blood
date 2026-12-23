@@ -1,0 +1,575 @@
+/// `env`, `timeout`, `nice` and `sleep`: the tools that start another command, or only wait.
+///
+/// Whatever has to go to the original is found out before the environment, folder, level or signals of
+/// this process change.
+namespace bcore
+
+priv const ENOEXEC: i32 = 8
+priv const EACCES: i32 = 13
+
+// Finding a command
+
+/// The files a command name can mean, in the order they are tried.
+priv struct Hunt { name: std.bytes.Bytes, path: std.bytes.Bytes, at: u64 = 0, over: bool = false, denied: bool = false, code: i32 = 2 }
+
+/// `path` is the value of `PATH`, if there is one.
+priv fn Hunt.new(name: [u8], path: Option<std.bytes.Bytes>) -> Hunt {
+    let dirs = if path is .Some(p) { p.clone() } else { own(b"/bin:/usr/bin") }
+    Hunt { name: own(name), path: move dirs, over: name.len() == 0 }
+}
+
+priv fn Hunt.direct(h: Hunt) -> bool { std.bytes.find_byte(h.name.view_of(), 0, h.name.len(), '/') < h.name.len() }
+
+/// The next file worth starting. Asking whether it is there costs far less than failing to start it.
+priv fn Hunt.next(mut h: Hunt) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    if h.over { return .None }
+    if h.direct() {
+        h.over = true
+        return .Some(h.name.clone())
+    }
+    while !h.over {
+        let end = std.bytes.find_byte(h.path.view_of(), h.at, h.path.len(), ':')
+        let file = std.bytes.Bytes.with_capacity(end - h.at + h.name.len() + 2)
+        if end > h.at {
+            file.push_bytes(h.path.view_of()[h.at..end])
+            file.push_byte('/')
+        }
+        file.push_bytes(h.name)
+        h.at = end + 1
+        if end == h.path.len() { h.over = true }
+        let p = cpath(file)
+        let code: i32 = try { let _ = Sys.sys_access_at(AT_CWD, p.view_of(), 0, 0)?; 0 } catch { std.os.Errno { code } => code }
+        if code == 0 { return .Some(file) }
+        h.failed(code)
+    }
+    .None
+}
+
+/// Notes why a file couldn't be started, and whether the search ends there.
+priv fn Hunt.failed(mut h: Hunt, code: i32) {
+    if code == EACCES { h.denied = true }
+    h.code = code
+    if h.direct() || (code != EACCES && code != ENOENT && code != ENOTDIR) {
+        h.over = true
+        h.denied = false
+    }
+}
+
+priv fn Hunt.why(h: Hunt) -> i32 { if h.denied { EACCES } else { h.code } }
+
+priv const AT_CWD: i32 = -100
+
+/// Whether the command is an ordinary program, so that starting it all but can't fail.
+priv fn launch_sure(name: [u8], path: Option<std.bytes.Bytes>) -> bool needs { Sys, std.os.Libc } {
+    let h = Hunt.new(name, path)
+    let .Some(file) = h.next() else { return false }
+    let .Some(i) = path_info(file) else { return false }
+    i.regular() && Sys.sys_access(cpath(file).view_of(), 1) == 0
+}
+
+/// The command in quotes as messages show it: curly ones in UTF-8, straight ones otherwise. `None` for
+/// characters of which only the original knows whether they can be printed.
+priv fn launch_quoted(name: [u8], utf8: bool) -> Option<std.bytes.Bytes> {
+    let b = own(if utf8 { "‘" } else { "'" })
+    let i: u64 = 0
+    while i < name.len() {
+        let c = name[i]
+        i += 1
+        if c >= 128 && utf8 {
+            // Latin letters with accents; past them it takes a table.
+            if c < 0xc3 || c > 0xc8 || utf8_len(name, i - 1) != 2 { return .None }
+            b.push_byte(c)
+            b.push_byte(name[i])
+            i += 1
+        } else if c == '\\' || (c == '\'' && !utf8) {
+            b.push_byte('\\')
+            b.push_byte(c)
+        } else if c >= 7 && c <= 13 {
+            b.push_byte('\\')
+            b.push_byte(b"abtnvfr"[(c - 7).to_u64()])
+        } else if c < 32 || c > 126 {
+            b.push_byte('\\')
+            b.push_byte('0' + (c >> 6))
+            b.push_byte('0' + ((c >> 3) & 7))
+            b.push_byte('0' + (c & 7))
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_str(if utf8 { "’" } else { "'" })
+    .Some(b)
+}
+
+/// The quoted command for a message that may be needed once this process has changed. `None` hands over:
+/// the words aren't certain, and neither is it that they won't be needed.
+priv fn launch_words(name: [u8], path: Option<std.bytes.Bytes>) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let utf8 = utf8_locale()
+    let words = launch_quoted(name, utf8 ?? true)
+    if utf8 is .Some(_) && words is .Some(_) { return words }
+    if !launch_sure(name, path) { return .None }
+    .Some(words ?? own(name))
+}
+
+/// Reports a command that couldn't be started.
+priv fn launch_failed(mut c: Ctx, before: str, quoted: [u8], code: i32) needs { Sys, std.os.Libc } {
+    let m = own(before)
+    m.push_bytes(quoted)
+    c.complain(m, code)
+    c.status = if code == ENOENT { 127 } else { 126 }
+}
+
+/// The words `/bin/sh` gets for a script that doesn't say what runs it.
+priv fn launch_script(file: [u8], words: Vec<std.bytes.Bytes>, from: u64) -> Vec<std.bytes.Bytes> {
+    let all: Vec<std.bytes.Bytes> = [own(b"/bin/sh"), own(file)]
+    for i in from + 1..words.len() { all.push(words[i].clone()) }
+    all
+}
+
+/// Becomes the command `words[from..]`, or answers why it can't. Without `vars` the environment stays
+/// as it is.
+priv fn launch_become(words: Vec<std.bytes.Bytes>, from: u64, vars: Option<CWords>, path: Option<std.bytes.Bytes>) -> i32 needs { Sys, std.os.Libc } {
+    let args = CWords.new(words, from)
+    let h = Hunt.new(words[from], path)
+    while h.next() is .Some(file) {
+        let code = launch_exec(file, args, vars)
+        if code == ENOEXEC {
+            let sh = CWords.new(launch_script(file, words, from), 0)
+            return launch_exec(b"/bin/sh", sh, vars)
+        }
+        h.failed(code)
+    }
+    h.why()
+}
+
+priv fn launch_exec(file: [u8], args: CWords, vars: Option<CWords>) -> i32 needs { Sys, std.os.Libc } {
+    let p = cpath(file)
+    let code: i32 = try {
+        if vars is .Some(v) {
+            let _ = Sys.sys_execve(p.view_of(), args.at.view_of(), v.at.view_of())?
+        } else {
+            let _ = Sys.sys_execv(p.view_of(), args.at.view_of())?
+        }
+        0
+    } catch { std.os.Errno { code } => code }
+    if vars is .Some(v) { let _ = v.alive() }
+    let _ = args.alive()
+    code
+}
+
+// The environment
+
+/// Every entry this process was started with, in order, even those without a name.
+priv fn env_entries() -> Option<Vec<std.bytes.Bytes>> needs { Sys, std.os.Libc } {
+    let all = std.bytes.Bytes.with_capacity(16384)
+    let ok = try {
+        let fd = open_read(b"/proc/self/environ")?
+        defer { let _ = Sys.sys_close(fd) }
+        while fill_more(mut all, fd, 8192)? > 0 {}
+        true
+    } catch { std.os.Errno { .. } => false }
+    if !ok { return .None }
+    let list: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.bytes.find_byte(all.view_of(), at, all.len(), 0)
+        list.push(own(all.view_of()[at..end]))
+        at = end + 1
+    }
+    .Some(list)
+}
+
+/// Whether `entry` sets the variable that `key` names, `key` ending in its `=`.
+priv fn env_sets(entry: [u8], key: [u8]) -> bool { entry.len() >= key.len() && std.bytes.eq(entry[0..key.len()], key) }
+
+/// The value of `PATH` in `vars`.
+priv fn env_path(vars: Vec<std.bytes.Bytes>) -> Option<std.bytes.Bytes> {
+    for v in vars { if env_sets(v, b"PATH=") { return .Some(own(v.view_of()[5..])) } }
+    .None
+}
+
+pub fn env(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
+    // The forms with `id: 0` are the original's, but their names decide what may be shortened.
+    let longs = [
+        Long { name: "ignore-environment", takes: .Nothing, id: 'i' }, Long { name: "null", takes: .Nothing, id: '0' },
+        Long { name: "unset", takes: .Value, id: 'u' }, Long { name: "chdir", takes: .Value, id: 'C' },
+        Long { name: "argv0", takes: .Value, id: 0 }, Long { name: "split-string", takes: .Value, id: 0 }, Long { name: "debug", takes: .Nothing, id: 0 },
+        Long { name: "default-signal", takes: .Maybe, id: 0 }, Long { name: "ignore-signal", takes: .Maybe, id: 0 },
+        Long { name: "block-signal", takes: .Maybe, id: 0 }, Long { name: "list-signal-handling", takes: .Nothing, id: 0 },
+    ]
+    let .Some(p) = parse(c.words, 1, b"+i0u:C:", longs) else { return false }
+    let empty = false
+    let end: u8 = '\n'
+    let gone: Vec<std.bytes.Bytes> = []
+    let folder: Option<std.bytes.Bytes> = .None
+    for h in p.hits {
+        match h.id {
+            'i' => { empty = true }
+            '0' => { end = 0 }
+            'u' => {
+                let key = if h.value is .Some(v) { v.clone() } else { return false }
+                if key.len() == 0 || std.bytes.find_byte(key.view_of(), 0, key.len(), '=') < key.len() { return false }
+                key.push_byte('=')
+                gone.push(move key)
+            }
+            'C' => { if h.value is .Some(v) { folder = .Some(v.clone()) } }
+            _ => { return false }
+        }
+    }
+    let at: u64 = 0
+    if p.rest.len() > 0 && std.bytes.eq(p.rest[0], b"-") { empty = true; at = 1 }
+    let sets = at
+    while at < p.rest.len() && std.bytes.find_byte(p.rest[at].view_of(), 0, p.rest[at].len(), '=') < p.rest[at].len() { at += 1 }
+    let runs = at < p.rest.len()
+    if runs && end == 0 { return false }
+    if !runs && folder is .Some(_) { return false }
+
+    let same = !empty && gone.len() == 0 && at == sets
+    let vars: Vec<std.bytes.Bytes> = []
+    if !empty && !(same && runs) {
+        let .Some(all) = env_entries() else { return false }
+        vars = move all
+    }
+    for key in gone { vars.retain({ v => !env_sets(v, key) }) }
+    for i in sets..at {
+        let new: [u8] = p.rest[i].view_of()
+        let key = new[0..std.bytes.find_byte(new, 0, new.len(), '=') + 1]
+        let k: u64 = 0
+        while k < vars.len() && !env_sets(vars[k], key) { k += 1 }
+        if k < vars.len() { vars[k] = own(new) } else { vars.push(own(new)) }
+    }
+
+    if !runs {
+        c.werr_status = 125
+        for v in vars {
+            c.out.push_bytes(v)
+            c.out.push_byte(end)
+            c.room()
+        }
+        return true
+    }
+    let path = if same { env_get("PATH\0") } else { env_path(vars) }
+    let name = p.rest[at].clone()
+    let shown: Option<std.bytes.Bytes> = .None
+    if folder is .Some(dir) {
+        // Relative entries of `PATH` count from the new folder, so nothing can be looked up before.
+        let .Some(utf8) = utf8_locale() else { return false }
+        shown = launch_quoted(name, utf8)
+        if shown is .None { return false }
+        let ok = try { Sys.sys_chdir(cpath(dir).view_of())? == 0 } catch { std.os.Errno { .. } => false }
+        if !ok { return false }
+    }
+    let block: Option<CWords> = if same { .None } else { .Some(CWords.new(vars, 0)) }
+    let code = launch_become(p.rest, at, block, path)
+    // Without a new folder this process is as it was, and the original can still word the failure.
+    if shown is .None {
+        let .Some(utf8) = utf8_locale() else { return false }
+        shown = launch_quoted(name, utf8)
+    }
+    let .Some(q) = shown else { return false }
+    launch_failed(mut c, "", q, code)
+    if code == ENOENT {
+        let blank = false
+        for b in name.view_of() { if b == ' ' || (b >= 9 && b <= 13) { blank = true } }
+        if blank {
+            c.complain("use -[v]S to pass options in shebang lines", 0)
+            c.status = 127
+        }
+    }
+    true
+}
+
+pub fn nice(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
+    // `-5` is an old spelling of `-n 5`; `parse` knows no such option and hands it over.
+    let .Some(p) = parse(c.words, 1, b"+n:", [Long { name: "adjustment", takes: .Value, id: 'n' }]) else { return false }
+    if p.rest.len() == 0 { return false }
+    let by: i32 = 10
+    for h in p.hits {
+        let .Some(v) = h.value else { return false }
+        let text: [u8] = v.view_of()
+        if text.len() == 0 || text.len() > 4 { return false }
+        by = 0
+        for d in text {
+            if d < '0' || d > '9' { return false }
+            by = by * 10 + (d - '0').to_i32()
+        }
+    }
+    let path = env_get("PATH\0")
+    let .Some(q) = launch_words(p.rest[0], path) else { return false }
+    // The range is 40 levels wide, and libc stops at its end.
+    let _ = Sys.sys_nice(if by > 39 { 39 } else { by })
+    let code = launch_become(p.rest, 0, .None, path)
+    launch_failed(mut c, "", q, code)
+    true
+}
+
+// Time
+
+priv const SECOND: u64 = 1_000_000_000
+priv const FOREVER: u64 = std.u64.MAX
+
+/// A decimal number, perhaps with an exponent, and an optional `s`, `m`, `h` or `d`, in nanoseconds,
+/// rounded up. Anything else is for the original.
+priv fn time_of(text: [u8]) -> Option<u64> {
+    let len = text.len()
+    if len == 0 { return .None }
+    let unit: u64 = match text[len - 1] {
+        's' => 1
+        'm' => 60
+        'h' => 3600
+        'd' => 86400
+        _ => 0
+    }
+    if unit == 0 { unit = 1 } else { len -= 1 }
+    // The value is `digits` times ten to the power of `up - down`, `up` starting at nanoseconds.
+    let digits: u64 = 0
+    let up: u64 = 9
+    let down: u64 = 0
+    let any = false
+    let point = false
+    let i: u64 = 0
+    while i < len && text[i] != 'e' && text[i] != 'E' {
+        let b = text[i]
+        i += 1
+        if b == '.' && !point { point = true; continue }
+        if b < '0' || b > '9' { return .None }
+        any = true
+        digits = digits * 10 + (b - '0').to_u64()
+        if point { down += 1 }
+        // So that a number of days still fits.
+        if digits >= 100_000_000_000_000 { return .None }
+    }
+    if !any { return .None }
+    if i < len {
+        i += 1
+        let less = i < len && text[i] == '-'
+        if i < len && (text[i] == '-' || text[i] == '+') { i += 1 }
+        if i == len || len - i > 3 { return .None }
+        let power: u64 = 0
+        while i < len {
+            if text[i] < '0' || text[i] > '9' { return .None }
+            power = power * 10 + (text[i] - '0').to_u64()
+            i += 1
+        }
+        if less { down += power } else { up += power }
+    }
+    let v = digits * unit
+    if v == 0 { return .Some(0) }
+    while up > down {
+        if v > FOREVER / 10 { return .Some(FOREVER) }
+        v = v * 10
+        up -= 1
+    }
+    let rest = false
+    while down > up {
+        if v % 10 != 0 { rest = true }
+        v = v / 10
+        down -= 1
+        if v == 0 { break }
+    }
+    .Some(if rest { v + 1 } else { v })
+}
+
+priv fn time_sum(a: u64, b: u64) -> u64 { if a >= FOREVER - b { FOREVER } else { a + b } }
+
+priv fn time_spec(ns: u64) -> std.os.Timespec { std.os.Timespec { sec: (ns / SECOND).to_i64(), nsec: (ns % SECOND).to_i64() } }
+
+/// A clock that nobody can set.
+priv fn time_now() -> u64 needs { Sys, std.os.Libc } {
+    let t = time_spec(0)
+    let _ = Sys.sys_clock(1, mut t)
+    t.sec.to_u64() * SECOND + t.nsec.to_u64()
+}
+
+pub fn sleep(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let .Some(p) = parse(c.words, 1, b"", []) else { return false }
+    if p.rest.len() == 0 { return false }
+    let total: u64 = 0
+    for w in p.rest {
+        let .Some(t) = time_of(w) else { return false }
+        total = time_sum(total, t)
+    }
+    let want = time_spec(total)
+    let left = time_spec(0)
+    while Sys.sys_nanosleep(want, mut left) != 0 { want = left }
+    true
+}
+
+// timeout
+
+priv const SIGHUP: i32 = 1
+priv const SIGINT: i32 = 2
+priv const SIGQUIT: i32 = 3
+priv const SIGKILL: i32 = 9
+priv const SIGALRM: i32 = 14
+priv const SIGTERM: i32 = 15
+priv const SIGCHLD: i32 = 17
+priv const SIGCONT: i32 = 18
+priv const SIGTTIN: i32 = 21
+priv const SIGTTOU: i32 = 22
+
+priv fn sig_bit(sig: i32) -> u64 { 1u64 << (sig - 1).to_u64() }
+
+priv fn sig_set(bits: u64) -> SigSet {
+    let s = SigSet { bits: [0; 16] }
+    s.bits[0] = bits
+    s
+}
+
+/// The signals people send on purpose, by name or number. The rest are the original's.
+priv fn sig_of(text: [u8]) -> Option<i32> {
+    let t = std.bytes.Bytes.new()
+    for b in text { t.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b }) }
+    let name: [u8] = t.view_of()
+    if name.len() > 3 && std.bytes.eq(name[0..3], b"SIG") { name = name[3..] }
+    let known: [(str, str, i32); 8] = [
+        ("TERM", "15", 15), ("KILL", "9", 9), ("INT", "2", 2), ("HUP", "1", 1),
+        ("QUIT", "3", 3), ("USR1", "10", 10), ("USR2", "12", 12), ("ABRT", "6", 6),
+    ]
+    for k in known {
+        if std.bytes.eq(name, k.0) || std.bytes.eq(text, k.1) { return .Some(k.2) }
+    }
+    .None
+}
+
+/// Sends `sig` to the command, and to the group it shares with us unless it runs in the foreground.
+/// Answers the signals that can no longer be meant for us, because we sent them to ourselves.
+priv fn timeout_send(pid: i32, sig: i32, group: bool) -> u64 needs { Sys, std.os.Libc } {
+    let _ = Sys.sys_kill(pid, sig)
+    if !group { return 0 }
+    let _ = Sys.sys_kill(0, sig)
+    if sig != SIGKILL {
+        // A stopped command has to wake up to receive it.
+        let _ = Sys.sys_kill(pid, SIGCONT)
+        let _ = Sys.sys_kill(0, SIGCONT)
+    }
+    sig_bit(sig)
+}
+
+/// Starts `words[1..]` with the signals as they were found, or answers why it can't.
+priv fn timeout_start(words: Vec<std.bytes.Bytes>, vars: CWords, path: Option<std.bytes.Bytes>, attr: std.bytes.Bytes, mut pid: i32) -> i32 needs { Sys, std.os.Libc } {
+    let args = CWords.new(words, 1)
+    let h = Hunt.new(words[1], path)
+    while h.next() is .Some(file) {
+        let p = cpath(file)
+        let code = Sys.sys_spawn(mut pid, p.view_of(), 0, attr.view_of(), args.at.view_of(), vars.at.view_of())
+        if code == ENOEXEC {
+            let sh = CWords.new(launch_script(file, words, 1), 0)
+            code = Sys.sys_spawn(mut pid, b"/bin/sh\0", 0, attr.view_of(), sh.at.view_of(), vars.at.view_of())
+            let _ = sh.alive()
+            let _ = vars.alive()
+            return code
+        }
+        let _ = args.alive()
+        let _ = vars.alive()
+        if code == 0 { return 0 }
+        h.failed(code)
+    }
+    h.why()
+}
+
+pub fn timeout(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
+    let longs = [
+        Long { name: "foreground", takes: .Nothing, id: 'f' }, Long { name: "kill-after", takes: .Value, id: 'k' },
+        Long { name: "preserve-status", takes: .Nothing, id: 'p' }, Long { name: "signal", takes: .Value, id: 's' },
+        Long { name: "verbose", takes: .Nothing, id: 'v' },
+    ]
+    let .Some(p) = parse(c.words, 1, b"+fk:ps:v", longs) else { return false }
+    let group = true
+    let keep = false
+    let sig = SIGTERM
+    let kill_after: u64 = 0
+    for h in p.hits {
+        let value = if h.value is .Some(v) { v.clone() } else { std.bytes.Bytes.new() }
+        match h.id {
+            'f' => { group = false }
+            'p' => { keep = true }
+            'k' => { let .Some(t) = time_of(value) else { return false }; kill_after = t }
+            's' => { let .Some(s) = sig_of(value) else { return false }; sig = s }
+            _ => { return false }
+        }
+    }
+    if p.rest.len() < 2 { return false }
+    let .Some(limit) = time_of(p.rest[0]) else { return false }
+    let path = env_get("PATH\0")
+    let .Some(q) = launch_words(p.rest[1], path) else { return false }
+    let .Some(list) = env_entries() else { return false }
+    let vars = CWords.new(list, 0)
+
+    // From here on the original can't take over. Everything we wait for stays blocked and is fetched
+    // with `sigtimedwait`, so nothing is missed, however early it comes.
+    if group { let _ = Sys.sys_setpgid(0, 0) }
+    let ours = sig_bit(SIGHUP) | sig_bit(SIGINT) | sig_bit(SIGQUIT) | sig_bit(SIGTERM) | sig_bit(sig)
+    let always = sig_bit(SIGALRM) | sig_bit(SIGCHLD)
+    let found = sig_set(0)
+    let _ = Sys.sys_sigprocmask(0, sig_set(ours | always), mut found)
+    // An ignored SIGCHLD would lose the command's status.
+    let _ = Sys.sys_signal(SIGCHLD, 0)
+    let _ = Sys.sys_signal(SIGTTIN, 1)
+    let _ = Sys.sys_signal(SIGTTOU, 1)
+    let attr = std.bytes.Bytes.zeroed(512)
+    let _ = Sys.sys_spawnattr_init(mut attr.slice_mut(0, 512))
+    let _ = Sys.sys_spawnattr_setsigdefault(mut attr.slice_mut(0, 512), sig_set(ours | always | sig_bit(SIGTTIN) | sig_bit(SIGTTOU)))
+    let mask = found
+    mask.bits[0] = found.bits[0] & (always ^ std.u64.MAX)
+    let _ = Sys.sys_spawnattr_setsigmask(mut attr.slice_mut(0, 512), mask)
+    // Set the default actions and the mask.
+    let _ = Sys.sys_spawnattr_setflags(mut attr.slice_mut(0, 512), 4 | 8)
+    let pid: i32 = 0
+    let code = timeout_start(p.rest, vars, path, attr, mut pid)
+    if code != 0 {
+        launch_failed(mut c, "failed to run command ", q, code)
+        return true
+    }
+
+    // Two clocks may run: the limit, and `-k` from the first signal on.
+    let first = if limit == 0 { FOREVER } else { time_sum(time_now(), limit) }
+    let second = FOREVER
+    let late = false
+    // Signals that were blocked when we started stay so.
+    let wait = (ours & (found.bits[0] ^ std.u64.MAX)) | always
+    let status: i32 = 0
+    loop {
+        let next = if first < second { first } else { second }
+        let got: i32 = -1
+        if next == FOREVER {
+            got = Sys.sys_sigtimedwait(sig_set(wait), 0, time_spec(SECOND * 1_000_000))
+        } else {
+            let now = time_now()
+            if now < next { got = Sys.sys_sigtimedwait(sig_set(wait), 0, time_spec(next - now)) }
+        }
+        if Sys.sys_waitpid(pid, mut status, 1) == pid { break }
+        if got == SIGCHLD { continue() }
+        if got < 0 {
+            // Time may be up, or something else woke us.
+            let now = time_now()
+            if now < next || next == FOREVER { continue() }
+            if first <= now { first = FOREVER } else { second = FOREVER }
+            got = SIGALRM
+        }
+        if got == SIGALRM { late = true; got = sig }
+        if kill_after > 0 {
+            second = time_sum(time_now(), kill_after)
+            kill_after = 0
+            sig = SIGKILL
+        }
+        wait = wait & (timeout_send(pid, got, group) ^ std.u64.MAX)
+        continue()
+    }
+
+    let died = status & 0x7f
+    if died == 0 {
+        c.status = if late && !keep { 124 } else { ((status >> 8) & 0xff).to_u8() }
+        return true
+    }
+    if status & 0x80 != 0 { c.complain("the monitored command dumped core", 0) }
+    if !late {
+        // End the same way, but leave the core dump to the command.
+        let _ = Sys.sys_prctl(4, 0, 0, 0, 0)
+        let _ = Sys.sys_signal(died, 0)
+        let old = sig_set(0)
+        let _ = Sys.sys_sigprocmask(1, sig_set(sig_bit(died)), mut old)
+        let _ = Sys.sys_raise(died)
+    }
+    c.status = if late && !keep && died != SIGKILL { 124 } else { (128 + died).to_u8() }
+    true
+}

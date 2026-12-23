@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Test the commands that change files against GNU's, on made-up folders in /dev/shm or DIR.
+
+change.py fuzz OURS ORIGINALS SECONDS [DIR]    random commands; compares output, errors, exit code and the whole folder
+change.py crash OURS ORIGINALS [DIR]           kills both at every file operation (needs strace); checks that no data is lost
+"""
+import collections, hashlib, multiprocessing as mp, os, random, re, shutil, signal, stat, subprocess, sys, tempfile, time
+TOOLS = ["mkdir", "touch", "tee", "ln", "chmod", "cp", "mv", "rm"]
+
+def setup(d, r):
+    os.makedirs(d + "/dir/sub/deep"); os.makedirs(d + "/full/x"); os.mkdir(d + "/shut"); os.mkdir(d + "/other")
+    def w(n, b, m=0o644):
+        with open(f"{d}/{n}", "wb") as f: f.write(b)
+        os.chmod(f"{d}/{n}", m)
+    w("a", b"alpha\n"); w("b", b"beta beta\n"); w("big", bytes(r.randrange(256) for _ in range(997)) * 400); w("empty", b""); w("x", b"#!/bin/sh\n", 0o755); w("ro", b"read only\n", 0o444)
+    w("none", b"secret\n", 0); w("sp ace", b"s\n"); w("dir/a", b"inner a\n"); w("dir/in", b"in\n", 0o600); w("dir/sub/deep/z", b"z\n"); w("full/a", b"full a\n"); w("full/x/y", b"y\n"); w("shut/s", b"s\n"); w("suid", b"u\n", 0o4755); w("bits", b"all bits\n", 0o7755); w("sticky", b"t\n", 0o1644); os.symlink("../a", d + "/dir/l")
+    with open(d + "/holes", "wb") as f: f.truncate(1 << 20); f.seek(5000); f.write(b"mid")
+    os.link(d + "/a", d + "/hard"); os.symlink("a", d + "/link"); os.symlink("dir", d + "/dlink"); os.symlink("gone", d + "/dead"); os.symlink("loop", d + "/loop"); os.mkfifo(d + "/pipe"); os.symlink("../../a", d + "/dir/sub/up")
+    os.chmod(d + "/shut", 0o555)
+    for root, ds, fs in os.walk(d):
+        for n in ds + fs: os.utime(os.path.join(root, n), (1e9, 1e9), follow_symlinks=False)
+
+def tree(d, began):
+    os.chmod(os.path.dirname(d), 0o700); os.chmod(d, 0o700)
+    out, inode = {}, {}
+    for root, ds, fs in os.walk(d):
+        for n in ds + fs:
+            p = os.path.join(root, n); s = os.lstat(p); k = os.path.relpath(p, d); e = [stat.filemode(s.st_mode), s.st_nlink if not stat.S_ISDIR(s.st_mode) else 0, inode.setdefault(s.st_ino, k), "new" if s.st_mtime > began - 1 else s.st_mtime]
+            if stat.S_ISLNK(s.st_mode): e.append(os.readlink(p))
+            elif stat.S_ISDIR(s.st_mode): os.chmod(p, 0o700)  # noted already; the folder is thrown away after this
+            elif stat.S_ISREG(s.st_mode):
+                os.chmod(p, 0o600) if not s.st_mode & 0o400 else None
+                e += [s.st_size, s.st_blocks == 0, hashlib.md5(open(p, "rb").read()).hexdigest()]
+                os.chmod(p, stat.S_IMODE(s.st_mode)) if not s.st_mode & 0o400 else None
+            out[k] = e
+    return out
+
+def wipe(d):
+    if not os.path.basename(d).startswith("bt-"): os.chmod(os.path.dirname(d), 0o700)
+    os.chmod(d, 0o700)
+    for root, ds, _ in os.walk(d):
+        for n in ds:
+            if not os.path.islink(os.path.join(root, n)): os.chmod(os.path.join(root, n), 0o700)
+    shutil.rmtree(d)
+
+NAMES = ["a", "a", "b", "b", "big", "empty", "x", "ro", "none", "sp ace", "dir", "dir/a", "dir/in", "dir/sub", "dir/sub/deep", "full", "full/x", "other", "shut", "shut/s", "suid", "bits", "sticky", "dir/l", "holes", "hard", "link", "dlink", "dead", "loop", "new", "new", "new2", "dir/new", "gone/x", "./a", "../w/a", "dir/", "dir/", "dlink/", "new/", "a/", "dir/.", "dir/..", ".", "..", "", "-", "é", "dir/sub/deep/z", "dir//a", "other/a", "other/new", "full/a"]
+def gen(t, r):
+    n = lambda: "pipe" if r.random() < .004 else r.choice(NAMES); some = lambda: [n() for _ in range(r.choice([1, 1, 1, 2, 2, 3, 0]))]; two = lambda: [n(), n()] if r.random() < .75 else some() + r.choice([["other"], ["dir"], ["full"], ["dlink"], [n()]])
+    opt = lambda *o: r.choice([[], [], r.choice(o).split()]) if r.random() < .8 else r.choice(o).split() + r.choice(o).split()
+    if t == "mkdir": return opt("-p", "-p", "-p", "-v", "-m 700", "--parents", "-pv") + r.choice([some(), ["new/x/y"], ["-p", "new/x/y", "other/q/r"], ["dir/n1", "dir/n1/n2"], ["-p", "a/x"], ["-p", "dlink/p/q"]])
+    if t == "touch": return opt("-c", "-c", "-t 202001020304", "-r a", "-m", "-h", "-d 2020-01-01") + some()
+    if t == "tee": return opt("-a", "-a", "-i", "--append") + [x for x in some() if x != "pipe"]
+    if t == "ln": return opt("-s", "-s", "-sf", "-sfn", "-f", "-n", "-v", "-snf") + two()
+    if t == "chmod": return r.choice([["+x"], ["755"], ["644"], ["u+x"], ["go-r"], ["a=r"], ["u=rwx,go=rx"], ["+w"], ["-x"], ["0600"], ["a+rwx"], ["u+s"], ["+X"], ["9"], ["-R", "u+x"], ["o="], ["ug+w"], ["4755"], ["=r"], ["g=u"]]) + some()
+    if t == "cp": return opt("-f", "-f", "-r", "-p", "-a", "-n", "-i", "-v", "-T", "-R") + two()
+    if t == "mv": return opt("-f", "-f", "-n", "-i", "-v", "-T") + two()
+    return opt("-f", "-f", "-rf", "-rf", "-r", "-R", "-fr", "-d", "-v", "-i", "-rfv") + some()
+
+def limited(command, seconds, inp, **how):
+    """Runs a command in a process group of its own, and at the time limit ends all of it, whatever it started."""
+    p = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **how)
+    try: out, err = p.communicate(inp, timeout=seconds)
+    except subprocess.TimeoutExpired: os.killpg(p.pid, signal.SIGKILL); p.communicate(); raise
+    return p.returncode, out, err
+
+def run(binary, t, args, d, umask, inp=b"to every place\n"):
+    return limited([t] + args, 1.5, inp, executable=binary, cwd=d, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TMPDIR": "/dev/shm"}, umask=umask)
+
+def fuzz(a):
+    ours, orig, secs, base, seed = a; r = random.Random(seed); end = time.time() + secs; n = collections.Counter(); bad = {}
+    top = tempfile.mkdtemp(prefix="bt-change-", dir=base); up = top + "/in"; w = up + "/w"  # `..` is part of what gets compared
+    while time.time() < end:
+        t = r.choice(TOOLS); args = gen(t, r); s = r.random(); um = r.choice([0o22, 0o22, 0o77, 0o2, 0o777, 0]); res = []
+        for b in (f"{orig}/{t}", ours):
+            os.makedirs(w); setup(w, random.Random(s)); began = time.time()
+            try: o = run(b, t, args, w, um)
+            except subprocess.TimeoutExpired: o = ("timeout",)
+            res.append((o, tree(up, began))); wipe(up)
+        n[t] += 1
+        # Copying a folder into itself follows the order the disk lists names in, different for every folder.
+        if res[0] != res[1] and not b"into itself" in (res[0][0] + (b"",) * 3)[2]:
+            diff = {k: (res[0][1].get(k), res[1][1].get(k)) for k in set(res[0][1]) | set(res[1][1]) if res[0][1].get(k) != res[1][1].get(k)}
+            bad.setdefault((t, tuple(x for x in args if x.startswith("-")), tuple(sorted(diff))[:2]), (t, args, oct(um), res[0][0], res[1][0], dict(list(diff.items())[:3])))
+    wipe(top); return n, bad
+
+# What may never happen: a file's old content gone while its new place doesn't have it.
+CRASH = [("cp", ["big", "new"]), ("cp", ["big", "b"]), ("cp", ["a", "b", "big", "other"]), ("mv", ["big", "new"]), ("mv", ["big", "b"]), ("mv", ["a", "b", "big", "other"]), ("mv", ["big", "full"]), ("mv", ["dir", "other"]), ("rm", ["-f", "a", "big"]), ("rm", ["-rf", "dir", "b"]), ("rm", ["-rf", "dlink"]),
+         ("mkdir", ["-p", "new/x/y"]), ("ln", ["-s", "a", "new"]), ("ln", ["a", "new"]), ("ln", ["-sfn", "b", "link"]), ("ln", ["-sf", "b", "link"]), ("ln", ["-sfn", "other", "dlink"]), ("touch", ["new", "a"]), ("chmod", ["755", "a", "b"]), ("tee", ["new", "b"]), ("tee", ["-a", "b"]), ("mktemp", ["./tXXXXXX"])]
+CALLS = "open,openat,creat,read,write,close,rename,renameat,renameat2,unlink,unlinkat,rmdir,mkdir,mkdirat,link,linkat,symlink,symlinkat,chmod,fchmodat,fchmodat2,fchmod,copy_file_range,ioctl,utimensat,ftruncate,getdents64,fchown,umask,execve"
+def crash_one(a):
+    ours, orig, base, t, args = a; top = tempfile.mkdtemp(prefix="bt-crash-", dir=base); os.mkdir(top + "/in"); w = top + "/in/w"; out = []; kills = {}
+    before = None
+    for who, b in (("gnu", f"{orig}/{t}"), ("ours", ours)):
+        os.mkdir(w); setup(w, random.Random(1)); before = tree(w, time.time()); log = top + "/log"
+        env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
+        subprocess.run(["strace", "-f", "-o", log, "-e", "trace=" + CALLS, "bash", "-c", f'exec -a {t} {b} "$@"', "_"] + args, cwd=w, env=env, input=b"to every place\n", capture_output=True); done = tree(w, time.time()); wipe(w)
+        lines = open(log).read().split(f'execve("{b}"')[-1].count("\n"); skip = open(log).read().count("\n") - lines; states = set(); allcalls = [re.sub(r"^\d+ +", "", l).split("(")[0] for l in open(log)]
+        seen = collections.Counter()
+        for i, call in enumerate(allcalls):
+            if not re.fullmatch(r"[a-z_0-9]+", call): continue
+            seen[call] += 1
+            if i < skip: continue
+            for when in ("before", "after"):
+                os.mkdir(w); setup(w, random.Random(1))
+                inj = f"inject={call}:{'error=EINTR:' if False else ''}signal=KILL:when={seen[call]}" if when == "after" else f"inject={call}:retval=0:signal=KILL:when={seen[call]}"
+                subprocess.run(["strace", "-f", "-o", "/dev/null", "-e", "trace=" + CALLS, "-e", inj, "bash", "-c", f'exec -a {t} {b} "$@"', "_"] + args, cwd=w, env=env, input=b"to every place\n", capture_output=True); now = tree(w, time.time()); wipe(w)
+                kills[who] = kills.get(who, 0) + 1
+                have = {e[-1] for e in now.values() if len(e) == 7}
+                doomed = {"cp": {args[-1]}, "rm": set(args), "tee": set(args), "mv": {args[-1]}}.get(t, set())
+                for k, e in before.items():
+                    if len(e) == 7 and e[-1] not in have and not any(k == x or k.startswith(x + "/") for x in doomed): out.append(f"{who} {t} {args}: killed {when} {call} #{seen[call]}: {k} is lost")
+                extra = [k for k in now if k not in before and k not in done]
+                state = tuple(sorted((k, tuple(map(str, e[:1] + e[4:]))) for k, e in now.items() if before.get(k) != e)) + tuple(sorted(k for k in before if k not in now))
+                if extra and t != "mktemp": states.add(("extra",) + tuple(re.sub(r"Cu\w{6}", "Cu*", x) for x in extra))
+                state = tuple((re.sub(r"Cu\w{6}", "Cu*", k[0]), k[1]) if isinstance(k, tuple) else k for k in state)
+                states.add(state)
+        kills[who + " states"] = states
+    new = [s for s in kills["ours states"] if s not in kills["gnu states"]]
+    wipe(top); return t, args, kills["gnu"], kills["ours"], out, new
+
+if __name__ == "__main__":
+    mode, ours, orig = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3]
+    if mode == "fuzz":
+        base = sys.argv[5] if len(sys.argv) > 5 else "/dev/shm"; seed = int(time.time()); jobs = max(2, os.cpu_count() - 2); n = collections.Counter(); bad = {}
+        with mp.Pool(jobs) as p:
+            for c, b in p.map(fuzz, [(ours, orig, float(sys.argv[4]), base, seed * 100 + i) for i in range(jobs)]): n += c; bad.update(b)
+        print("cases", dict(n), "distinct differences", len(bad))
+        for x in sorted(bad.values(), key=lambda x: len(str(x[1])))[:12]: print(f"\n{x[0]} {x[1]} umask {x[2]}\n  gnu  {x[3]}\n  ours {x[4]}\n  tree {x[5]}")
+    else:
+        base = sys.argv[4] if len(sys.argv) > 4 else "/dev/shm"; lost = 0
+        with mp.Pool(max(2, os.cpu_count() - 2)) as p:
+            for t, args, g, o, out, new in p.imap(crash_one, [(ours, orig, base, t, a) for t, a in CRASH]):
+                print(f"{t} {' '.join(args)}: killed gnu {g} times, ours {o}; states only ours leaves: {len(new)}"); lost += len(out)
+                for l in out[:4]: print("   ", l)
+                for s in new[:3]: print("    ours only:", str(s)[:300])
+        print("lost files:", lost)

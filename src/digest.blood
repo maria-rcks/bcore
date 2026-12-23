@@ -1,0 +1,416 @@
+/// `md5sum`, `sha1sum`, `sha256sum`, `sha384sum`, `sha512sum`, `b2sum`, and Perl's `shasum`.
+///
+/// Whether a call is ours is settled before the first file is read, because a printed line can't be
+/// taken back. `-c` is the exception: it prints nothing until every line of every list has matched.
+namespace bcore
+
+@derive(Copy, Eq)
+pub enum Sum { Md5, Sha1, Sha256, Sha384, Sha512, Blake2 }
+
+/// The largest file for the sums that the original's OpenSSL works out faster. Starting it costs as
+/// much as about this many bytes.
+priv const SUM_SMALL: u64 = 1048576
+priv const SUM_CHUNK: u64 = 65536
+
+priv fn Sum.label(kind: Sum) -> str {
+    match kind {
+        .Md5 => "MD5"
+        .Sha1 => "SHA1"
+        .Sha256 => "SHA256"
+        .Sha384 => "SHA384"
+        .Sha512 => "SHA512"
+        .Blake2 => "BLAKE2b"
+    }
+}
+
+/// How many hex digits the sum has.
+priv fn Sum.digits(kind: Sum) -> u64 {
+    match kind {
+        .Md5 => 32
+        .Sha1 => 40
+        .Sha256 => 64
+        .Sha384 => 96
+        .Sha512 | .Blake2 => 128
+    }
+}
+
+/// How a line of output looks.
+@derive(Copy)
+priv struct SumStyle { tag: bool = false, star: bool = false, zero: bool = false }
+
+pub fn sums(mut c: Ctx, kind: Sum) -> bool needs { Sys, std.os.Libc } {
+    let .Some(p) = parse(c.words, 1, b"bctwz", [
+        Long { name: "binary", takes: .Nothing, id: 'b' }, Long { name: "check", takes: .Nothing, id: 'c' },
+        Long { name: "ignore-missing", takes: .Nothing, id: 'i' }, Long { name: "quiet", takes: .Nothing, id: 'q' },
+        Long { name: "status", takes: .Nothing, id: 's' }, Long { name: "strict", takes: .Nothing, id: 'S' },
+        Long { name: "tag", takes: .Nothing, id: 'T' }, Long { name: "text", takes: .Nothing, id: 't' },
+        Long { name: "warn", takes: .Nothing, id: 'w' }, Long { name: "zero", takes: .Nothing, id: 'z' }]) else { return false }
+    let style = SumStyle {}
+    let check = false
+    let checks_only = false
+    let shapes_line = false
+    let silent = false
+    // `--tag` puts up with a `-t` before it, not with one after it.
+    let text_after_tag = false
+    for h in p.hits {
+        match h.id {
+            'c' => { check = true }
+            'q' | 's' => { silent = true; checks_only = true }
+            'S' | 'w' => { checks_only = true }
+            'b' => { style.star = true; text_after_tag = false; shapes_line = true }
+            't' => { style.star = false; text_after_tag = style.tag; shapes_line = true }
+            'T' => { style.tag = true; shapes_line = true }
+            'z' => { style.zero = true; shapes_line = true }
+            _ => return false
+        }
+    }
+    if check {
+        if shapes_line || kind == .Md5 || kind == .Blake2 { return false }
+        return sum_check(mut c, .Some(kind), p.rest, silent)
+    }
+    if checks_only || text_after_tag { return false }
+    let names = sum_names(p.rest)
+    for name in names { if !sum_ours(kind, name) { return false } }
+    let buf = std.bytes.Bytes.new()
+    for name in names {
+        let fd: i32 = match sum_open(mut c, name, false) {
+            .Open { fd } => fd
+            .Skip => continue()
+            .Original => return false
+        }
+        sum_one(mut c, kind, fd, name, style, mut buf, false)
+    }
+    true
+}
+
+/// Perl's `shasum`. It words every message itself and shows names as they are.
+pub fn shasum(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if !shasum_plain_perl() { return false }
+    let .Some(p) = parse(c.words, 1, b"a:bctqsw", [
+        Long { name: "algorithm", takes: .Value, id: 'a' }, Long { name: "binary", takes: .Nothing, id: 'b' },
+        Long { name: "check", takes: .Nothing, id: 'c' }, Long { name: "ignore-missing", takes: .Nothing, id: 'i' },
+        Long { name: "quiet", takes: .Nothing, id: 'q' }, Long { name: "status", takes: .Nothing, id: 's' },
+        Long { name: "strict", takes: .Nothing, id: 'S' }, Long { name: "tag", takes: .Nothing, id: 'T' },
+        Long { name: "text", takes: .Nothing, id: 't' }, Long { name: "warn", takes: .Nothing, id: 'w' }]) else { return false }
+    let style = SumStyle {}
+    let kind: Sum = .Sha1
+    let check = false
+    let checks_only = false
+    let text = false
+    let silent = false
+    for h in p.hits {
+        match h.id {
+            'a' => {
+                let .Some(v) = h.value else { return false }
+                let .Some(k) = shasum_kind(v) else { return false }
+                kind = k
+            }
+            'c' => { check = true }
+            'q' | 's' => { silent = true; checks_only = true }
+            'S' | 'w' => { checks_only = true }
+            'b' => { style.star = true }
+            't' => { text = true }
+            'T' => { style.tag = true }
+            _ => return false
+        }
+    }
+    if text && (style.star || style.tag) { return false }
+    if check {
+        if !sum_check(mut c, .None, p.rest, silent) { return false }
+        c.deaf = true
+        return true
+    }
+    if checks_only { return false }
+    let names = sum_names(p.rest)
+    for name in names { if !sum_plain(name) { return false } }
+    c.deaf = true
+    let buf = std.bytes.Bytes.new()
+    for name in names {
+        let fd: i32 = match sum_open(mut c, name, true) {
+            .Open { fd } => fd
+            .Skip => continue()
+            .Original => return false
+        }
+        sum_one(mut c, kind, fd, name, style, mut buf, true)
+    }
+    true
+}
+
+/// Perl reads variables of its own, and warns when any part of the locale isn't installed.
+priv fn shasum_plain_perl() -> bool needs { Sys, std.os.Libc } {
+    for name in ["PERL5OPT\0", "PERL5LIB\0", "PERLLIB\0", "PERL5DB\0", "PERLIO\0", "PERL_UNICODE\0"] {
+        if env_get(name) is .Some(_) { return false }
+    }
+    // `LC_ALL` overrules the others.
+    if env_get("LC_ALL\0") is .Some(v) && v.len() > 0 { return shasum_locale("LC_ALL\0") }
+    for name in ["LANG\0", "LC_CTYPE\0", "LC_COLLATE\0", "LC_MESSAGES\0", "LC_MONETARY\0", "LC_NUMERIC\0", "LC_TIME\0",
+        "LC_ADDRESS\0", "LC_IDENTIFICATION\0", "LC_MEASUREMENT\0", "LC_NAME\0", "LC_PAPER\0", "LC_TELEPHONE\0"] {
+        if !shasum_locale(name) { return false }
+    }
+    true
+}
+
+/// Whether the locale that the variable `name` asks for is surely installed.
+priv fn shasum_locale(name: str) -> bool needs { Sys, std.os.Libc } {
+    if std.os.linux() { return known_locale([name.clone(), name.clone(), name.clone()]).is_some() }
+    let .Some(v) = env_get(name) else { return true }
+    if v.len() == 0 || std.bytes.eq(v, b"C") || std.bytes.eq(v, b"POSIX") { return true }
+    if std.bytes.find_byte(v, 0, v.len(), '/') < v.len() { return false }
+    let dir = own(b"/usr/share/locale/")
+    dir.push_bytes(v)
+    path_info(dir).is_some()
+}
+
+/// `-a` takes a number, so zeros in front don't matter.
+priv fn shasum_kind(text: [u8]) -> Option<Sum> {
+    if text.len() == 0 || text.len() > 9 { return .None }
+    let v: u64 = 0
+    for b in text {
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    match v {
+        1 => .Some(.Sha1)
+        256 => .Some(.Sha256)
+        384 => .Some(.Sha384)
+        512 => .Some(.Sha512)
+        _ => .None
+    }
+}
+
+/// The operands, or standard input when there are none.
+priv fn sum_names(rest: Vec<std.bytes.Bytes>) -> Vec<std.bytes.Bytes> {
+    if rest.len() > 0 { return rest.clone() }
+    let names: Vec<std.bytes.Bytes> = [own(b"-")]
+    names
+}
+
+/// Whether we are the ones to read this input: not where the original is faster, and for MD5, which
+/// wants all of the data at once, only where the size is known.
+priv fn sum_ours(kind: Sum, name: [u8]) -> bool needs { Sys, std.os.Libc } {
+    if kind == .Sha1 || kind == .Sha256 { return true }
+    let found = if std.bytes.eq(name, b"-") { file_info(0) } else { path_info(name) }
+    // What can't be opened gets its message later.
+    let .Some(i) = found else { return true }
+    if i.regular() { return i.size <= SUM_SMALL }
+    kind != .Md5 || i.mode & 0xf000 == 0x4000
+}
+
+/// Opens an operand. A first one that fails is reported here as well, unless its name may need quotes.
+priv fn sum_open(mut c: Ctx, name: [u8], perl: bool) -> Input needs { Sys, std.os.Libc } {
+    if std.bytes.eq(name, b"-") || (!perl && !sum_bare(name)) { return c.open(name, .Bare) }
+    try { .Open(open_read(name)?) } catch {
+        std.os.Errno { code } => {
+            c.complain(name, code)
+            .Skip
+        }
+    }
+}
+
+/// A name that no message puts in quotes.
+pub fn sum_bare(name: [u8]) -> bool {
+    for b in name {
+        let letter = b | 32
+        if !((letter >= 'a' && letter <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '/' || b == '_' || b == '-') { return false }
+    }
+    name.len() > 0
+}
+
+/// A name without anything that a line of output would have to escape.
+priv fn sum_plain(name: [u8]) -> bool {
+    for b in name { if b < 32 || b > 126 || b == '\\' { return false } }
+    true
+}
+
+/// Reads one input to its end, closes it and prints its line, or says why it couldn't.
+priv fn sum_one(mut c: Ctx, kind: Sum, fd: i32, name: [u8], style: SumStyle, mut buf: std.bytes.Bytes, perl: bool) needs { Sys, std.os.Libc } {
+    let sum = std.bytes.Bytes.with_capacity(64)
+    let failed: i32 = try { sum_of(kind, fd, mut buf, mut sum)?; 0 } catch { std.os.Errno { code } => code }
+    c.close(fd)
+    if failed != 0 {
+        if perl { c.complain(name, failed) } else { c.complain(quoted(name, false), failed) }
+        return
+    }
+    let odd = false
+    if !style.zero && !perl { for b in name { if b == '\\' || b == '\n' || b == '\r' { odd = true } } }
+    if odd { c.out.push_byte('\\') }
+    if style.tag {
+        c.out.push_str(kind.label())
+        c.out.push_str(" (")
+        sum_name(mut c.out, name, odd)
+        c.out.push_str(") = ")
+        sum_hex(mut c.out, sum)
+    } else {
+        sum_hex(mut c.out, sum)
+        c.out.push_byte(' ')
+        c.out.push_byte(if style.star { '*' } else { ' ' })
+        sum_name(mut c.out, name, odd)
+    }
+    c.out.push_byte(if style.zero { 0 } else { '\n' })
+    // Every line goes out as soon as it is known. Lines that end in a NUL wait, as in the original.
+    if style.zero { c.room() } else { c.flush_unseen() }
+}
+
+priv fn sum_name(mut out: std.bytes.Bytes, name: [u8], odd: bool) {
+    if !odd { out.push_bytes(name); return }
+    for b in name {
+        match b {
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            _ => out.push_byte(b)
+        }
+    }
+}
+
+priv fn sum_hex(mut out: std.bytes.Bytes, sum: [u8]) {
+    let digits: [u8] = b"0123456789abcdef"
+    for b in sum {
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 15).to_u64()])
+    }
+}
+
+/// Appends the sum of everything `fd` still has to `sum`.
+priv fn sum_of(kind: Sum, fd: i32, mut buf: std.bytes.Bytes, mut sum: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    match kind {
+        .Md5 => {
+            sum_slurp(fd, mut buf)?
+            sum.push_bytes(std.crypto.md5(buf))
+        }
+        .Sha1 => {
+            let h = std.crypto.Sha1.new()
+            while fill(mut buf, fd, SUM_CHUNK)? > 0 { h.update(buf) }
+            sum.push_bytes(h.finish())
+        }
+        .Sha256 => {
+            let h = std.crypto.Sha256.new()
+            while fill(mut buf, fd, SUM_CHUNK)? > 0 { h.update(buf) }
+            sum.push_bytes(h.finish())
+        }
+        .Sha384 => {
+            let h = std.crypto.Sha384.new()
+            while fill(mut buf, fd, SUM_CHUNK)? > 0 { h.update(buf) }
+            sum.push_bytes(h.finish())
+        }
+        .Sha512 => {
+            let h = std.crypto.Sha512.new()
+            while fill(mut buf, fd, SUM_CHUNK)? > 0 { h.update(buf) }
+            sum.push_bytes(h.finish())
+        }
+        .Blake2 => {
+            let h = std.crypto.Blake2b.new()
+            while fill(mut buf, fd, SUM_CHUNK)? > 0 { h.update(buf) }
+            sum.push_bytes(h.finish())
+        }
+    }
+}
+
+/// Replaces what `buf` holds with everything `fd` still has.
+priv fn sum_slurp(fd: i32, mut buf: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    buf.clear()
+    while fill_more(mut buf, fd, SUM_CHUNK)? > 0 {}
+}
+
+/// `-c`: prints the results when all lines are plain and match. Otherwise nothing was printed, what
+/// was read from standard input is put back, and the original does it all again with its own words.
+/// Without a `kind`, the length of each sum tells it, as Perl's `shasum` has it.
+priv fn sum_check(mut c: Ctx, kind: Option<Sum>, rest: Vec<std.bytes.Bytes>, silent: bool) -> bool needs { Sys, std.os.Libc } {
+    let lists = sum_names(rest)
+    let from_stdin: u64 = 0
+    for name in lists { if std.bytes.eq(name, b"-") { from_stdin += 1 } }
+    if from_stdin > 1 { return false }
+    let said = std.bytes.Bytes.new()
+    let had = std.bytes.Bytes.new()
+    let began: Option<u64> = .None
+    let read = false
+    let good = true
+    for name in lists {
+        if std.bytes.eq(name, b"-") {
+            began = seek(0, 0, 1)
+            read = true
+            good = try { sum_slurp(0, mut had)?; true } catch { std.os.Errno { .. } => false }
+            good = good && sum_check_list(kind, had, mut said)
+        } else {
+            let list = std.bytes.Bytes.new()
+            good = sum_read_regular(name, mut list) && sum_check_list(kind, list, mut said)
+        }
+        if !good { break }
+    }
+    if !good {
+        if read { c.give_back(had, began, 1) }
+        return false
+    }
+    c.read_in = read
+    if !silent {
+        c.out.push_bytes(said)
+        c.flush_unseen()
+    }
+    true
+}
+
+/// Reads a whole file. Anything but a regular file may give its data only once, so it is left alone.
+priv fn sum_read_regular(name: [u8], mut data: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    let .Some(i) = path_info(name) else { return false }
+    if !i.regular() { return false }
+    try {
+        let fd = open_read(name)?
+        defer { let _ = Sys.sys_close(fd) }
+        sum_slurp(fd, mut data)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// Checks each line of one list. `said` gets the results.
+priv fn sum_check_list(want: Option<Sum>, list: [u8], mut said: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    if list.len() == 0 { return false }
+    let at: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    let sum = std.bytes.Bytes.new()
+    let hex = std.bytes.Bytes.new()
+    while at < list.len() {
+        let end = std.bytes.find_byte(list, at, list.len(), '\n')
+        let line = list[at..end]
+        at = end + 1
+        let digits = sum_hex_len(line)
+        let kind: Sum = if want is .Some(k) { k } else {
+            match digits {
+                40 => .Sha1
+                64 => .Sha256
+                96 => .Sha384
+                128 => .Sha512
+                _ => return false
+            }
+        }
+        // The sum, a space, a space or a star, and the name.
+        if digits != kind.digits() || line.len() < digits + 3 { return false }
+        if line[digits] != ' ' || (line[digits + 1] != ' ' && line[digits + 1] != '*') { return false }
+        let name = line[digits + 2..]
+        if !sum_plain(name) || name[0] == ' ' || name[name.len() - 1] == ' ' || std.bytes.eq(name, b"-") { return false }
+        let .Some(i) = path_info(name) else { return false }
+        // Perl has no OpenSSL to be faster with.
+        if !i.regular() || (want.is_some() && !sum_ours(kind, name)) { return false }
+        sum.clear()
+        let read = try {
+            let fd = open_read(name)?
+            defer { let _ = Sys.sys_close(fd) }
+            sum_of(kind, fd, mut buf, mut sum)?
+            true
+        } catch { std.os.Errno { .. } => false }
+        if !read { return false }
+        hex.clear()
+        sum_hex(mut hex, sum)
+        // Both sides are hex digits, so this only makes capitals small.
+        for k in 0..digits { if hex.view_of()[k] != line[k] | 32 { return false } }
+        said.push_bytes(name)
+        said.push_str(": OK\n")
+    }
+    true
+}
+
+/// How many hex digits `line` starts with.
+priv fn sum_hex_len(line: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && ((line[n] >= '0' && line[n] <= '9') || (line[n] | 32 >= 'a' && line[n] | 32 <= 'f')) { n += 1 }
+    n
+}
