@@ -143,18 +143,33 @@ def circles():
     # Not in /dev/shm, from where programs may not be allowed to run.
     top = tempfile.mkdtemp(prefix="bt-root-"); atexit.register(shutil.rmtree, top, True); alone = b"bcore: cannot start the original cat: only bcore itself is there\n"
     qemu = shutil.which("qemu-x86_64"); needs = [qemu] + [w for w in subprocess.run(["ldd", qemu], capture_output=True, text=True).stdout.split() if w[0] == "/"] if qemu else []
-    for setup in ("in the original's place", "as two copies", "through links"):
-        root = f"{top}/{setup.split()[-1]}"
+    for setup in ("in the original's place", "as two copies", "through links", "as stripped copies", "as unreadable copies", "called by scripts", "beside another Blood tool"):
+        root = f"{top}/{setup.split()[-2]}"; who = ["-r"]; cat = "/usr/bin/cat"; says_so = alone; tool = OURS
         for f in ("usr/bin", "bin", "opt", "tmp"): os.makedirs(f"{root}/{f}")
         for f in needs: os.makedirs(os.path.dirname(root + f), exist_ok=True); shutil.copy(f, root + f)
-        if "links" in setup: shutil.copy(OURS, f"{root}/opt/bcore"); os.symlink("/opt/bcore", f"{root}/usr/bin/cat"); os.symlink("../usr/bin/cat", f"{root}/bin/cat")
-        else: [shutil.copy(OURS, f"{root}/{f}/cat") for f in (("usr/bin", "bin") if "copies" in setup else ("usr/bin",))]
+        shutil.copy(OURS, f"{root}/opt/bcore")
+        if "stripped" in setup:
+            tool = f"{root}/tmp/bcore"; shutil.copy(OURS, tool)
+            if not shutil.which("strip") or subprocess.run(["strip", tool]).returncode: continue
+        if "another" in setup:
+            # A bcore that says it is another one. Were it started, it would do bcore's work.
+            tool = f"{root}/tmp/other"; cat = "/opt/cat"; says_so = alone.replace(b"bcore itself is", b"another Blood tool is"); shutil.copy(OURS, f"{root}/opt/cat")
+            with open(tool, "wb") as o: o.write(open(OURS, "rb").read().replace(b"blood-tool\0\0bcore\0", b"blood-tool\0\0other\0"))
+            os.chmod(tool, 0o755)
+        if "links" in setup: os.symlink("/opt/bcore", f"{root}/usr/bin/cat"); os.symlink("../usr/bin/cat", f"{root}/bin/cat")
+        else:
+            for f in ("usr/bin",) if "place" in setup else ("usr/bin", "bin"):
+                if "scripts" in setup:
+                    with open(f"{root}/{f}/cat", "w") as o: o.write("#!/opt/bcore cat\n")
+                else: shutil.copy(tool, f"{root}/{f}/cat")
+                os.chmod(f"{root}/{f}/cat", 0o111 if "unreadable" in setup else 0o755)
+        if "unreadable" in setup: who = ["-U", "--map-user=1234", "--map-group=1234"]; says_so = alone.replace(b"only bcore itself is there", b"what is there can't be read")
         with open(f"{root}/tmp/f", "w") as o: o.write("one\n")
-        inside = ["timeout", "5", "unshare", "-r", "-R", root]
-        yield f"{setup}: handed over", says, (inside + ["/usr/bin/cat", "--help"], 127, alone)
-        yield f"{setup}: answered", says, (inside + ["/usr/bin/cat", "/tmp/f"], 0, b"", b"one\n")
-        yield f"{setup}: turned off", says, (["env", "BLOOD_TOOLS_OFF=1"] + inside + ["/usr/bin/cat", "/tmp/f"], 127, alone)
-        if qemu: yield f"{setup}: an old processor", says, (inside + [qemu, "-cpu", "Nehalem", "/usr/bin/cat", "/tmp/f"], 127, alone)
+        inside = ["timeout", "5", "unshare"] + who + ["-R", root]
+        yield f"{setup}: handed over", says, (inside + [cat, "--help"], 127, says_so)
+        if "scripts" not in setup: yield f"{setup}: answered", says, (inside + [cat, "/tmp/f"], 0, b"", b"one\n")
+        yield f"{setup}: turned off", says, (["env", "BLOOD_TOOLS_OFF=1"] + inside + [cat, "/tmp/f"], 127, says_so)
+        if qemu: yield f"{setup}: an old processor", says, (inside + [qemu, "-cpu", "Nehalem", "/opt/bcore", "cat", "/tmp/f"], 127, says_so)
 
 def rules(d):
     with open(f"{d}/f", "w") as f: f.write("one\ntwo\n")

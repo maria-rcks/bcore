@@ -76,8 +76,8 @@ pub shareable extern service Sys {
     fn sys_address(@ptr d: [u8], from: u64, n: u64) -> u64 = "memmove";
     fn sys_fetch(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memmove";
     fn sys_strlen(at: u64) -> u64 = "strlen";
-    /// Ours, in `start.c`: whether a file is a bcore.
-    fn sys_itself(@ptr path: [u8]) -> i32 = "start_itself";
+    /// Ours, in `start.c`: why a file must not be started as the original, or 0.
+    fn sys_barred(@ptr path: [u8]) -> i32 = "start_barred";
     fn sys_ftruncate(fd: i32, size: i64) -> i32 = "ftruncate";
     fn sys_getenv(@ptr name: [u8]) -> u64 = "getenv";
     fn sys_poll_back(@ptr mut fds: [u64], n: u64, wait: i32) -> i32 = "poll";

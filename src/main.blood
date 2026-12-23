@@ -174,7 +174,7 @@ pub fn original_there(tool: [u8]) -> bool needs { Sys, std.os.Libc } {
         let path = std.bytes.of_str(folder)
         path.push_bytes(tool)
         path.push_byte(0)
-        if Sys.sys_access(path, 1) == 0 && Sys.sys_itself(path) == 0 { return true }
+        if Sys.sys_access(path, 1) == 0 && Sys.sys_barred(path) == 0 { return true }
     }
     false
 }
@@ -183,13 +183,19 @@ pub fn original_there(tool: [u8]) -> bool needs { Sys, std.os.Libc } {
 priv fn main_original(c: Ctx) needs { Sys, std.os.Libc } {
     let args = CWords.new(c.words, 0)
     let why = ENOENT
-    let itself = false
+    let barred: i32 = 0
+    let known = main_known(c.tool)
     for folder in MAIN_FOLDERS {
         let path = std.bytes.of_str(folder)
         path.push_bytes(c.tool)
         path.push_byte(0)
         // Where bcore took the original's place, starting it would go in a circle.
-        if Sys.sys_itself(path) != 0 { itself = true; continue }
+        // `bcore ps` may start another Blood tool, for that one never comes back here.
+        let bar = Sys.sys_barred(path)
+        if bar != 0 && (known || bar != 2) {
+            if barred == 0 { barred = bar }
+            continue
+        }
         let code: i32 = try { Sys.sys_execv(path, args.at.view_of())? } catch { std.os.Errno { code } => code }
         if why == ENOENT { why = code }
     }
@@ -197,7 +203,7 @@ priv fn main_original(c: Ctx) needs { Sys, std.os.Libc } {
     let m = own(b"bcore: cannot start the original ")
     m.push_bytes(c.tool)
     m.push_str(": ")
-    m.push_str(if itself && why == ENOENT { "only bcore itself is there" } else { reason(why) })
+    m.push_str(if barred == 0 || why != ENOENT { reason(why) } else if barred == 1 { "only bcore itself is there" } else if barred == 2 { "only another Blood tool is there" } else { "what is there can't be read" })
     m.push_byte('\n')
     let _ = try write_all(2, m)
 }
