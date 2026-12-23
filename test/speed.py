@@ -3,16 +3,18 @@
 
 usage: speed.py OURS ORIGINALS [--big] [--other] [--beside NAME=PROGRAM]... [--only WORDS] [--runs N] [--save FILE]
 Small: a file of 200 lines. Big: about 200 MB. --other takes other inputs, for a check that a gain isn't one for these
-files only. --beside adds a program that answers to all names, such as an older build. --only keeps the rows whose
-command begins with one of the comma-separated WORDS. --save writes every row with the build, the machine and the date.
-Prints the middle and the slowest run of each, and how many times faster ours is.
+files only. --beside adds a program that answers to all names, such as an older build, or a folder of programs. --only
+keeps the rows whose command begins with one of the comma-separated WORDS. --save writes every row with the build, the
+machine and the date. Whatever takes longer than two seconds runs three times only.
+Prints the middle and the slowest run of each, how many times faster ours is, and then the most memory each one had.
+There `!` marks an answer that isn't the original's, and `-` a call that failed.
 """
-import argparse, datetime, hashlib, json, os, platform, random, statistics, subprocess, sys, tempfile, time
+import argparse, ctypes, datetime, hashlib, json, os, platform, random, statistics, subprocess, sys, tempfile, threading, time
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("ours"); ap.add_argument("originals"); ap.add_argument("--big", action="store_true"); ap.add_argument("--other", action="store_true")
 ap.add_argument("--beside", action="append", default=[]); ap.add_argument("--only"); ap.add_argument("--runs", type=int); ap.add_argument("--save")
 a = ap.parse_args(); big = a.big; runs = a.runs or (5 if big else 200); save = a.save and os.path.abspath(a.save)
-WHO = {"gnu": a.originals, "ours": os.path.abspath(a.ours), **{k: os.path.abspath(v) for k, v in (x.split("=", 1) for x in a.beside)}}
+WHO = {"gnu": os.path.abspath(a.originals), "ours": os.path.abspath(a.ours), **{k: os.path.abspath(v) for k, v in (x.split("=", 1) for x in a.beside)}}
 d = tempfile.mkdtemp(prefix="bt-speed-", dir="/dev/shm"); os.chdir(d)
 
 def text():
@@ -35,8 +37,8 @@ if a.only: ROWS = [c for c in ROWS if any(" ".join(c).startswith(w) for w in a.o
 NULL = os.open("/dev/null", os.O_RDWR)
 
 def path(who, tool):
-    if who != "gnu": return WHO[who]
-    p = f"{WHO[who]}/{tool}"; return p if os.path.exists(p) else "/usr/bin/" + tool  # `shasum` comes with Perl
+    if not os.path.isdir(WHO[who]): return WHO[who]
+    p = f"{WHO[who]}/{tool}"; return p if os.path.exists(p) or who != "gnu" else "/usr/bin/" + tool  # `shasum` comes with Perl
 
 def before():
     for n in ("new", "k4", "dd", "ll"):
@@ -55,16 +57,45 @@ def once(who, c):
         os.close(r)
     _, st = os.waitpid(p, 0); t = time.perf_counter() - t; os.close(src); return t if st == 0 else None
 
+def look(who, c):
+    """The most memory in MB, and what tells the answer: the output and what became of the files. None if it failed."""
+    c = c[1:] if c[0] == "|" else c; before(); r, w = os.pipe(); pid = os.fork()
+    if pid == 0:
+        try:
+            os.dup2(os.open("t" if c[0] in ("tr", "tee") else "/dev/null", os.O_RDONLY), 0); os.dup2(w, 1); os.dup2(NULL, 2); os.closerange(3, 99)
+            PTRACE(0, 0, 0, 0); os.execve(path(who, c[0]), c, {"PATH": "/usr/bin", "LC_ALL": "C.UTF-8"})
+        finally: os._exit(127)
+    os.close(w); sum = hashlib.md5(); peak = 0
+    # Stopped once at its start, it asks to be stopped again just before it ends, when its memory can still be read.
+    _, st = os.waitpid(pid, 0)
+    if os.WIFSTOPPED(st): PTRACE(0x4200, pid, 0, 0x40); PTRACE(7, pid, 0, 0)
+    reader = threading.Thread(target=lambda: [sum.update(b) for b in iter(lambda: os.read(r, 1 << 20), b"")]); reader.start()
+    while not (os.WIFEXITED(st) or os.WIFSIGNALED(st)):
+        _, st = os.waitpid(pid, 0)
+        if os.WIFSTOPPED(st):
+            if st >> 16 == 6: peak = next(int(l.split()[1]) for l in open(f"/proc/{pid}/status") if l.startswith("VmHWM")) / 1024
+            PTRACE(7, pid, 0, 0 if st >> 16 or os.WSTOPSIG(st) == 5 else os.WSTOPSIG(st))
+    reader.join(); os.close(r); made = sorted((n, os.path.getsize(n)) for n in os.listdir(".") if n[0] != "m")
+    for n in os.listdir("."):
+        if n[0] == "m": os.unlink(n)
+    return (round(peak, 1), sum.hexdigest() + str(made)) if st == 0 else None
+
+PTRACE = ctypes.CDLL(None, use_errno=True).ptrace; PTRACE.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
 SINK = bytearray(1 << 16); k = 1e3; rows = []; once("gnu", ["cat", "t"])
 print(f"{'milliseconds, ' + str(runs) + ' runs':34}" + "".join(f"{w:>9}{'max':>9}" for w in WHO) + "   ours is faster than " + ", ".join(w for w in WHO if w != "ours"))
 for c in ROWS:
-    got = {w: [] for w in WHO if not (w not in ("gnu", "ours") and "shasum" in c and once(w, c) is None)}
+    seen = {w: look(w, c) for w in WHO}; again = look("gnu", c)
+    same = {w: v[1] == again[1] if seen["gnu"][1] == again[1] else None for w, v in seen.items() if v}; mb = {w: v[0] for w, v in seen.items() if v}
+    got = {w: [] for w in WHO if seen[w]}
     for i in range(runs):
         names = list(got); names = names[i % len(names):] + names[:i % len(names)]  # what runs right after what costs a little
-        for w in names if i // len(names) % 2 else names[::-1]: got[w].append(once(w, c))
-    mid = {w: statistics.median(v) * k if None not in v else None for w, v in got.items()}; rows.append({"row": " ".join(c), "ms": mid, "all": {w: [x and round(x * k, 4) for x in v] for w, v in got.items()}})
+        for w in names if i // len(names) % 2 else names[::-1]:
+            if len(got[w]) < 3 or None in got[w] or got[w][0] < 2: got[w].append(once(w, c))
+    mid = {w: statistics.median(v) * k if None not in v else None for w, v in got.items()}; rows.append({"row": " ".join(c), "ms": mid, "mb": mb, "same": same, "all": {w: [x and round(x * k, 4) for x in v] for w, v in got.items()}})
     print(f"{' '.join(c)[:33]:34}" + "".join(f"{mid[w]:9.{2 if big else 3}f}{max(got[w]) * k:9.2f}" if mid.get(w) else f"{'-':>9}{'-':>9}" for w in WHO) + "   " + "".join(f"{mid[w] / mid['ours']:7.2f}" if mid.get(w) and mid["ours"] else f"{'-':>7}" for w in WHO if w != "ours"), flush=True)
+print(f"\n{'MB at most':34}" + "".join(f"{w:>9}" for w in WHO))
+for r in rows: print(f"{r['row'][:33]:34}" + "".join(f"{r['mb'][w]:8.1f}{'!' if r['same'][w] is False else ' '}" if w in r["mb"] else f"{'-':>8} " for w in WHO))
 if save:
     cpu = next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), platform.machine())
-    json.dump({"date": datetime.datetime.now().isoformat(timespec="seconds"), "machine": f"{os.cpu_count()} x {cpu}, Linux {platform.release()}", "builds": {w: hashlib.sha256(open(p, "rb").read()).hexdigest() for w, p in WHO.items() if w != "gnu"}, "bytes": size, "other": a.other, "runs": runs, "rows": rows}, open(save, "w"), indent=1)
+    json.dump({"date": datetime.datetime.now().isoformat(timespec="seconds"), "machine": f"{os.cpu_count()} x {cpu}, Linux {platform.release()}", "builds": {w: hashlib.sha256(open(p, "rb").read()).hexdigest() for w, p in WHO.items() if not os.path.isdir(p)}, "bytes": size, "other": a.other, "runs": runs, "rows": rows}, open(save, "w"), indent=1)
 os.chdir("/"); subprocess.run(["rm", "-rf", d])
