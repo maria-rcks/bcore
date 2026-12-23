@@ -24,6 +24,8 @@ priv struct Nl {
     over: bool = false
     style: u8 = 't'
     empty: u64 = 0
+    /// Once output was lost: how much the original would have waiting for its next write.
+    left: Option<u64> = .None
 }
 
 pub fn nl(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
@@ -53,13 +55,23 @@ pub fn nl(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     for name in p.rest {
         match c.open(name, .Bare) {
             .Original => return false
-            .Skip => {}
+            // After a message the original starts with nothing waiting.
+            .Skip => s.left = .None
             .Open { fd } => {
-                try { nl_file(mut c, mut s, fd, mut buf, mut out)? } catch { std.os.Errno { code } => c.complain(quoted(name, false), code) }
+                try { nl_file(mut c, mut s, fd, mut buf, mut out)? } catch {
+                    std.os.Errno { code } => {
+                        c.complain(quoted(name, false), code)
+                        s.left = .None
+                    }
+                }
                 c.close(fd)
             }
         }
     }
+    c.pass()
+    nl_lost(mut c, mut s)
+    // With nothing left to write at the end, the original no longer knows why it failed.
+    if s.left == .Some(0) { c.lost_code = 0 }
     true
 }
 
@@ -129,6 +141,7 @@ priv fn nl_block(mut c: Ctx, mut s: Nl, d: [u8], mut out: std.bytes.Bytes) needs
     let stuck = false
     let n = nl_lines(mut s, d, mut out.slice_mut(0, size), mut stuck)
     c.put(out.view_range(0, n))
+    if c.fell.len() > 0 { nl_lost(mut c, mut s) }
     if stuck { c.die(b"line number overflow", 0) }
 }
 
@@ -177,6 +190,37 @@ priv fn nl_lines(mut s: Nl, d: [u8], mut out: [u8], mut stuck: bool) -> u64 {
         at = e + 1
     }
     n
+}
+
+/// Follows the original through output that was lost. It writes 4096 bytes at a time and prints a number with
+/// its separator as one thing and the line as another. If a write fails, the rest of what it was just printing
+/// is gone, and the next thing starts anew.
+priv fn nl_lost(mut c: Ctx, mut s: Nl) {
+    let .Some(broke) = c.broke_at else { s.left = .None; return }
+    let d: [u8] = c.fell.view_of()
+    let end = (broke / 4096 + 1) * 4096
+    let place = c.fell_at
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = if e < d.len() { e + 1 - at } else { e - at }
+        // The end of a section is an empty line without a number.
+        let number: u64 = if line == 1 { 0 } else {
+            let k = s.width
+            while k < line && d[at + k] >= '0' && d[at + k] <= '9' && d[at + s.width - 1] != ' ' { k += 1 }
+            k + s.sep.len() - 32
+        }
+        for size in [number, line - (if number < line { number } else { line })] {
+            if size == 0 { continue }
+            if s.left is .Some(n) { s.left = .Some(if n + size <= 4096 { n + size } else { 0 }) } else {
+                place += size
+                if place > end { s.left = .Some(0) }
+            }
+        }
+        at += line
+    }
+    c.fell_at = place
+    c.fell.clear()
 }
 
 /// How often `line` repeats the mark, if it is nothing else, and 0 if not.

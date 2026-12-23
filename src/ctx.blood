@@ -38,6 +38,12 @@ pub struct Ctx {
     given: u64 = 0
     /// How much the original still holds of what was printed with `put_block`, once there was something.
     held: Option<u64> = .None
+    /// For an `unseen` tool: what was lost since anybody looked, from the start of the line in which it began,
+    /// and the place of its first byte in the output since the last message.
+    fell: std.bytes.Bytes = std.bytes.Bytes.new()
+    fell_at: u64 = 0
+    /// Where the output stopped being taken.
+    broke_at: Option<u64> = .None
     wrote: bool = false
     read_in: bool = false
     /// Whether a message was printed.
@@ -77,6 +83,7 @@ priv fn ctx_put_large(mut c: Ctx, data: [u8]) needs { Sys, std.os.Libc } {
     let taken: u64 = 0
     let code = ctx_write(mut c, data, mut taken)
     if code == 0 { return }
+    if c.unseen { ctx_fell(mut c, data, taken) }
     if c.unseen || c.deaf || !ctx_waits(c, c.given, end) { ctx_lose(mut c, code) } else { c.out.push_bytes(data[taken..]) }
 }
 
@@ -117,12 +124,24 @@ priv fn ctx_pass(mut c: Ctx) -> i32 needs { Sys, std.os.Libc } {
     let end = c.given + out.len()
     let taken: u64 = 0
     let code = ctx_write(mut c, out, mut taken)
+    if code != 0 && c.unseen { ctx_fell(mut c, out, taken) }
     if code == 0 || c.unseen || c.deaf || !ctx_waits(c, c.given, end) { out.clear() } else {
         out.consume(taken)
         code = 0
     }
     c.out = move out
     code
+}
+
+/// Keeps what an `unseen` tool has lost of `data`, of which `taken` bytes went out.
+priv fn ctx_fell(mut c: Ctx, data: [u8], taken: u64) {
+    let from: u64 = 0
+    if c.broke_at is .None {
+        c.broke_at = .Some(c.given)
+        from = if std.bytes.rfind_byte(data[..taken], '\n') is .Some(k) { k + 1 } else { 0 }
+        c.fell_at = c.given - taken + from
+    }
+    c.fell.push_bytes(data[from..])
 }
 
 /// Whether the original still holds the byte at `at` when `end` bytes were printed. It keeps even a full
@@ -294,6 +313,8 @@ pub fn Ctx.complain_end(mut c: Ctx, text: [u8], code: i32, end: u8) needs { Sys,
     // From here on a failure is about what comes after the message.
     c.lost_code = 0
     c.given = 0
+    c.broke_at = .None
+    c.fell.clear()
     if c.held is .Some(_) { c.held = .Some(0) }
     c.said = true
     c.status = 1
