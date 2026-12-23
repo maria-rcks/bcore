@@ -15,7 +15,3 @@
 The list isn't complete: errors in the command line and `--help` also go to the original, and so does the first file that can't be opened in most tools.
 
 **The language matters.** In `C` and `C.UTF-8` all of the above holds. With `en_US.UTF-8`, which many systems set, `sort`, `uniq`, `date`, `shasum`, counting words or characters with `wc`, and `tr` with classes such as `[:upper:]` go to the original as well, because only the installed locale can say how they behave. In other languages everything does.
-
-## Known difference
-
-When the real and the effective user differ, as in a setuid program, `env`, `nice` and `timeout` can start a different program than the original: they skip a folder in `PATH` that only the effective user may search.
