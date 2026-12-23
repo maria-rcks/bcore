@@ -55,29 +55,39 @@ priv fn gap_high(v: simd<u8, 32>) -> u32 { std.simd.u8x32.in_range(v, 128, 255).
 
 // Numbers.
 
-/// Copies `d[from..to]` to the start of `out` with a number and a tab before each line. `line` is the last
-/// number given, and `fresh` says whether the next byte starts a line. Returns the bytes made.
+/// Copies `d` from `at` on to the start of `out`, with a number and a tab before each line, until either ends.
+/// `line` is the last number given, and `fresh` says whether the next byte starts a line. Returns the bytes made.
 @overflow(wrap)
-pub fn copy_numbered(d: [u8], from: u64, to: u64, mut line: u64, mut fresh: bool, mut out: [u8]) -> u64 {
+pub fn copy_numbered(d: [u8], mut at: u64, mut line: u64, mut fresh: bool, mut out: [u8]) -> u64 {
     // The next number as it is printed, so that counting on mostly changes one byte.
     let label: [u8; 32] = [0; 32]
     let size = label_set(line + 1, mut label)
+    // Its last digit is kept apart. To read 32 bytes of which one was just written makes the processor wait.
+    let last = label[size - 2]
     let newline = std.simd.u8x32.splat('\n')
-    let at = from
+    let to = d.len()
     let n: u64 = 0
-    while at < to {
+    // A number with its tab takes 32 bytes at most, and two blocks of text follow.
+    while at < to && n + 96 <= out.len() {
         if fresh {
             std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(label, 0), mut out, n)
+            out[n + size - 2] = last
             n += size
             line += 1
-            if !label_next(mut label, size) { size = label_set(line + 1, mut label) }
+            if last != '9' { last += 1 } else {
+                label[size - 2] = '9'
+                if !label_next(mut label, size) { size = label_set(line + 1, mut label) }
+                last = label[size - 2]
+            }
             fresh = false
         }
-        if at + 32 <= to {
-            let v = std.simd.u8x32.load_slice(d, at)
-            std.simd.u8x32.store_slice(v, mut out, n)
-            let ends = (v == newline).bitmask()
-            let step: u64 = if ends == 0 { 32 } else { ends.trailing_zeros().to_u64() + 1 }
+        if at + 64 <= to {
+            let a = std.simd.u8x32.load_slice(d, at)
+            let b = std.simd.u8x32.load_slice(d, at + 32)
+            std.simd.u8x32.store_slice(a, mut out, n)
+            std.simd.u8x32.store_slice(b, mut out, n + 32)
+            let ends = (a == newline).bitmask().to_u64() | (b == newline).bitmask().to_u64() << 32
+            let step: u64 = if ends == 0 { 64 } else { ends.trailing_zeros() + 1 }
             fresh = ends != 0
             at += step
             n += step

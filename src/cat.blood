@@ -110,13 +110,23 @@ priv fn cat_grows(fd: i32, target: Info) -> bool needs { Sys, std.os.Libc } {
 
 /// Prints one block the way `s` asks for.
 priv fn cat_block(mut c: Ctx, mut s: CatShow, d: [u8], mut out: std.bytes.Bytes) needs { Sys, std.os.Libc } {
+    let simple = s.number && !(s.filled || s.squeeze || s.ends || s.tabs || s.marks)
+    if simple {
+        if out.len() == 0 { out = std.bytes.Bytes.zeroed(131072) }
+        let size = out.len()
+        let at: u64 = 0
+        while at < d.len() {
+            let n = copy_numbered(d, mut at, mut s.line, mut s.fresh, mut out.slice_mut(0, size))
+            c.put(out.view_range(0, n))
+        }
+        return
+    }
     // A byte becomes four at most, and a line gets up to 20 digits, a tab, `^M$`.
     let lines = if s.number || s.ends { std.bytes.count_byte(d, '\n') + 2 } else { 2 }
     let most = d.len() * (if s.marks { 4 } else if s.tabs { 2 } else { 1 }) + lines * 24 + 64
     if out.len() < most { out = std.bytes.Bytes.zeroed(most) }
     let size = out.len()
-    let simple = s.number && !(s.filled || s.squeeze || s.ends || s.tabs || s.marks)
-    let n = if simple { copy_numbered(d, 0, d.len(), mut s.line, mut s.fresh, mut out.slice_mut(0, size)) } else { cat_show(d, mut s, mut out.slice_mut(0, size)) }
+    let n = cat_show(d, mut s, mut out.slice_mut(0, size))
     c.put(out.view_range(0, n))
 }
 
