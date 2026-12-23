@@ -113,8 +113,11 @@ int munmap(void *at, word n);
 int madvise(void *at, word n, int advice);
 void *memset(void *to, int value, word n);
 
-static byte room[ROOM] __attribute__((aligned(64)));
-static byte *room_at = room, *room_end = room + ROOM;
+/* The room is an object of its own, so that the linker can put it last. The alignment is for the page on which the
+ * program's variables begin. */
+extern byte room[ROOM];
+byte *room_at __attribute__((aligned(4096))) = room;
+static byte *room_end = room + ROOM;
 static struct idle *idle[80];
 
 /* Sizes go up in steps of 16 bytes to 512, and from there in quarters of a power of two. */
@@ -161,7 +164,9 @@ static void *take(word n, int *fresh) {
         room_end = more + 4 * ROOM;
     }
     struct head *h = (struct head *)room_at;
-    room_at += size + 16;
+    /* Buffers from the far end, so that the small blocks stay together. */
+    if (size < 4096) room_at += size + 16;
+    else h = (struct head *)(room_end -= size + 16);
     h->size = size;
     return h + 1;
 }

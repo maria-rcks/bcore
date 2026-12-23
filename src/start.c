@@ -30,27 +30,27 @@ static void start_cpuid(unsigned leaf, unsigned *a, unsigned *b, unsigned *c) {
     __asm__ volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(d) : "a"(leaf), "c"(0));
 }
 
-/* Whether the processor has all of x86-64-v3, as the psABI lists it, and the system saves the wide registers. */
+/* Whether the processor has all of x86-64-v3, as the psABI lists it, and the system saves the wide registers. On a
+ * virtual machine every question goes to the host and takes up to a microsecond, so there are only two. */
 static int start_able(void) {
-    unsigned most, a, b, c;
-    start_cpuid(0, &most, &b, &c);
-    if (most < 7) return 0;
+    unsigned a, b, c;
     /* SSE3, SSSE3, FMA, CMPXCHG16B, SSE4.1, SSE4.2, MOVBE, POPCNT, XSAVE, OSXSAVE, AVX, F16C */
     const unsigned one = 1u << 0 | 1u << 9 | 1u << 12 | 1u << 13 | 1u << 19 | 1u << 20 | 1u << 22 | 1u << 23 | 1u << 26 | 1u << 27 | 1u << 28 | 1u << 29;
     start_cpuid(1, &a, &b, &c);
     if ((c & one) != one) return 0;
-    /* BMI1, AVX2, BMI2 */
-    const unsigned seven = 1u << 3 | 1u << 5 | 1u << 8;
-    start_cpuid(7, &a, &b, &c);
-    if ((b & seven) != seven) return 0;
-    /* LAHF and LZCNT. Whatever runs 64-bit code has this leaf, for it says so there. */
-    const unsigned more = 1u << 0 | 1u << 5;
-    start_cpuid(0x80000001u, &a, &b, &c);
-    if ((c & more) != more) return 0;
     /* The low and the high halves of the wide registers. */
     unsigned low, high;
     __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
-    return (low & 6) == 6;
+    if ((low & 6) != 6) return 0;
+    /* BMI1, AVX2, BMI2. With XSAVE there are leaves up to 13, so this one exists. */
+    const unsigned seven = 1u << 3 | 1u << 5 | 1u << 8;
+    start_cpuid(7, &a, &b, &c);
+    if ((b & seven) != seven) return 0;
+    /* LZCNT. Without it the same bytes are BSR, which counts from the other end. LAHF needs no question, for only
+     * the first 64-bit processors were without it. */
+    word zeros;
+    __asm__ volatile("lzcntq %1, %0" : "=r"(zeros) : "r"(1ul) : "cc");
+    return zeros == 63;
 }
 
 static word start_length(const char *s) {

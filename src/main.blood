@@ -43,7 +43,8 @@ pub fn main() -> u8 {
         let first = std.os.argv0_bytes() ?? std.bytes.Bytes.new()
         let _ = words.insert(0, move first) ?? ()
         let c = Ctx { words, tool: main_started(), out: std.bytes.Bytes.new() }
-        if !main_known(c.tool) {
+        let known = main_known(c.tool)
+        if !known {
             // `bcore` passes the call on to the name after it.
             let at: u64 = 0
             while at < c.words.len() && std.bytes.eq(main_last(c.words[at]), b"bcore") { at += 1 }
@@ -53,8 +54,9 @@ pub fn main() -> u8 {
             }
             c.words.drop_front(at)
             c.tool = own(main_last(c.words[0]))
+            known = main_known(c.tool)
         }
-        if main_ours(c) && main_run(mut c) {
+        if known && main_ours(c) && main_run(mut c) {
             c.finish()
             // Nothing is left to do, and giving back the memory would only take time.
             Sys.sys_exit(c.status.to_i32())
@@ -76,16 +78,18 @@ priv fn main_last(path: [u8]) -> [u8] { if std.bytes.rfind_byte(path, '/') is .S
 /// Whether `name` is one of the tools.
 priv fn main_known(name: [u8]) -> bool {
     if name.len() == 0 || std.bytes.find_byte(name, 0, name.len(), ' ') < name.len() { return false }
-    let key = own(b" ")
-    key.push_bytes(name)
-    key.push_byte(' ')
     let all: [u8] = MAIN_NAMES
-    std.bytes.find(all, 0, all.len(), key) < all.len()
+    let at: u64 = 1
+    while at < all.len() {
+        let end = std.bytes.find_byte(all, at, all.len(), ' ')
+        if std.bytes.eq(all[at..end], name) { return true }
+        at = end + 1
+    }
+    false
 }
 
-/// Whether this call may be answered here, as far as that can be said before looking at the options.
+/// Whether this call of one of the tools may be answered here, as far as that can be said before looking at the options.
 priv fn main_ours(c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    if !main_known(c.tool) { return false }
     if !std.os.linux() {
         let one = c.words.len() == 2 && c.words[1].len() > 0 && c.words[1].byte(0) != '-'
         if !(std.bytes.eq(c.tool, b"shasum") || std.bytes.eq(c.tool, b"basename") && one) { return false }
