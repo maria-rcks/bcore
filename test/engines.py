@@ -176,7 +176,9 @@ def processors(d):
     with open(f"{d}/f", "w") as f: f.write("one\ntwo\n")
     head = [f"{LINKS}/head", "-n1", f"{d}/f"]
     yield "Haswell", played, ("Haswell", head, True, (0, b"one\n"))
-    for lack in ("avx2", "avx", "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave", "sse4.2", "popcnt", "ssse3"): yield "Haswell without " + lack, played, ("Haswell,-" + lack, head, False, (0, b"one\n"))
+    for lack in ("avx2", "avx", "bmi1", "bmi2", "f16c", "fma", "movbe", "xsave", "sse4.2", "popcnt", "ssse3"): yield "Haswell without " + lack, played, ("Haswell,-" + lack, head, False, (0, b"one\n"))
+    # The check tries LZCNT itself, and qemu may do it all the same. Then either way is right.
+    yield "Haswell without abm", played, ("Haswell,-abm", head, None, (0, b"one\n"))
     for cpu in ("qemu64", "Nehalem", "SandyBridge", "IvyBridge"):
         yield cpu, played, (cpu, head, False, (0, b"one\n"))
         yield cpu + ", bcore NAME", played, (cpu, [OURS] + ["head"] + head[1:], False, (0, b"one\n"))
@@ -190,7 +192,7 @@ def processors(d):
 def played(cpu, command, own, want):
     p = subprocess.run(["qemu-x86_64", "-cpu", cpu] + command, capture_output=True, env=ENV); got = (p.returncode, p.stdout)
     trace = subprocess.run(["qemu-x86_64", "-cpu", cpu, "-strace"] + command, capture_output=True, env=ENV).stderr
-    return ([f"want {want}\n  got  {got} {p.stderr[:200]}"] if got != want else []) + (["handed over" if own else "not handed over"] if (b'execve("/usr/bin/' in trace) == own else [])
+    return ([f"want {want}\n  got  {got} {p.stderr[:200]}"] if got != want else []) + (["handed over" if own else "not handed over"] if own is not None and (b'execve("/usr/bin/' in trace) == own else [])
 
 if __name__ == "__main__":
     parts = [sorts, merges, edges, maps, rules, processors]
