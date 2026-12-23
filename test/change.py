@@ -3,7 +3,7 @@
 
 change.py fuzz OURS ORIGINALS SECONDS [DIR]    random commands; compares output, errors, exit code and the whole folder
 change.py ask OURS ORIGINALS SECONDS [DIR]     `rm` with questions: answers from a terminal, a file, a pipe and one that never ends;
-                                               as root also another owner's files and a disk for reading only
+                                               as root also as another user, with another owner's files and a disk for reading only
 change.py crash OURS ORIGINALS [DIR]           kills both at every file operation (needs strace); checks that no data is lost
 """
 import collections, hashlib, multiprocessing as mp, os, pty, random, re, shutil, signal, stat, subprocess, sys, tempfile, time
@@ -140,14 +140,14 @@ def ask_setup(d, seed):
     return [os.path.relpath(p, d) for p in made]
 
 NOBODY = 65534
-def ask_run(exe, args, d, how, text, lang):
+def ask_run(exe, args, d, how, text, lang, root):
     """The status, what was said, and how much of the input is left."""
     env = {"PATH": "/usr/bin:/bin", "LC_ALL" if lang in ("C", "C.UTF-8", "en_US.UTF-8") else "LANG": lang.split()[0]}; env.update(x.split("=") for x in lang.split()[1:]); typed = other = None
     if how == "terminal": typed, inp = pty.openpty(); os.write(typed, text + b"\x04" * 40)
     elif how == "file": other = d + ".in"; open(other, "wb").write(text); inp = os.open(other, os.O_RDONLY)
     elif how == "endless": other = subprocess.Popen(["yes"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL); inp = os.dup(other.stdout.fileno()); other.stdout.close()
     else: inp, w = os.pipe(); os.write(w, text); os.close(w)
-    who = dict(user=NOBODY, group=NOBODY, extra_groups=[]) if os.getuid() == 0 else {}
+    who = dict(user=NOBODY, group=NOBODY, extra_groups=[]) if os.getuid() == 0 and not root else {}
     p = subprocess.Popen(args, executable=exe, cwd=d, stdin=inp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, **who)
     try: said = p.communicate(timeout=4)[0]; status = p.returncode
     except subprocess.TimeoutExpired: p.kill(); said = p.communicate()[0]; status = "never ends"
@@ -160,12 +160,14 @@ def ask(a):
     ours, orig, secs, base, seed, more = a; r = random.Random(seed); end = time.time() + secs; n = 0; bad = []; top = tempfile.mkdtemp(prefix="bt-ask-", dir=base); os.chmod(top, 0o755); w = top + "/w"
     while time.time() < end:
         s = r.random(); names = ask_setup(w, s); how = r.choice(["terminal", "terminal", "pipe", "file", "endless"]); text = b"".join(r.choices(ANSWERS + ([b"\x04"] * 2 if how == "terminal" else []), k=r.randrange(9))) + r.choice([b"", b"", b"y"])
+        # Root itself finds nothing closed for writing. It would remove the other owner's files, which all runs share.
+        root = os.getuid() == 0 and r.random() < .4; near = [x for x in more if not root or "/still/" in x]
         args = [r.choice(["rm", "rm", "/usr/bin/rm", "./x/rm"])] + r.choice([["-i"], ["-i"], ["-i"], [], [], ["-r"], ["-ri"], ["-f"], ["-if"], ["-fi"], ["-I"], ["-rf"], ["-d"]]) + ["--"]
-        args += r.choices(names * 3 + more * (2 if r.random() < .5 else 0) + ["gone", "gone/x", names[0] + "/x", names[-1] + "/", ".", "", "a\nb"], k=r.choice([1, 2, 3, 4, 5]))
+        args += r.choices(names * 3 + near * (2 if r.random() < .5 else 0) + ["gone", "gone/x", names[0] + "/x", names[-1] + "/", ".", "", "a\nb"], k=r.choice([1, 2, 3, 4, 5]))
         lang = r.choice(["C", "C.UTF-8", "C.UTF-8", "en_US.UTF-8", "C.UTF-8 LC_MESSAGES=en_US.UTF-8"]); res = []
-        for exe in (orig + "/rm", ours): ask_setup(w, s); o = ask_run(exe, args, w, how, text, lang); res.append((o, sorted(os.path.relpath(os.path.join(x, f), w) for x, ds, fs in os.walk(w) for f in ds + fs)))
+        for exe in (orig + "/rm", ours): ask_setup(w, s); o = ask_run(exe, args, w, how, text, lang, root); res.append((o, sorted(os.path.relpath(os.path.join(x, f), w) for x, ds, fs in os.walk(w) for f in ds + fs)))
         n += 1
-        if res[0] != res[1]: bad.append((args, how, text, lang, *res))
+        if res[0] != res[1]: bad.append((args, how, text, lang + (" as root" if root else ""), *res))
     ask_setup(w, 0); shutil.rmtree(top); return n, bad
 
 if __name__ == "__main__":

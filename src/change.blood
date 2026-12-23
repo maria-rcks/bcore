@@ -759,8 +759,11 @@ priv fn rm_failed(mut c: Ctx, name: [u8], code: i32) needs { Sys, std.os.Libc } 
     c.complain(m, code)
 }
 
-/// Why nobody here may write to a file, or 0.
+/// Why this user may not write to a file, or 0. For root the original never looks, so it asks about a file that
+/// can't be removed, too, and says so only after the answer.
 priv fn rm_shut(dir: i32, path: [u8]) -> i32 needs { Sys, std.os.Libc } {
+    // AT_EUID, the user the kernel started this program for.
+    if Sys.sys_auxval(12) == 0 { return 0 }
     try { let _ = Sys.sys_access_at(dir, path, 2, 0)?; 0 } catch { std.os.Errno { code } => code }
 }
 
