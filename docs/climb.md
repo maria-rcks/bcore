@@ -2,13 +2,13 @@
 
 The goal: every row won against every alternative, not only against GNU. This is a record of what was tried to get there, so that nobody tries the same thing twice. One command times every row, ours beside GNU's and another's, in turns:
 
-    python3 test/speed.py ./bcore /usr/bin --beside uutils=/path/to/coreutils [--big] --save FILE
+    python3 test/speed.py ./bcore /usr/bin --beside uutils=/path/to/coreutils [--beside NAME=PROGRAM]... [--big] --save FILE
 
 `--beside old=/path/to/an/older/bcore` shows what a change won. `--other` takes files of another kind, to see whether a gain holds there too.
 
 ## Where it began
 
-2026-12-23, 8 x AMD EPYC, Linux 7.0.0-44-generic, GNU coreutils 9.7, uutils 0.13.0. All small rows were won. These large ones were lost, in milliseconds. After `|` the output goes into a pipe that someone reads.
+2026-12-23, 8 x AMD EPYC, Linux 7.0.0-44-generic, GNU coreutils 9.7, uutils 0.13.0. All small rows were won against GNU and uutils; the other four rivals weren't measured yet. These large ones were lost, in milliseconds. After `|` the output goes into a pipe that someone reads.
 
 | Row | bcore | GNU | uutils |
 |---|--:|--:|--:|
@@ -54,6 +54,16 @@ What ran before counts as well. A program of 13 MB leaves the caches cold, and `
 - **32 KB reads for `cat`, `tail` and `wc`.** `wc -l` gained a tenth in one run, the others lost a tenth.
 
 - **Buffers on page boundaries, in pages of 2 MB, or of other sizes** for reading. From 16 KB to 1 MB all took the same time but for noise, and so did mapping the file.
+
+## What comes next
+
+Of 100 rows 14 are lost, see [all numbers](numbers.md). In the order of the distance and of how often people meet them:
+
+- **`sort` of large files** on every processor. uutils is ahead by 1.05 that way.
+- **`cat` into a file** on the same disk is 1.08 behind GNU's, and both ask the kernel to copy.
+- **The start**, for `dirname`, `md5sum` and `tail` on small files.
+
+The five rows that only pass on a large file stay lost, see `splice` above, and so do `timeout true` and `nice true`, where toybox starts no program.
 
 ## What limits the rest
 

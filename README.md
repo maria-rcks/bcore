@@ -3,13 +3,49 @@
   <img src="logo/wordmark-light.svg" alt="bcore" height="56">
 </picture>
 
-`cat`, `sort`, `cp` and 35 more of the everyday core utilities, written in [Blood](https://blood-lang.org) and built to start fast. One static file of 0.7 MB answers to all of the names.
+`cat`, `sort`, `cp` and 35 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One static file of 0.7 MB answers to all of the names, and gives the same answers as GNU coreutils 9.7, to the byte.
 
-bcore gives the same answers as GNU coreutils 9.7, to the byte. What it can't answer that way it doesn't try: it starts the original in `/usr/bin` with the same words. So it works beside coreutils and doesn't replace it. It is young, and it includes commands that delete and overwrite files.
+## How much faster
+
+| | bcore | GNU | uutils | toybox | BusyBox | sbase | FreeBSD | Against the best other |
+|---|--:|--:|--:|--:|--:|--:|--:|---|
+| **Large file, ms** | | | | | | | | |
+| `wc` | 37.7 | 227 | 300 | 258 | 420 | 3705 | 411 | 6.0x faster than GNU |
+| `sort` | 242 | 360 | 231 | 985 | 1378 | 768 | 4027 | 1.05x slower than uutils |
+| `sort -k2` | 621 | 1065 | 2903 | 54319 | 54258 | 35968 | 15606 | 1.72x faster than GNU |
+| `cut -d: -f2` | 91.8 | 221 | 221 | 1568 | 1735 | 1416 | 4601 | 2.4x faster than GNU |
+| `cat -n` | 43.5 | 120 | 224 | - | 1753 | - | 1009 | 2.8x faster than GNU |
+| `uniq -c` | 96.3 | 366 | 303 | 745 | 1783 | 749 | 646 | 3.2x faster than uutils |
+| `tr a-z A-Z` | 37.0 | 95.2 | 77.3 | - | 301 | 4759 | 1313 | 2.1x faster than uutils |
+| `sha256sum` | 131 | 131 | 139 | 11827 | 162 | 697 | - | level |
+| `cat \| ...` | 75.5 | 94.9 | 31.4 | 106 | 48.6 | 237 | 46.4 | 2.4x slower than uutils |
+| **Small file, ms** | | | | | | | | |
+| `cat` | 0.14 | 0.46 | 0.71 | 0.17 | 0.15 | 0.14 | 0.36 | level |
+| `sort` | 0.14 | 0.47 | 1.02 | 0.22 | 0.24 | 0.19 | 1.28 | 1.39x faster than sbase |
+| `cp`, 3 KB | 0.14 | 0.58 | 0.83 | 0.17 | 0.15 | 0.14 | 0.34 | 1.04x faster than sbase |
+| `rm -f`, one file | 0.12 | 0.41 | 0.63 | 0.15 | 0.13 | 0.14 | 0.38 | 1.05x faster than BusyBox |
+| `true` | 0.09 | 0.26 | 0.46 | 0.12 | 0.10 | 0.10 | 0.25 | 1.08x faster than sbase |
+| **Most memory, MB** | | | | | | | | |
+| `cat`, small | 0.3 | 1.8 | 4.3 | 0.5 | 0.6 | 0.3 | 1.8 | level |
+| `sort`, large | 304 | 633 | 280 | 261 | 260 | 287 | 965 | 1.2x more than BusyBox |
+| **Size on disk, MB** | | | | | | | | |
+| the tools | 0.69 | 2.40 | 13.68 | 0.78 | 1.24 | 0.49 | 0.82 | 1.4x more than sbase |
+
+**Fastest of all in 71 of 100 rows, level in 15, behind in 14.** Each row is compared with the best of the others, and level means within 3 in 100.
+
+Behind are five rows in which `cat`, `head` and `tail` only pass on a large file. uutils lets the kernel hand over the file's own pages there, so a reader can see changes made after `cat` has finished, and bcore won't do that. `sort` of a large file is behind by 1.05 because uutils uses every processor, and doing the same is what comes next. `timeout` and `nice` are behind toybox, which runs its own `true` where the others start a program. The other six are 1.03 to 1.08 behind, on small files because of the start, which gets shorter step by step.
+
+Against GNU alone, calls on small files are 1.6 to 6.9 times faster, most of them about three times.
+
+The large file has 3.6 million lines and 201 MB, the small one 200 lines and 11 KB. `-` means that a program can't do it. Measured in memory on 8 processors of an AMD EPYC with GNU coreutils 9.7, uutils 0.13.0, toybox 0.8.15, BusyBox 1.38.0, sbase of December 2026 and FreeBSD 15.1's tools. [All rows](docs/numbers.md), how they were measured, and the command that repeats it. [What was tried](docs/climb.md) to get there.
+
+## What to know first
+
+What bcore can't answer as GNU does it doesn't try: it starts the original in `/usr/bin` with the same words. So it works beside coreutils and doesn't replace it. It is young, and it includes commands that delete and overwrite files.
 
 ## Build and use
 
-It runs on Linux on x86-64. It needs [Blood](https://blood-lang.org) 0.0.19, clang, lld and musl. The numbers below are from a build with Debian 13's clang 19:
+It runs on Linux on x86-64. It needs [Blood](https://blood-lang.org) 0.0.19, clang, lld and musl. The numbers above are from a build with Debian 13's clang 19:
 
     sudo apt install clang lld musl-dev
     ./build.sh ./bcore
@@ -40,41 +76,6 @@ If your coreutils isn't 9.7, a few answers can differ between what bcore does it
 The list isn't complete: errors in the command line and `--help` also go to the original, and so does the first file that can't be opened in most tools.
 
 **The language matters.** In `C` and `C.UTF-8` all of the above holds. With `en_US.UTF-8`, which many systems set, `sort`, `uniq`, `date`, `shasum`, counting words or characters with `wc`, and `tr` with classes such as `[:upper:]` go to the original as well, because only the installed locale can say how they behave. In other languages everything does.
-
-## Against GNU coreutils and uutils
-
-Time for the whole process, in milliseconds:
-
-| | bcore | GNU 9.7 | uutils 0.13 |
-|---|--:|--:|--:|
-| Start and print: `basename /a/b.c` | 0.58 | 1.37 | 2.11 |
-| `cat`, 11 KB | 0.65 | 1.55 | 2.42 |
-| `sort`, 11 KB | 0.62 | 1.47 | 4.19 |
-| `cp`, 3 KB | 0.70 | 2.08 | 3.07 |
-| `rm -f`, one file | 0.63 | 1.51 | 2.49 |
-| `sort`, 201 MB | 321 | 639 | 391 |
-| `wc`, 201 MB | 39.8 | 357 | 545 |
-| `cut -d: -f2`, 201 MB | 138 | 327 | 242 |
-| `seq 1 20000000` | 14.9 | 242 | 338 |
-
-On small files bcore is 1.4 to 3.3 times faster than GNU in every row, because it starts faster. It also needs less memory for most jobs: `cat` 0.6 MB, against 2.0 for GNU.
-
-**Where it loses**, on 201 MB:
-
-| | bcore | GNU 9.7 | uutils 0.13 |
-|---|--:|--:|--:|
-| `cat` | 36.1 | 32.4 | 10.5 |
-| `head -c -5` | 28.9 | 88.5 | 10.8 |
-| `tail -n +100` | 28.2 | 81.7 | 11.1 |
-| `seq 1 3 20000000` | 130 | 81.8 | 106 |
-| `b2sum` | 342 | 320 | 243 |
-| `tee FILE` | 85.2 | 144 | 74.2 |
-| `wc -m` | 42.3 | 336 | 38.6 |
-| `cp`, 200 MB | 73.5 | 67.3 | 68.2 |
-
-`sort` holds large files in memory: 302 MB for this one, against 633 for GNU and 279 for uutils. Large files for `md5sum`, `b2sum`, `sha384sum`, `sha512sum` and `sort -k2` go to the original, so there the speed is GNU's.
-
-Measured on 8 processors of an AMD EPYC, with everything in memory and the output going to `/dev/null`. [All 85 rows](docs/numbers.md), and how they were measured.
 
 ## Tests
 
