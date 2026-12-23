@@ -57,10 +57,10 @@ What ran before counts as well. A program of 13 MB leaves the caches cold, and `
 
 ## What comes next
 
-Of 100 rows 14 are lost, see [all numbers](numbers.md). In the order of the distance and of how often people meet them:
+The lost rows are in [all numbers](numbers.md). In the order of the distance and of how often people meet them:
 
-- **`sort` of large files** on every processor. uutils is ahead by 1.05 that way.
-- **`cat` into a file** on the same disk is 1.08 behind GNU's, and both ask the kernel to copy.
+- **`sort` of large files** on every processor. uutils does that, and is as fast now.
+- **`cat` into a file** on the same disk is a little behind, though every program asks the kernel to copy.
 - **The start**, for `dirname`, `md5sum` and `tail` on small files.
 
 The five rows that only pass on a large file stay lost, see `splice` above, and so do `timeout true` and `nice true`, where toybox starts no program.

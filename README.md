@@ -9,10 +9,10 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
-  <img src="docs/numbers-light.svg" alt="Count the words in 201 MB: bcore 38 ms, GNU 227 ms, toybox 258 ms, uutils 300 ms, FreeBSD 411 ms, BusyBox 420 ms, sbase 3.7 s. Sort 201 MB: uutils 231 ms, bcore 242 ms, GNU 360 ms, sbase 768 ms, toybox 985 ms, BusyBox 1.4 s, FreeBSD 4.0 s. Sort by the second column: bcore 621 ms, GNU 1.1 s, uutils 2.9 s, FreeBSD 16 s, sbase 36 s, BusyBox 54 s, toybox 54 s. Count repeated lines: bcore 96 ms, uutils 303 ms, GNU 366 ms, FreeBSD 646 ms, toybox 745 ms, sbase 749 ms, BusyBox 1.8 s. Print a small file: sbase 137 µs, bcore 139 µs, BusyBox 148 µs, toybox 170 µs, FreeBSD 356 µs, GNU 461 µs, uutils 715 µs. Pass a large file through a pipe: uutils 31 ms, FreeBSD 46 ms, BusyBox 49 ms, bcore 76 ms, GNU 95 ms, toybox 106 ms, sbase 237 ms." width="760">
+  <img src="docs/numbers-light.svg" alt="Count the words in 201 MB: bcore 31 ms, GNU 210 ms, uutils 234 ms, toybox 239 ms, FreeBSD 353 ms, BusyBox 406 ms, sbase 3.3 s. Sort 201 MB: bcore 174 ms, uutils 188 ms, GNU 289 ms, sbase 625 ms, toybox 774 ms, BusyBox 1.2 s, FreeBSD 4.0 s. Sort by the second column: bcore 490 ms, GNU 783 ms, uutils 2.0 s, FreeBSD 11 s, sbase 23 s, toybox 31 s, BusyBox 31 s. Count repeated lines: bcore 77 ms, GNU 223 ms, uutils 229 ms, FreeBSD 454 ms, toybox 510 ms, sbase 564 ms, BusyBox 1.4 s. Print a small file: sbase 106 µs, BusyBox 108 µs, bcore 114 µs, toybox 130 µs, FreeBSD 281 µs, GNU 363 µs, uutils 551 µs. Pass a large file through a pipe: uutils 22 ms, FreeBSD 31 ms, BusyBox 36 ms, bcore 45 ms, GNU 56 ms, toybox 58 ms, sbase 155 ms." width="760">
 </picture>
 
-Fastest in 71 of 100 tests, tied in 15, behind in 14. It is furthest behind, up to 2.7 times, where `cat`, `head` and `tail` only pass on a large file: uutils lets the reader see changes made after `cat` has finished, and bcore doesn't. All files were in memory, so a disk adds its own time to every program.
+Fastest in 63 of 100 tests, tied in 21, behind in 16. It is furthest behind, up to 2.4 times, where `cat`, `head` and `tail` only pass on a large file: uutils lets the reader see changes made after `cat` has finished, and bcore doesn't. All files were in memory, so a disk adds its own time to every program.
 
 [All tests](docs/numbers.md)
 
