@@ -9,7 +9,7 @@ machine and the date. Whatever takes longer than two seconds runs three times on
 Prints the middle and the slowest run of each, how many times faster ours is, and then the most memory each one had.
 There `!` marks an answer that isn't the original's, and `-` a call that failed.
 """
-import argparse, ctypes, datetime, hashlib, json, os, platform, random, statistics, subprocess, sys, tempfile, threading, time
+import argparse, ctypes, datetime, hashlib, json, os, platform, random, statistics, subprocess, sys, tempfile, threading, time, warnings
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("ours"); ap.add_argument("originals"); ap.add_argument("--big", action="store_true"); ap.add_argument("--other", action="store_true")
 ap.add_argument("--beside", action="append", default=[]); ap.add_argument("--only"); ap.add_argument("--runs", type=int); ap.add_argument("--save")
@@ -32,7 +32,7 @@ subprocess.run([a.originals + "/base64", "t"], stdout=open("b64", "w")); open("k
 SEQ = (["seq 1 20000000", "seq 1 3 20000000", "seq 9000000 -7 1", "seq -w 1 2 9000000"] if big else ["seq 1 100", "seq 1 3 100"]) if not a.other else (["seq 5 12345678", "seq 3 11 90000000", "seq 99999990 1000003 9999999999999", "seq -s, -50000 5 8000000"] if big else ["seq 7", "seq 20 7 2000"])
 READ = ["head -n 50 t", "head -c -5 t", "tail -n 20 t", "tail -n +100 t", "cat t", "cat -n t", "nl -ba t", "cut -c1-120 t", "cut -d: -f2 t", "wc -l t", "wc t", "wc -m t", "uniq -c t", "tr a-z A-Z", "tr -d \\n", "base64 -w0 t", "base64 -d b64"] + SEQ + ["sort t", "sort -u t", "sort -rn t", "sort -k2 t", "sort -t: -k2,2n t", "sha1sum t", "sha256sum t", "sha384sum t", "sha512sum t", "b2sum t", "md5sum t", "shasum t", "shasum -a 256 t"]
 SMALL = ["date", "date -u +%s", "basename /a/b.c", "dirname /a/b.c", "readlink -f t", "realpath t", "true", "env A=1 true", "timeout 5 true", "nice -n 5 true", "cp k3 new", "mv k3 k4", "rm -f k5", "mkdir dd", "touch t", "ln -s t ll", "chmod 644 t", "mktemp ./mXXXXXX"]
-ROWS = [c.split() for c in READ + ([] if big else SMALL) + ["cp t new", "tee new"]] + [["|", "cat", "t"], ["|", "tail", "-n", "+100", "t"], ["|", "tr", "a-z", "A-Z"], ["|", "seq", "1", "3", "9000000" if big else "100"]]
+ROWS = [c.split() for c in READ + ([] if big else SMALL) + ["cp t new", "tee new"]] + [["|", "cat", "t"], ["|", "tail", "-n", "+100", "t"], ["|", "tr", "a-z", "A-Z"], ["|", "seq", "1", "3", "9000000" if big else "100"], [">", "cat", "t"], [">", "tail", "-n", "+100", "t"]]
 if a.only: ROWS = [c for c in ROWS if any(" ".join(c).startswith(w) for w in a.only.split(","))]
 NULL = os.open("/dev/null", os.O_RDWR)
 
@@ -47,19 +47,22 @@ def before():
     open("k5", "w").close()
 
 def once(who, c):
-    """One run in seconds. After `|` the output goes into a pipe that is read to its end."""
-    before(); piped = c[0] == "|"; c = c[1:] if piped else c; src = os.open("t" if c[0] in ("tr", "tee") else "/dev/null", os.O_RDONLY); out = NULL
+    """One run in seconds. After `|` the output goes into a pipe that is read to its end, after `>` into a new file."""
+    before(); piped = c[0] == "|"; filed = c[0] == ">"; c = c[1:] if piped or filed else c; src = os.open("t" if c[0] in ("tr", "tee") else "/dev/null", os.O_RDONLY); out = NULL
     if piped: r, out = os.pipe()
+    if filed: out = os.open("new", os.O_WRONLY | os.O_CREAT, 0o644)
     t = time.perf_counter(); p = os.posix_spawn(path(who, c[0]), c, {"PATH": "/usr/bin", "LC_ALL": "C.UTF-8"}, file_actions=[(os.POSIX_SPAWN_DUP2, out, 1), (os.POSIX_SPAWN_DUP2, src, 0)] + ([(os.POSIX_SPAWN_CLOSE, r)] if piped else []))
     if piped:
         os.close(out)
         while os.readv(r, [SINK]): pass
         os.close(r)
-    _, st = os.waitpid(p, 0); t = time.perf_counter() - t; os.close(src); return t if st == 0 else None
+    _, st = os.waitpid(p, 0); t = time.perf_counter() - t; os.close(src)
+    if filed: os.close(out)
+    return t if st == 0 else None
 
 def look(who, c):
     """The most memory in MB, and what tells the answer: the output and what became of the files. None if it failed."""
-    c = c[1:] if c[0] == "|" else c; before(); r, w = os.pipe(); pid = os.fork()
+    c = c[1:] if c[0] in "|>" else c; before(); r, w = os.pipe(); pid = os.fork()
     if pid == 0:
         try:
             os.dup2(os.open("t" if c[0] in ("tr", "tee") else "/dev/null", os.O_RDONLY), 0); os.dup2(w, 1); os.dup2(NULL, 2); os.closerange(3, 99)
@@ -80,6 +83,7 @@ def look(who, c):
         if n[0] == "m": os.unlink(n)
     return (round(peak, 1), sum.hexdigest() + str(made)) if st == 0 else None
 
+warnings.filterwarnings("ignore", category=DeprecationWarning)  # of a fork beside a thread that has ended
 PTRACE = ctypes.CDLL(None, use_errno=True).ptrace; PTRACE.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
 SINK = bytearray(1 << 16); k = 1e3; rows = []; once("gnu", ["cat", "t"])
 print(f"{'milliseconds, ' + str(runs) + ' runs':34}" + "".join(f"{w:>9}{'max':>9}" for w in WHO) + "   ours is faster than " + ", ".join(w for w in WHO if w != "ours"))

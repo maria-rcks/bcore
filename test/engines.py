@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Test the engines, the choice of the tool and the check of the processor where the fuzzer doesn't reach, beside the originals.
 
-usage: engines.py OURS ORIGINALS [--mb 20] [--only sorts,edges,maps,rules,processors] [-v]
+usage: engines.py OURS ORIGINALS [--mb 20] [--only sorts,merges,edges,maps,rules,processors] [-v]
 sorts        large inputs of every awkward kind, compared by checksum
+merges       `sort -m` and `-c` with odd keys on short lines, and `sort` into a full disk around the size of a block
 edges        files of every size around a block, and every byte value at every place in one
 maps         `tr` with maps that aren't ranges
 rules        names, variables, closed descriptors, long and odd words, and an original that isn't there
@@ -50,11 +51,39 @@ def one_sort(options, path, log):
     g, tg = total([f"{ORIG}/sort"] + options + [path])
     o, to = total(["strace", "-f", "-qq", "--seccomp-bpf", "-e", "trace=execve", "-o", log, f"{LINKS}/sort"] + options + [path])
     # Past these sizes `sort` leaves the work to the original on purpose.
-    size = os.path.getsize(path); most = 32 if "-f" in options else 64 if "-k2" in options else 240
+    size = os.path.getsize(path); most = 128 if "-f" in options else 240
     bad = [f"gnu  {g}\n  ours {o}"] if g != o else []
     if size < most << 20 and handed(log, "sort") and not size + 64 * open(path, "rb").read().count(b"\n") > 500 << 20 and "-f" not in options: bad.append("handed over, so this tests nothing")
     if to > 4 * tg + 1: bad.append(f"slow: {to:.1f} s against {tg:.1f} s")
     return bad
+
+# Merging and checking, and output that nobody takes.
+
+PIECES = [b"", b" ", b"\t", b"\1", b"a", b"B b", b",,", b"10", b"-3 x", b"a:b:c", b"\x7f\1", b"  Zz 9", "é".encode(), b"x" * 40 + b"\1," * 30, b"\0"]
+HOW = ["-m", "-m", "-c", "-C", "-mu", "-cu", "-ms", "-mr"]; KEYS = ["-f", "-d", "-i", "-k1f", "-k2d", "-k2,2i", "-k1,1n", "-k2nr", "-k1.2,1.3fd", "-t:", "-k3V", "-b", "-k2bf", "-k1,1M", "-s"]
+
+def merges(d):
+    for seed in range(400): yield f"merging, seed {seed}", merge_some, (d, seed)
+
+def merge_some(d, seed):
+    r = random.Random(seed); d = f"{d}/m{seed}"; os.mkdir(d); bad = []
+    for _ in range(25):
+        for f in "abc":
+            with open(f"{d}/{f}", "wb") as o: o.write(b"\n".join(b"".join(r.choices(PIECES, k=r.randrange(4))) for _ in range(r.randrange(9))) + r.choice([b"", b"\n", b"\n", b"\n"]))
+        how = r.choice(HOW); a = ["sort", how] + r.choices(KEYS, k=r.randrange(4)) + (r.sample("abc", r.randrange(1, 4)) if "m" in how else ["a"])
+        bad += beside(d, a, subprocess.PIPE)
+    for _ in range(5):
+        sizes = [r.choice([0, 1, 10, 60, 300, 1000, 4095, 4096, 5000]) for _ in range(r.choice([1, 2, 5, 40]))]; left = r.choice([4096, 8192, 12288]) + r.choice([-1, 0, 1]) - sum(sizes) - len(sizes) - 1
+        with open(f"{d}/a", "wb") as o: o.writelines((b"%04d" % i + b"x" * n)[:n] + b"\n" for i, n in enumerate(sizes + [left] * (left >= 0)))
+        bad += beside(d, ["sort"] + r.choice([[], ["-u"], ["-n"], ["-s", "-k2"], ["-r"], ["-m"], ["-mu"]]) + ["a"], None)
+    return bad
+
+def beside(d, a, out):
+    got = []
+    for folder in (ORIG, LINKS):
+        with open("/dev/full", "w") as full: p = subprocess.run([f"{folder}/sort"] + a[1:], cwd=d, stdout=out or full, stderr=subprocess.PIPE, env=ENV)
+        got.append((p.returncode, p.stdout, p.stderr.replace(folder.encode() + b"/", b"")))
+    return [] if got[0] == got[1] else [f"{' '.join(a)}\n  gnu  {got[0]}\n  ours {got[1]}"[:900]]
 
 # Edges and maps.
 
@@ -164,10 +193,10 @@ def played(cpu, command, own, want):
     return ([f"want {want}\n  got  {got} {p.stderr[:200]}"] if got != want else []) + (["handed over" if own else "not handed over"] if (b'execve("/usr/bin/' in trace) == own else [])
 
 if __name__ == "__main__":
-    parts = [sorts, edges, maps, rules, processors]
+    parts = [sorts, merges, edges, maps, rules, processors]
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument("ours"); ap.add_argument("originals")
     ap.add_argument("--mb", type=int, default=20); ap.add_argument("--only"); ap.add_argument("-v", action="store_true"); a = ap.parse_args()
-    OURS, ORIG, MB = os.path.abspath(a.ours), a.originals, a.mb; top = tempfile.mkdtemp(prefix="bt-engines-", dir="/dev/shm"); LINKS = top + "/links"; os.mkdir(LINKS); began = time.time(); bad = 0
+    OURS, ORIG, MB = os.path.abspath(a.ours), os.path.abspath(a.originals), a.mb; top = tempfile.mkdtemp(prefix="bt-engines-", dir="/dev/shm"); LINKS = top + "/links"; os.mkdir(LINKS); began = time.time(); bad = 0
     for t in ("basename", "env", "head", "sort"): os.symlink(OURS, f"{LINKS}/{t}")
     def one(c):
         t = time.time()
