@@ -3,7 +3,9 @@ namespace bcore
 
 /// Linux's numbers for the errors that several tools treat in a way of their own.
 pub const ENOENT: i32 = 2
+pub const EACCES: i32 = 13
 pub const ENOTDIR: i32 = 20
+pub const EROFS: i32 = 30
 pub const ELOOP: i32 = 40
 
 pub const O_RDONLY: i32 = 0

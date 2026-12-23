@@ -5,7 +5,6 @@
 namespace bcore
 
 priv const ENOEXEC: i32 = 8
-priv const EACCES: i32 = 13
 
 // Finding a command
 

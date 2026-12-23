@@ -698,58 +698,78 @@ priv fn rm_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if p.rest.len() == 0 { return force }
     let asks = always || !force && Sys.sys_isatty(0) == 1
     if always && deep { return false }
-    // What counts as yes depends on the language. Without an original there is only `C`'s.
-    let sure = !asks || utf8_locale() is .Some(_) || !original_there(c.tool)
-    let answers = Answers { had: std.bytes.Bytes.new() }
-    // With plain names and no folders every failure has the same message, and nothing is left for the original. It
-    // must not take over after one, because it wouldn't know that something failed.
-    let ours = !deep && sure
+    // Plain names without folders are all done here, with every question and every message. After a question or an
+    // answer the original must never take over: it would ask again, and each answer would go to the wrong file.
+    // What counts as yes depends on the language, and without an original there is only `C`'s.
+    let ours = !deep && (!asks || utf8_locale() is .Some(_) && known_locale(["LC_ALL\0", "LC_MESSAGES\0", "LANG\0"]) is .Some(_) || !original_there(c.tool))
     for name in p.rest { if !rm_plain(name) { ours = false } }
+    if asks && !ours {
+        // Then there must be no question at all, or the original gets the whole call, before anything has changed.
+        if always { return false }
+        for name in p.rest {
+            let s = files_look(HERE, name, NO_FOLLOW)
+            if s.code == 0 && !files_link(s) && (rm_shut(HERE, cpath(name)) != 0 || files_folder(s) && deep && !rm_free(name)) { return false }
+        }
+    }
+    let answers = Answers { had: std.bytes.Bytes.new() }
     for i in 0..p.rest.len() {
         let name: [u8] = p.rest[i]
         let done = rm_plain(name)
         if done && asks {
-            // At a terminal the original asks about a file nobody can write to, but never about a link.
             let s = files_look(HERE, name, NO_FOLLOW)
-            let shut = !files_link(s) && Sys.sys_access_at_quiet(HERE, cpath(name).view_of(), 2, 0) != 0
-            if s.code != 0 || files_folder(s) { done = ours || deep && s.code == 0 && !shut && rm_free(name) } else if always || shut {
-                // Once asked, it has to work, or the original would ask again.
-                done = sure && (ours || rm_around(name))
-                if done && !rm_asks(c, mut answers, name, s.i, shut) { continue }
+            if s.code == 0 && !files_folder(s) {
+                // At a terminal the original asks about a file nobody can write to, but never about a link.
+                let why: i32 = if files_link(s) { 0 } else { rm_shut(HERE, cpath(name)) }
+                let shut = why == EACCES
+                if why != 0 && !shut && ours {
+                    // Such as a disk for reading only. Then there is nothing to ask.
+                    rm_failed(mut c, name, why)
+                    continue
+                }
+                if always || shut {
+                    if ours { if !rm_asks(c, mut answers, name, s.i, shut) { continue } } else { done = false }
+                }
             }
         }
         if done {
             let code = files_unlink(HERE, cpath(name), 0)
+            // A disk for reading only says so before it looks whether the name is there.
+            if code == EROFS || ours && code != 0 && code != ENOENT {
+                let s = files_look(HERE, name, NO_FOLLOW)
+                if s.code == ENOENT || s.code == ENOTDIR { code = s.code } else if files_folder(s) { code = EISDIR }
+            }
             done = if code == EISDIR && deep { rm_tree(name, force) } else { code == 0 || (code == ENOENT || code == ENOTDIR) && force }
             if !done && ours {
-                let m = own(b"cannot remove ")
-                m.push_bytes(quoted(name, true))
-                // That it is a folder counts more than that nobody may change what is around it.
-                c.complain(m, if files_folder(files_look(HERE, name, NO_FOLLOW)) { EISDIR } else { code })
+                rm_failed(mut c, name, code)
                 continue
             }
         }
         if !done {
-            let opts = if deep && force { "-rf" } else if deep { "-r" } else if force { "-f" } else if always { "-i" } else { "" }
-            if !answers.back() && answers.had.len() > answers.at { c.give_back(answers.had.view_range(answers.at, answers.had.len()), .None, 1) }
+            let opts = if deep && force { "-rf" } else if deep { "-r" } else if force { "-f" } else { "" }
             return files_hand(mut c, opts, 0, p.rest, i)
         }
     }
-    let _ = answers.back()
+    answers.back()
     true
 }
 
-/// Whether the folder around a file may be changed.
-priv fn rm_around(name: [u8]) -> bool needs { Sys, std.os.Libc } {
-    let folder: [u8] = if std.bytes.rfind_byte(name, '/') is .Some(k) { name[0..k + 1] } else { b"." }
-    Sys.sys_access_at_quiet(HERE, cpath(folder).view_of(), 3, 0) == 0
+priv fn rm_failed(mut c: Ctx, name: [u8], code: i32) needs { Sys, std.os.Libc } {
+    let m = own(b"cannot remove ")
+    m.push_bytes(quoted(name, true))
+    c.complain(m, code)
+}
+
+/// Why nobody here may write to a file, or 0.
+priv fn rm_shut(dir: i32, path: [u8]) -> i32 needs { Sys, std.os.Libc } {
+    try { let _ = Sys.sys_access_at(dir, path, 2, 0)?; 0 } catch { std.os.Errno { code } => code }
 }
 
 /// Whether a name ends in one that isn't `.` or `..`, without a slash behind it.
 priv fn rm_plain(name: [u8]) -> bool { name.len() > 0 && name[name.len() - 1] != '/' && files_base(name).len() > 0 }
 
-/// What was read from standard input for the answers, and how much of it was used.
-priv struct Answers { had: std.bytes.Bytes, at: u64 = 0 }
+/// What was read from standard input for the answers, and how much of it was used. Once the input has `ended`,
+/// nothing is read any more, even if a terminal would have more to say: all that is left counts as no.
+priv struct Answers { had: std.bytes.Bytes, at: u64 = 0, ended: bool = false }
 
 /// The next line, or what is left at the end. True if it begins like a yes.
 priv fn Answers.yes(mut a: Answers) -> bool needs { Sys, std.os.Libc } {
@@ -757,17 +777,16 @@ priv fn Answers.yes(mut a: Answers) -> bool needs { Sys, std.os.Libc } {
     loop {
         let end = std.bytes.find_byte(a.had, from, a.had.len(), '\n')
         if end < a.had.len() { a.at = end + 1; break }
-        let got: u64 = try { fill_more(mut a.had, 0, 4096)? } catch { std.os.Errno { .. } => 0 }
-        if got == 0 { a.at = a.had.len(); break }
+        let got: u64 = if a.ended { 0 } else { try { fill_more(mut a.had, 0, 4096)? } catch { std.os.Errno { .. } => 0 } }
+        if got == 0 { a.ended = true; a.at = a.had.len(); break }
         continue()
     }
     from < a.had.len() && (a.had.byte(from) == 'y' || a.had.byte(from) == 'Y')
 }
 
-/// Moves a file back to behind the last answer. `false` if standard input is none.
-priv fn Answers.back(a: Answers) -> bool needs { Sys, std.os.Libc } {
-    if a.at == a.had.len() { return true }
-    seek(0, 0 - (a.had.len() - a.at).to_i64(), std.os.SEEK_CUR) is .Some(_)
+/// Moves a file back to behind the last answer.
+priv fn Answers.back(a: Answers) needs { Sys, std.os.Libc } {
+    if a.at < a.had.len() { let _ = seek(0, 0 - (a.had.len() - a.at).to_i64(), std.os.SEEK_CUR) }
 }
 
 /// Asks whether to remove a file. The question begins with the program's name as it was called, unlike a message.
@@ -804,7 +823,7 @@ priv fn rm_free(top: [u8]) -> bool needs { Sys, std.os.Libc } {
                 let name = batch.view_range(at + 19, next)
                 at = next
                 if kind == 10 || name[0] == '.' && (name[1] == 0 || name[1] == '.' && name[2] == 0) { continue }
-                if kind == 0 || Sys.sys_access_at_quiet(fd, name, 2, 0) != 0 { free = false; break }
+                if kind == 0 || rm_shut(fd, name) != 0 { free = false; break }
                 if kind == 4 {
                     let below: i32 = try { Sys.sys_openat(fd, name, flags | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }
                     if below < 0 { free = false } else { open.push(below) }

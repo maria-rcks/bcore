@@ -32,6 +32,7 @@ The tests compare with GNU coreutils **9.7**. Debian 13 has that version, so the
     python3 test/native.py ./bcore /usr/bin                  # the calls in forms.txt: right, and not handed over
     python3 test/fuzz.py ./bcore /usr/bin --seconds 60       # random calls of the tools that read
     python3 test/change.py fuzz ./bcore /usr/bin 60          # random calls of the tools that change files
+    python3 test/change.py ask ./bcore /usr/bin 60           # rm with questions; as root also other owners and a read-only disk
     python3 test/change.py crash ./bcore /usr/bin            # killed at every system call: no data may be lost
     python3 test/live.py ./bcore /usr/bin                    # output of a slow pipe must not come later
     python3 test/pipes.py ./bcore /usr/bin                   # large pipes, long lines, short writes

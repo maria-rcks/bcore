@@ -2,9 +2,11 @@
 """Test the commands that change files against GNU's, on made-up folders in /dev/shm or DIR.
 
 change.py fuzz OURS ORIGINALS SECONDS [DIR]    random commands; compares output, errors, exit code and the whole folder
+change.py ask OURS ORIGINALS SECONDS [DIR]     `rm` with questions: answers from a terminal, a file, a pipe and one that never ends;
+                                               as root also another owner's files and a disk for reading only
 change.py crash OURS ORIGINALS [DIR]           kills both at every file operation (needs strace); checks that no data is lost
 """
-import collections, hashlib, multiprocessing as mp, os, random, re, shutil, signal, stat, subprocess, sys, tempfile, time
+import collections, hashlib, multiprocessing as mp, os, pty, random, re, shutil, signal, stat, subprocess, sys, tempfile, time
 TOOLS = ["mkdir", "touch", "tee", "ln", "chmod", "cp", "mv", "rm"]
 
 def setup(d, r):
@@ -120,6 +122,52 @@ def crash_one(a):
     new = [s for s in kills["ours states"] if s not in kills["gnu states"]]
     wipe(top); return t, args, kills["gnu"], kills["ours"], out, new
 
+ANSWERS = [b"y\n", b"y\n", b"y\n", b"n\n", b"n\n", b"Yes\n", b"\n", b" y\n", b"1\n"]
+
+def ask_setup(d, seed):
+    """A small folder with files of every kind, some of them closed for writing."""
+    subprocess.run(["chmod", "-R", "u+rwx", d], stderr=subprocess.DEVNULL); shutil.rmtree(d, ignore_errors=True); os.makedirs(d); r = random.Random(seed); dirs = [d]; made = []
+    for i in range(r.randrange(2, 9)):
+        p = r.choice(dirs) + "/" + r.choice(["a", "b", "c d", "\u00e9", "-x", "f"]) + str(i); k = r.random(); made.append(p)
+        if k < .2: os.mkdir(p); dirs.append(p)
+        elif k < .3: os.symlink(r.choice(["a0", "gone"]), p)
+        elif k < .37: os.mkfifo(p)
+        else: open(p, "w").write(r.choice(["", "x"]))
+    for p in made[::-1]:
+        if os.getuid() == 0: os.lchown(p, NOBODY, NOBODY)
+        if not os.path.islink(p) and r.random() < .35: os.chmod(p, 0o555 if os.path.isdir(p) else r.choice([0o444, 0o555, 0]))
+    if os.getuid() == 0: os.chown(d, NOBODY, NOBODY)
+    return [os.path.relpath(p, d) for p in made]
+
+NOBODY = 65534
+def ask_run(exe, args, d, how, text, lang):
+    """The status, what was said, and how much of the input is left."""
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL" if lang in ("C", "C.UTF-8", "en_US.UTF-8") else "LANG": lang.split()[0]}; env.update(x.split("=") for x in lang.split()[1:]); typed = other = None
+    if how == "terminal": typed, inp = pty.openpty(); os.write(typed, text + b"\x04" * 40)
+    elif how == "file": other = d + ".in"; open(other, "wb").write(text); inp = os.open(other, os.O_RDONLY)
+    elif how == "endless": other = subprocess.Popen(["yes"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL); inp = os.dup(other.stdout.fileno()); other.stdout.close()
+    else: inp, w = os.pipe(); os.write(w, text); os.close(w)
+    who = dict(user=NOBODY, group=NOBODY, extra_groups=[]) if os.getuid() == 0 else {}
+    p = subprocess.Popen(args, executable=exe, cwd=d, stdin=inp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, **who)
+    try: said = p.communicate(timeout=4)[0]; status = p.returncode
+    except subprocess.TimeoutExpired: p.kill(); said = p.communicate()[0]; status = "never ends"
+    left = os.lseek(inp, 0, 1) if how == "file" else os.read(inp, 9999) if how == "pipe" else None; os.close(inp)
+    if typed is not None: os.close(typed)
+    if how == "endless": other.kill(); other.wait()
+    return status, said, left
+
+def ask(a):
+    ours, orig, secs, base, seed, more = a; r = random.Random(seed); end = time.time() + secs; n = 0; bad = []; top = tempfile.mkdtemp(prefix="bt-ask-", dir=base); os.chmod(top, 0o755); w = top + "/w"
+    while time.time() < end:
+        s = r.random(); names = ask_setup(w, s); how = r.choice(["terminal", "terminal", "pipe", "file", "endless"]); text = b"".join(r.choices(ANSWERS + ([b"\x04"] * 2 if how == "terminal" else []), k=r.randrange(9))) + r.choice([b"", b"", b"y"])
+        args = [r.choice(["rm", "rm", "/usr/bin/rm", "./x/rm"])] + r.choice([["-i"], ["-i"], ["-i"], [], [], ["-r"], ["-ri"], ["-f"], ["-if"], ["-fi"], ["-I"], ["-rf"], ["-d"]]) + ["--"]
+        args += r.choices(names * 3 + more * (2 if r.random() < .5 else 0) + ["gone", "gone/x", names[0] + "/x", names[-1] + "/", ".", "", "a\nb"], k=r.choice([1, 2, 3, 4, 5]))
+        lang = r.choice(["C", "C.UTF-8", "C.UTF-8", "en_US.UTF-8", "C.UTF-8 LC_MESSAGES=en_US.UTF-8"]); res = []
+        for exe in (orig + "/rm", ours): ask_setup(w, s); o = ask_run(exe, args, w, how, text, lang); res.append((o, sorted(os.path.relpath(os.path.join(x, f), w) for x, ds, fs in os.walk(w) for f in ds + fs)))
+        n += 1
+        if res[0] != res[1]: bad.append((args, how, text, lang, *res))
+    ask_setup(w, 0); shutil.rmtree(top); return n, bad
+
 if __name__ == "__main__":
     mode, ours, orig = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3]
     if mode == "fuzz":
@@ -128,6 +176,23 @@ if __name__ == "__main__":
             for c, b in p.map(fuzz, [(ours, orig, float(sys.argv[4]), base, seed * 100 + i) for i in range(jobs)]): n += c; bad.update(b)
         print("cases", dict(n), "distinct differences", len(bad))
         for x in sorted(bad.values(), key=lambda x: len(str(x[1])))[:12]: print(f"\n{x[0]} {x[1]} umask {x[2]}\n  gnu  {x[3]}\n  ours {x[4]}\n  tree {x[5]}")
+    elif mode == "ask":
+        base = sys.argv[5] if len(sys.argv) > 5 else "/dev/shm"; seed = int(time.time()); jobs = max(2, os.cpu_count() - 2); more = []; place = tempfile.mkdtemp(prefix="bt-ask-", dir=base); os.chmod(place, 0o755)
+        run = tempfile.mkdtemp(prefix="bt-ask-"); os.chmod(run, 0o755); ours = shutil.copy(ours, run + "/bcore")  # where everybody may start it
+        if os.getuid() == 0:
+            for f in ("theirs", "still"): os.mkdir(f"{place}/{f}")
+            fixed = not subprocess.run(["mount", "-t", "tmpfs", "none", place + "/still"]).returncode
+            for f in ("theirs", "still") if fixed else ("theirs",):
+                for n, m in (("open", 0o666), ("shut", 0o444)): open(f"{place}/{f}/{n}", "w").write("x"); os.chmod(f"{place}/{f}/{n}", m); more.append(f"{place}/{f}/{n}")
+            os.chmod(place + "/theirs", 0o1777)
+            if fixed: os.mkdir(place + "/still/folder"); os.symlink("open", place + "/still/link"); subprocess.run(["mount", "-o", "remount,ro", place + "/still"], check=True); more += [place + "/still/link", place + "/still/folder", place + "/still/gone"]
+        try:
+            with mp.Pool(jobs) as p: got = p.map(ask, [(ours, orig, float(sys.argv[4]), base, seed * 100 + i, more) for i in range(jobs)])
+        finally:
+            if os.getuid() == 0 and fixed: subprocess.run(["umount", place + "/still"])
+            shutil.rmtree(place); shutil.rmtree(run)
+        bad = [x for _, b in got for x in b]; print("cases", sum(n for n, _ in got), "differences", len(bad))
+        for x in sorted(bad, key=lambda x: len(str(x[:3])))[:8]: print(f"\n{x[0]} {x[1]} {x[2]} {x[3]}\n  gnu  {x[4]}\n  ours {x[5]}")
     else:
         base = sys.argv[4] if len(sys.argv) > 4 else "/dev/shm"; lost = 0
         with mp.Pool(max(2, os.cpu_count() - 2)) as p:
