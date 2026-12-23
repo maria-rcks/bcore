@@ -39,7 +39,7 @@ pub fn head(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             .Skip => {}
             .Open { fd } => {
                 if titled { lines_title(mut c, name, mut first) }
-                try { head_file(mut c, fd, want)? } catch { std.os.Errno { code } => c.complain(lines_unread(name), code) }
+                try { head_file(mut c, fd, want)? } catch { std.os.Errno { code } => c.complain(lines_unread(mut c, name), code) }
                 c.close(fd)
                 lines_settle(mut c)
             }
@@ -87,13 +87,13 @@ priv fn head_file(mut c: Ctx, fd: i32, want: HeadWant) needs { Sys, std.os.Libc 
         if want.count < size { c.copy_rest(fd, size - want.count, mut buf)? }
         return
     }
-    let cut = lines_cut(fd, span, want.count, want.eol, mut buf)?.start
+    let cut = lines_cut(mut c, fd, span, want.count, want.eol, mut buf)?.start
     if cut > span.at {
-        let _ = seek(fd, span.at.to_i64(), std.os.SEEK_SET)
+        lines_seek(mut c, fd, span.at)?
         c.copy_rest(fd, cut - span.at, mut buf)?
     } else {
         // With nothing to print, the original stops after the first 8192 bytes, and the next reader starts there.
-        let _ = seek(fd, (span.at + (if size < 8192 { size } else { 8192 })).to_i64(), std.os.SEEK_SET)
+        lines_seek(mut c, fd, span.at + (if size < 8192 { size } else { 8192 }))?
     }
 }
 
@@ -157,7 +157,14 @@ pub fn lines_title(mut c: Ctx, name: [u8], mut first: bool) needs { Sys, std.os.
 
 priv fn lines_name(name: [u8]) -> std.bytes.Bytes { if std.bytes.eq(name, b"-") { own(b"standard input") } else { own(name) } }
 
-pub fn lines_unread(name: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+pub fn lines_unread(mut c: Ctx, name: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    if c.sought is .Some(at) {
+        c.sought = .None
+        let m = quoted(lines_name(name), false)
+        m.push_str(": cannot seek to offset ")
+        m.push_u64(at)
+        return m
+    }
     let m = own(b"error reading ")
     m.push_bytes(quoted(lines_name(name), true))
     m
@@ -234,8 +241,15 @@ pub fn lines_span(fd: i32) -> Option<LinesSpan> needs { Sys, std.os.Libc } {
 @derive(Copy)
 pub struct LinesCut { start: u64, block: u64 }
 
+/// Goes to a place in a file. From anywhere else the lines would be the wrong ones.
+pub fn lines_seek(mut c: Ctx, fd: i32, at: u64) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    c.sought = .Some(at)
+    let _ = Sys.sys_lseek(fd, at.to_i64(), std.os.SEEK_SET)?
+    c.sought = .None
+}
+
 /// Finds the last `count` lines of `span` from its end, a block at a time.
-pub fn lines_cut(fd: i32, span: LinesSpan, count: u64, eol: u8, mut buf: std.bytes.Bytes) -> LinesCut needs { Sys, std.os.Libc } fails { std.os.Errno } {
+pub fn lines_cut(mut c: Ctx, fd: i32, span: LinesSpan, count: u64, eol: u8, mut buf: std.bytes.Bytes) -> LinesCut needs { Sys, std.os.Libc } fails { std.os.Errno } {
     buf.clear()
     let to = span.end
     if count == 0 { return LinesCut { start: to, block: to } }
@@ -243,7 +257,7 @@ pub fn lines_cut(fd: i32, span: LinesSpan, count: u64, eol: u8, mut buf: std.byt
     let size: u64 = 8192
     while to > span.at {
         let from = if to - span.at > size { to - size } else { span.at }
-        let _ = seek(fd, from.to_i64(), std.os.SEEK_SET)
+        lines_seek(mut c, fd, from)?
         buf.clear()
         while buf.len() < to - from { if fill_more(mut buf, fd, to - from - buf.len())? == 0 { break } }
         // The end of the last line starts no other line.

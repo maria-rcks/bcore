@@ -50,7 +50,7 @@ pub fn tail(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             .Skip => {}
             .Open { fd } => {
                 if titled { lines_title(mut c, name, mut first) }
-                try { tail_file(mut c, fd, want, name)? } catch { std.os.Errno { code } => c.complain(lines_unread(name), code) }
+                try { tail_file(mut c, fd, want, name)? } catch { std.os.Errno { code } => c.complain(lines_unread(mut c, name), code) }
                 c.close(fd)
                 lines_settle(mut c)
             }
@@ -102,7 +102,7 @@ priv fn tail_file(mut c: Ctx, fd: i32, want: TailWant, name: [u8]) needs { Sys, 
         let skip = if want.count > 0 { want.count - 1 } else { 0 }
         if want.bytes { tail_skip_bytes(mut c, fd, skip, mut buf)? } else { tail_skip_lines(mut c, fd, skip, want.eol, mut buf)? }
         // Once it prints from the start on, a failed read ends the whole run and not only this file.
-        try { c.copy_rest(fd, std.u64.MAX, mut buf)? } catch { std.os.Errno { code } => c.die(lines_unread(name), code) }
+        try { c.copy_rest(fd, std.u64.MAX, mut buf)? } catch { std.os.Errno { code } => c.die(lines_unread(mut c, name), code) }
         return
     }
     let .Some(span) = lines_span(fd) else { tail_keep(mut c, fd, want, mut buf)?; return }
@@ -111,14 +111,14 @@ priv fn tail_file(mut c: Ctx, fd: i32, want: TailWant, name: [u8]) needs { Sys, 
     if want.bytes {
         if span.end - span.at > want.count { start = span.end - want.count }
     } else {
-        let cut = lines_cut(fd, span, want.count, want.eol, mut buf)?
+        let cut = lines_cut(mut c, fd, span, want.count, want.eol, mut buf)?
         start = cut.start
         if cut.block + buf.len() == span.end {
             c.put_block(buf.view_range(start - cut.block, buf.len()))
             return
         }
     }
-    let _ = seek(fd, start.to_i64(), std.os.SEEK_SET)
+    lines_seek(mut c, fd, start)?
     c.copy_rest(fd, span.end - start, mut buf)?
 }
 

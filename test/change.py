@@ -140,7 +140,7 @@ def lookups(ours, orig):
     subprocess.run(["rm", "-rf", d]); print("lookups", n, "differences", len(bad)); [print("  ", *x) for x in bad[:6]]
 
 def cut_off(ours, orig):
-    """Standard input that breaks off, and a look at a file that fails. Neither may pass for the end or for a yes."""
+    """Standard input that breaks off, a look at a file that fails, and a place in a file that can't be reached. None may pass for the end, for a yes or for the right place."""
     n = 0; bad = []
     def reset(text):
         """A connection that is reset. The system tells that only once."""
@@ -156,6 +156,12 @@ def cut_off(ours, orig):
         with tempfile.TemporaryDirectory(prefix="bt-look-", dir="/dev/shm") as d:
             open(d + "/a", "w").write("x"); n += 1; r = subprocess.run([shutil.which("strace"), "-qq", "-o", "/dev/null", "-P", d + "/a", "-e", "trace=%file", "-e", "inject=lstat,newfstatat,stat:error=EIO", ours, "rm", "-i", d + "/a"], input=b"n\n", capture_output=True, env={"LC_ALL": "C", "PATH": "/none"})
             if r.returncode == 0 or not os.path.exists(d + "/a"): bad.append(("rm", ["-i"], "the look fails", r.returncode, r.stderr, os.path.exists(d + "/a")))
+            open(d + "/t", "w").write("".join(f"line {i}\n" for i in range(9000)))
+            for t, a in (("head", ["-n", "-5"]), ("head", ["-c", "-5"]), ("tail", ["-n", "5"]), ("tail", ["-c", "9"]), ("tail", ["-n", "+5"]), ("wc", ["-c"]), ("sort", [])):
+                for when in range(1, 5):
+                    go = lambda *how: subprocess.run([shutil.which("strace"), "-qq", "-o", "/dev/null", "-e", "trace=lseek", *how, ours, t] + a + [d + "/t"], capture_output=True, env={"LC_ALL": "C", "PATH": "/none"}); n += 1
+                    good, r = go(), go("-e", f"inject=lseek:error=EIO:when={when}")
+                    if r.returncode == 0 and r.stdout != good.stdout: bad.append((t, a, f"seek {when} fails", "status 0 and the wrong lines"))
     print("cut off", n, "differences", len(bad)); [print("  ", *x) for x in bad[:6]]
 
 ANSWERS = [b"y\n", b"y\n", b"y\n", b"n\n", b"n\n", b"Yes\n", b"\n", b" y\n", b"1\n"]

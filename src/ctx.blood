@@ -24,6 +24,8 @@ pub struct Ctx {
     /// Output not yet written.
     out: std.bytes.Bytes
     status: u8 = 0
+    /// The place in a file that couldn't be reached, until it is told.
+    sought: Option<u64> = .None
     /// What a failed write is called while the tool is still at work, and the status after lost output.
     werr: str = "write error"
     werr_status: i32 = 1
