@@ -176,6 +176,13 @@ pub fn Ctx.put_blind(mut c: Ctx, data: [u8]) needs { Sys, std.os.Libc } {
     }
 }
 
+/// For a tool that prints line by line, once all is printed: how large the last line was. Where a line ends just as
+/// a piece does, the original holds that piece, but not if the line fills it from the start: that goes straight out.
+pub fn Ctx.ends_with(mut c: Ctx, size: u64) {
+    let end = c.given + c.out.len()
+    if size > 0 && end % PIECE == 0 && (size > PIECE || size == end) { c.held = .Some(0) }
+}
+
 /// Writes if the original has written some of what is waiting.
 pub fn Ctx.settle(mut c: Ctx) needs { Sys, std.os.Libc } {
     if !ctx_waits(c, c.given, c.given + c.out.len()) { c.pass() }

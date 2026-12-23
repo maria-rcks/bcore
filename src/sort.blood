@@ -485,6 +485,7 @@ priv fn sort_print(mut c: Ctx, p: SortPlan, d: [u8], recs: Vec<Rec>) needs { Sys
     let n = recs.len()
     let whole = p.keys.len() == 0
     c.out.reserve(if d.len() < OUT_FULL { d.len() } else { OUT_FULL })
+    let size: u64 = 0
     let near: u64 = 0
     for i in 0..n {
         if i == near {
@@ -506,7 +507,9 @@ priv fn sort_print(mut c: Ctx, p: SortPlan, d: [u8], recs: Vec<Rec>) needs { Sys
         }
         let end = if whole { r.to } else { std.bytes.find_byte(d, r.line, d.len(), p.eol) }
         c.put(d[r.line..end + 1])
+        size = end + 1 - r.line
     }
+    c.ends_with(size)
 }
 
 // Merging.
@@ -525,6 +528,7 @@ priv fn sort_merge(mut c: Ctx, p: SortPlan, d: [u8], ends: Vec<u64>) needs { Sys
         heads.push(head)
         start = e
     }
+    let size: u64 = 0
     let last: Option<Line> = .None
     let last_head = SortHead {}
     loop {
@@ -534,7 +538,7 @@ priv fn sort_merge(mut c: Ctx, p: SortPlan, d: [u8], ends: Vec<u64>) needs { Sys
             if best is .Some(k) { if !(sort_heads(d, next[i], heads[i], next[k], heads[k], p) is .Less) { continue } }
             best = .Some(i)
         }
-        let .Some(k) = best else { return }
+        let .Some(k) = best else { break }
         let line = next[k]
         next[k] = sort_next(d, line.to + 1, ends[k], p.eol)
         let again = false
@@ -546,9 +550,13 @@ priv fn sort_merge(mut c: Ctx, p: SortPlan, d: [u8], ends: Vec<u64>) needs { Sys
             }
         }
         sort_head(mut heads[k], d, next[k], p)
-        if !again { c.put(d[line.from..line.to + 1]) }
+        if !again {
+            size = line.to + 1 - line.from
+            c.put(d[line.from..line.to + 1])
+        }
         continue()
     }
+    c.ends_with(size)
 }
 
 /// The line at `at`, not `closed` when the input ends there.
@@ -610,15 +618,19 @@ priv struct SortHead {
 
 /// Finds the keys of `line`, once, however often it gets compared.
 priv fn sort_head(mut h: SortHead, d: [u8], line: Line, p: SortPlan) {
-    if p.keys.len() == 0 || !line.closed { return }
+    if p.keys.len() == 0 { return }
     h.spans.clear()
     let room: u64 = 64
+    let any = false
     for k in p.keys {
         let (from, to) = sort_span(d, line.from, line.to, k, p.sep)
         h.spans.push((from - line.from, to - line.from))
-        if k.translated() { room += to - from }
+        if k.translated() {
+            room += to - from
+            any = true
+        }
     }
-    if room == 64 { return }
+    if !any { return }
     cut_grow(mut h.text, room)
     room = h.text.len()
     let n: u64 = 0
