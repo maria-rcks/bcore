@@ -396,6 +396,84 @@ priv fn map_move(v: simd<u8, 32>, r: MapRange) -> simd<u8, 32> {
     std.simd.boolx32.select_u8(std.simd.u8x32.in_range(v, r.lo, r.hi), r.add, 0)
 }
 
+// Leaving bytes out.
+
+/// A set of bytes that 32 of them can be looked up in at once. For the low half of a byte, `low` and
+/// `high` hold a bit for each upper half it goes with: 0 to 7, and 8 to 15.
+pub struct ByteSet { pub has: [bool; 256], priv low: [u8; 32], priv high: [u8; 32] }
+
+pub fn ByteSet.new(bytes: Vec<u8>) -> ByteSet {
+    let s = ByteSet { has: [false; 256], low: [0; 32], high: [0; 32] }
+    for b in bytes {
+        s.has[b.to_u64()] = true
+        let lo = (b & 15).to_u64()
+        let hi = b >> 4
+        let bit: u8 = 1 << (hi & 7)
+        // Both halves of the table are alike, since a lookup may stay within 16 bytes.
+        for at in [lo, lo + 16] { if hi < 8 { s.low[at] = s.low[at] | bit } else { s.high[at] = s.high[at] | bit } }
+    }
+    s
+}
+
+/// A bit for each of the 32 bytes at `at` that is in the set.
+@inline
+pub fn ByteSet.hits(s: ByteSet, d: [u8], at: u64) -> u32 {
+    let v = std.simd.u8x32.load_slice(d, at)
+    let lo = v & std.simd.u8x32.splat(15)
+    let hi = (v >> std.simd.u8x32.splat(4)) & std.simd.u8x32.splat(15)
+    let bits: [u8; 32] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]
+    let bit = std.simd.u8x32.swizzle(std.simd.u8x32.from_array(bits), hi)
+    let row_low = std.simd.u8x32.swizzle(std.simd.u8x32.from_array(s.low), lo)
+    let row_high = std.simd.u8x32.swizzle(std.simd.u8x32.from_array(s.high), lo)
+    let row = std.simd.u8x32.select(v >= std.simd.u8x32.splat(128), row_high, row_low)
+    ((row & bit) == std.simd.u8x32.splat(0)).bitmask() ^ 0xffff_ffff
+}
+
+/// Copies the 32 bytes at `at` without those marked in `out_of`.
+@inline
+@overflow(wrap)
+pub fn copy_marked(d: [u8], at: u64, out_of: u32, mut out: [u8], from: u64) -> u64 {
+    let n = from
+    if out_of == 0 {
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(d, at), mut out, n)
+        return n + 32
+    }
+    if out_of.popcount() > 6 {
+        let keep = out_of ^ 0xffff_ffff
+        for i in 0..32 {
+            out[n] = d[at + i]
+            n += ((keep >> i.to_u32()) & 1).to_u64()
+        }
+        return n
+    }
+    let i = at
+    let left = out_of
+    while left != 0 {
+        let e = at + left.trailing_zeros().to_u64()
+        left = left & (left - 1)
+        n = copy_span(d, i, e, mut out, n)
+        i = e + 1
+    }
+    copy_span(d, i, at + 32, mut out, n)
+}
+
+/// Copies `d[from..to]` to `out` from `n` on without the bytes in the set. Answers where the copy ends.
+@overflow(wrap)
+pub fn ByteSet.drop(s: ByteSet, d: [u8], from: u64, to: u64, mut out: [u8], n: u64) -> u64 {
+    let end = n
+    let at = from
+    while at + 32 <= to {
+        end = copy_marked(d, at, s.hits(d, at), mut out, end)
+        at += 32
+    }
+    while at < to {
+        out[end] = d[at]
+        if !s.has[d[at].to_u64()] { end += 1 }
+        at += 1
+    }
+    end
+}
+
 // Sorting.
 //
 // Texts are ordered seven bytes at a time, the first ones first. Those bytes and how many there are make a number,

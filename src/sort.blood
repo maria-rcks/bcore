@@ -34,6 +34,8 @@ priv fn SortKey.translated(k: SortKey) -> bool { (k.kind == .Text || k.kind == .
 priv struct SortPlan {
     /// Empty when whole lines are compared by their bytes alone.
     keys: Vec<SortKey>
+    /// One for each key.
+    changes: Vec<SortChange> = []
     sep: Option<u8> = .None
     eol: u8 = '\n'
     reverse: bool = false
@@ -192,6 +194,7 @@ priv fn sort_plan(hits: Vec<Hit>) -> Option<SortPlan> {
         let k = p.keys[0]
         if k.kind == .Text && !k.fold && !k.dictionary && !k.printing && !k.from_bare { p.keys.clear() }
     }
+    for k in p.keys { p.changes.push(if k.translated() { SortChange.new(k) } else { SortChange {} }) }
     .Some(p)
 }
 
@@ -366,19 +369,16 @@ priv fn sort_level(mut recs: Vec<Rec>, d: [u8], p: SortPlan, lo: u64, hi: u64, l
         // The keys as they compare, one after the other.
         let size: u64 = 0
         for i in lo..hi { size += recs[i].to - recs[i].from }
-        let side = std.bytes.Bytes.with_capacity(size)
+        let room = size + 64
+        let side = std.bytes.Bytes.zeroed(room)
+        let n: u64 = 0
         for i in lo..hi {
-            let from = side.len()
-            sort_keep(d[recs[i].from..recs[i].to], k, mut side)
+            let from = n
+            n = p.changes[level].take(d, recs[i].from, recs[i].to, mut side.slice_mut(0, room), n)
             recs[i].from = from
-            recs[i].to = side.len()
+            recs[i].to = n
         }
-        if k.fold {
-            let len = side.len()
-            let map: Vec<u8> = Vec.with_capacity(256)
-            for b in 0..256 { map.push(sort_upper(b.to_u8())) }
-            ByteMap.new(map).apply(mut side.slice_mut(0, len))
-        }
+        if p.changes[level].up is .Some(m) { m.apply(mut side.slice_mut(0, n)) }
         sort_keyed(mut recs, d, side, p, lo, hi, level)
     } else {
         sort_keyed(mut recs, d, d, p, lo, hi, level)
@@ -489,27 +489,38 @@ priv fn sort_print(mut c: Ctx, p: SortPlan, d: [u8], recs: Vec<Rec>) needs { Sys
 /// Inputs that aren't in order come out as the original leaves them, too.
 priv fn sort_merge(mut c: Ctx, p: SortPlan, d: [u8], ends: Vec<u64>) needs { Sys, std.os.Libc } {
     let next: Vec<Line> = []
+    let heads: Vec<SortHead> = []
     let start: u64 = 0
     for e in ends {
-        next.push(sort_next(d, start, e, p.eol))
+        let line = sort_next(d, start, e, p.eol)
+        let head = SortHead {}
+        sort_head(mut head, d, line, p)
+        next.push(line)
+        heads.push(head)
         start = e
     }
     let last: Option<Line> = .None
+    let last_head = SortHead {}
     loop {
         let best: Option<u64> = .None
         for i in 0..next.len() {
             if !next[i].closed { continue }
-            if best is .Some(k) { if !(sort_lines(d[next[i].from..next[i].to], d[next[k].from..next[k].to], p) is .Less) { continue } }
+            if best is .Some(k) { if !(sort_heads(d, next[i], heads[i], next[k], heads[k], p) is .Less) { continue } }
             best = .Some(i)
         }
         let .Some(k) = best else { return }
         let line = next[k]
         next[k] = sort_next(d, line.to + 1, ends[k], p.eol)
+        let again = false
         if p.unique {
-            if last is .Some(l) { if sort_lines(d[l.from..l.to], d[line.from..line.to], p) is .Equal { continue() } }
-            last = .Some(line)
+            if last is .Some(l) { again = sort_heads(d, l, last_head, line, heads[k], p) is .Equal }
+            if !again {
+                last = .Some(line)
+                std.mem.swap(mut last_head, mut heads[k])
+            }
         }
-        c.put(d[line.from..line.to + 1])
+        sort_head(mut heads[k], d, next[k], p)
+        if !again { c.put(d[line.from..line.to + 1]) }
         continue()
     }
 }
@@ -527,12 +538,16 @@ priv fn sort_check(mut c: Ctx, p: SortPlan, name: std.bytes.Bytes) -> bool needs
     let .Open { fd } = c.open(name, .Bare) else { return false }
     let r = Reader.new(fd)
     let count: u64 = 0
+    let head = SortHead {}
+    let last_head = SortHead {}
     let failed: i32 = try {
         loop {
             let .Some(line) = r.line(mut c, p.eol)? else { break 0 }
             count += 1
+            std.mem.swap(mut last_head, mut head)
+            sort_head(mut head, r.buf.view_of(), line, p)
             if r.kept is .Some(before) {
-                let order = sort_lines(r.buf.view_range(before.from, before.to), r.buf.view_range(line.from, line.to), p)
+                let order = sort_heads(r.buf.view_of(), before, last_head, line, head, p)
                 if order is .Greater || (p.unique && order is .Equal) {
                     c.status = 1
                     if p.quiet { return true }
@@ -561,20 +576,50 @@ priv fn sort_check(mut c: Ctx, p: SortPlan, name: std.bytes.Bytes) -> bool needs
     true
 }
 
-/// Two whole lines by every key.
-priv fn sort_lines(a: [u8], b: [u8], p: SortPlan) -> Ordering {
+/// Where a line's keys are: counted from its start, or in `text` those of which bytes are changed or left out.
+priv struct SortHead {
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    spans: Vec<(u64, u64)> = []
+}
+
+/// Finds the keys of `line`, once, however often it gets compared.
+priv fn sort_head(mut h: SortHead, d: [u8], line: Line, p: SortPlan) {
+    if p.keys.len() == 0 || !line.closed { return }
+    h.spans.clear()
+    let room: u64 = 64
     for k in p.keys {
-        let (af, at) = sort_span(a, 0, a.len(), k, p.sep)
-        let (bf, bt) = sort_span(b, 0, b.len(), k, p.sep)
-        let order: Ordering = if k.translated() {
-            let x = sort_translate(a[af..at], k)
-            let y = sort_translate(b[bf..bt], k)
-            sort_compare(x, y, k)
-        } else { sort_compare(a[af..at], b[bf..bt], k) }
+        let (from, to) = sort_span(d, line.from, line.to, k, p.sep)
+        h.spans.push((from - line.from, to - line.from))
+        if k.translated() { room += to - from }
+    }
+    if room == 64 { return }
+    cut_grow(mut h.text, room)
+    room = h.text.len()
+    let n: u64 = 0
+    for i in 0..p.keys.len() {
+        if !p.keys[i].translated() { continue }
+        let (from, to) = h.spans[i]
+        let start = n
+        n = p.changes[i].take(d, line.from + from, line.from + to, mut h.text.slice_mut(0, room), n)
+        // In whole blocks: what lies behind the key is still free.
+        if p.changes[i].up is .Some(m) { m.apply(mut h.text.slice_mut(start, start + (n - start + 31) / 32 * 32)) }
+        h.spans[i] = (start, n)
+    }
+}
+
+/// Two whole lines of `d` by every key.
+priv fn sort_heads(d: [u8], a: Line, x: SortHead, b: Line, y: SortHead, p: SortPlan) -> Ordering {
+    let la = d[a.from..a.to]
+    let lb = d[b.from..b.to]
+    for i in 0..p.keys.len() {
+        let k = p.keys[i]
+        let (af, at) = x.spans[i]
+        let (bf, bt) = y.spans[i]
+        let order: Ordering = if k.translated() { sort_compare(x.text.view_range(af, at), y.text.view_range(bf, bt), k) } else { sort_compare(la[af..at], lb[bf..bt], k) }
         if !(order is .Equal) { return order }
     }
     if p.keys.len() > 0 && (p.unique || p.stable) { return .Equal }
-    if p.reverse { std.bytes.cmp(b, a) } else { std.bytes.cmp(a, b) }
+    if p.reverse { std.bytes.cmp(lb, la) } else { std.bytes.cmp(la, lb) }
 }
 
 // Keys.
@@ -626,26 +671,37 @@ priv fn sort_fields(d: [u8], from: u64, end: u64, n: u64, sep: Option<u8>) -> u6
     at
 }
 
-/// Appends `key` without what `-d` or `-i` ignores.
-priv fn sort_keep(key: [u8], k: SortKey, mut out: std.bytes.Bytes) {
-    if !k.dictionary && !k.printing { out.push_bytes(key); return }
-    for b in key {
-        let up = sort_upper(b)
-        let keep = if k.dictionary { (up >= 'A' && up <= 'Z') || sort_digit(b) || sort_blank(b) } else { b >= 32 && b < 127 }
-        if keep { out.push_byte(b) }
+/// What a key's options do to its bytes before it is compared.
+priv struct SortChange { gone: Option<ByteSet> = .None, up: Option<ByteMap> = .None }
+
+priv fn SortChange.new(k: SortKey) -> SortChange {
+    let s = SortChange {}
+    if k.dictionary || k.printing {
+        let gone: Vec<u8> = []
+        for i in 0..256 {
+            let b = i.to_u8()
+            let up = sort_upper(b)
+            let keep = if k.dictionary { (up >= 'A' && up <= 'Z') || sort_digit(b) || sort_blank(b) } else { b >= 32 && b < 127 }
+            if !keep { gone.push(b) }
+        }
+        s.gone = .Some(ByteSet.new(gone))
     }
+    if k.fold {
+        let map: Vec<u8> = Vec.with_capacity(256)
+        for b in 0..256 { map.push(sort_upper(b.to_u8())) }
+        s.up = .Some(ByteMap.new(map))
+    }
+    s
+}
+
+/// Copies the bytes that count to `out` from `n` on, not yet folded. Answers where the copy ends.
+@inline
+priv fn SortChange.take(s: SortChange, d: [u8], from: u64, to: u64, mut out: [u8], n: u64) -> u64 {
+    if s.gone is .Some(set) { set.drop(d, from, to, mut out, n) } else { copy_span(d, from, to, mut out, n) }
 }
 
 @inline
 priv fn sort_upper(b: u8) -> u8 { if b >= 'a' && b <= 'z' { b - 32 } else { b } }
-
-/// One key as it compares.
-priv fn sort_translate(key: [u8], k: SortKey) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
-    sort_keep(key, k, mut out)
-    if k.fold { for i in 0..out.len() { out.set(i, sort_upper(out.byte(i))) } }
-    out
-}
 
 /// Two keys, already translated, with `-r` applied.
 priv fn sort_compare(a: [u8], b: [u8], k: SortKey) -> Ordering {
