@@ -39,3 +39,5 @@ m=${MUSL:-/usr/lib/x86_64-linux-musl}
 clang -O2 -march=x86-64-v3 -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections -Wl,-O2 -Wl,-s -Wl,--build-id=none \
   -Wl,-z,norelro -Wl,-z,noseparate-code -Wl,-e,core_start \
   -Wl,--symbol-ordering-file="$w/order" -Wl,--no-warn-symbol-ordering "$m/crt1.o" "$w"/o/*.o "$m/libc.a" "$(clang --print-libgcc-file-name)" "$w/room.o" -o "$out"
+# bcore knows itself by the sign in start.c. Without it, two copies could start each other for ever.
+head -c 4096 "$out" | grep -aq 'starts originals, never itself' || { echo "the sign isn't at the start of the file; check build.sh" >&2; rm "$out"; exit 1; }

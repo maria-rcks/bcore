@@ -84,9 +84,9 @@ static int start_program(const char *name) { return name[0] == 'b' && name[1] ==
 
 struct start_part { const char *at; word size; };
 
-__attribute__((noreturn)) static void start_end(const char *text, const char *name, int status) {
-    struct start_part parts[3] = {{text, start_length(text)}, {name, start_length(name)}, {"\n", 1}};
-    start_call(20, 2, (long)parts, 3); /* writev */
+__attribute__((noreturn)) static void start_end(const char *text, const char *name, const char *why, int status) {
+    struct start_part parts[4] = {{text, start_length(text)}, {name, start_length(name)}, {why, start_length(why)}, {"\n", 1}};
+    start_call(20, 2, (long)parts, 4); /* writev */
     for (;;) start_call(231, status, 0, 0); /* exit_group */
 }
 
@@ -131,21 +131,23 @@ __attribute__((noreturn)) static void start_original(char **words, char **vars, 
     if (!start_known(name)) {
         name = *words ? start_last(*words) : "";
         while (start_program(name)) {
-            if (!words[1]) start_end("usage: bcore NAME [WORD]...", "", 2);
+            if (!words[1]) start_end("usage: bcore NAME [WORD]...", "", "", 2);
             words++;
             name = start_last(*words);
         }
     }
     word size = start_length(name);
+    int itself = 0;
     /* No file has a longer name. */
     if (size > 0 && size <= 255) for (int i = 0; i < 4; i++) {
         char path[272];
         word n = 0;
         for (const char *f = folders[i]; *f; f++) path[n++] = *f;
         for (word k = 0; k <= size; k++) path[n++] = name[k];
-        if (!start_itself(path)) start_call(59, (long)path, (long)words, (long)vars); /* execve */
+        if (start_itself(path)) itself = 1;
+        else start_call(59, (long)path, (long)words, (long)vars); /* execve */
     }
-    start_end("bcore: cannot start the original ", name, 127);
+    start_end("bcore: cannot start the original ", name, itself ? ": only bcore itself is there" : "", 127);
 }
 
 __attribute__((used)) static void start_check(word *stack) {

@@ -183,12 +183,13 @@ pub fn original_there(tool: [u8]) -> bool needs { Sys, std.os.Libc } {
 priv fn main_original(c: Ctx) needs { Sys, std.os.Libc } {
     let args = CWords.new(c.words, 0)
     let why = ENOENT
+    let itself = false
     for folder in MAIN_FOLDERS {
         let path = std.bytes.of_str(folder)
         path.push_bytes(c.tool)
         path.push_byte(0)
         // Where bcore took the original's place, starting it would go in a circle.
-        if Sys.sys_itself(path) != 0 { continue }
+        if Sys.sys_itself(path) != 0 { itself = true; continue }
         let code: i32 = try { Sys.sys_execv(path, args.at.view_of())? } catch { std.os.Errno { code } => code }
         if why == ENOENT { why = code }
     }
@@ -196,7 +197,7 @@ priv fn main_original(c: Ctx) needs { Sys, std.os.Libc } {
     let m = own(b"bcore: cannot start the original ")
     m.push_bytes(c.tool)
     m.push_str(": ")
-    m.push_str(reason(why))
+    m.push_str(if itself && why == ENOENT { "only bcore itself is there" } else { reason(why) })
     m.push_byte('\n')
     let _ = try write_all(2, m)
 }

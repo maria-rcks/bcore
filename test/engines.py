@@ -138,6 +138,24 @@ def says(command, status, err, out=b""):
 USAGE = b"usage: bcore NAME [WORD]...\n"
 def missing(name): return b"bcore: cannot start the original " + name + b": No such file or directory\n"
 
+def circles():
+    """Where bcore stands in the original's place it must not start itself, on this processor and on an old one."""
+    # Not in /dev/shm, from where programs may not be allowed to run.
+    top = tempfile.mkdtemp(prefix="bt-root-"); atexit.register(shutil.rmtree, top, True); alone = b"bcore: cannot start the original cat: only bcore itself is there\n"
+    qemu = shutil.which("qemu-x86_64"); needs = [qemu] + [w for w in subprocess.run(["ldd", qemu], capture_output=True, text=True).stdout.split() if w[0] == "/"] if qemu else []
+    for setup in ("in the original's place", "as two copies", "through links"):
+        root = f"{top}/{setup.split()[-1]}"
+        for f in ("usr/bin", "bin", "opt", "tmp"): os.makedirs(f"{root}/{f}")
+        for f in needs: os.makedirs(os.path.dirname(root + f), exist_ok=True); shutil.copy(f, root + f)
+        if "links" in setup: shutil.copy(OURS, f"{root}/opt/bcore"); os.symlink("/opt/bcore", f"{root}/usr/bin/cat"); os.symlink("../usr/bin/cat", f"{root}/bin/cat")
+        else: [shutil.copy(OURS, f"{root}/{f}/cat") for f in (("usr/bin", "bin") if "copies" in setup else ("usr/bin",))]
+        with open(f"{root}/tmp/f", "w") as o: o.write("one\n")
+        inside = ["timeout", "5", "unshare", "-r", "-R", root]
+        yield f"{setup}: handed over", says, (inside + ["/usr/bin/cat", "--help"], 127, alone)
+        yield f"{setup}: answered", says, (inside + ["/usr/bin/cat", "/tmp/f"], 0, b"", b"one\n")
+        yield f"{setup}: turned off", says, (["env", "BLOOD_TOOLS_OFF=1"] + inside + ["/usr/bin/cat", "/tmp/f"], 127, alone)
+        if qemu: yield f"{setup}: an old processor", says, (inside + [qemu, "-cpu", "Nehalem", "/usr/bin/cat", "/tmp/f"], 127, alone)
+
 def rules(d):
     with open(f"{d}/f", "w") as f: f.write("one\ntwo\n")
     with open(f"{d}/g", "w") as f: f.write("pwd; echo $A; ls /proc/$$/fd; cat <&7\n")
@@ -167,16 +185,7 @@ def rules(d):
     yield "bcore NAME of no tool", lambda: says([OURS, "printf", "%s", odd], 0, b"", odd), ()
     yield "bcore alone", lambda: says([OURS], 2, USAGE), ()
     yield "no original", lambda: says(["bash", "-c", f"exec -a no-such-tool {OURS} x"], 127, missing(b"no-such-tool")), ()
-    # Where bcore stands in the original's place, in one folder or as two copies, it must not start itself for ever.
-    # Not in /dev/shm, from where programs may not be allowed to run.
-    root = tempfile.mkdtemp(prefix="bt-root-"); atexit.register(shutil.rmtree, root, True); os.makedirs(f"{root}/usr/bin"); os.mkdir(f"{root}/bin"); os.mkdir(f"{root}/tmp")
-    for folder in ("usr/bin", "bin"):
-        shutil.copy(OURS, f"{root}/{folder}/bcore")
-        for t in ("rm", "cp"): os.symlink("bcore", f"{root}/{folder}/{t}")
-    inside = lambda *words: ["timeout", "9", "unshare", "-r", "-R", root, *words]
-    yield "bcore as its own original", lambda: says(inside("/usr/bin/rm", "--help"), 127, missing(b"rm")), ()
-    yield "copying an empty file without an original", lambda: says(["bash", "-c", '"$@" /usr/bin/cp /tmp/e /tmp/f && ls "$0"', f"{root}/tmp", *inside()], 0, b"", b"e\nf\n"), ()
-    open(f"{root}/tmp/e", "w").close()
+    yield from circles()
     yield "no original for bcore NAME", lambda: says([OURS, "no-such-tool"], 127, missing(b"no-such-tool")), ()
 
 # Processors.
