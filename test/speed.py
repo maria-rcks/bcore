@@ -2,7 +2,7 @@
 """Time our binary beside GNU's and others, in turns, as whole processes on files in /dev/shm.
 
 usage: speed.py OURS ORIGINALS [--big] [--other] [--beside NAME=PROGRAM]... [--only WORDS] [--runs N] [--save FILE]
-Small: a file of 200 lines. Big: about 200 MB. --other takes other inputs, for a check that a gain isn't one for these
+Small: a file of 200 lines, all programs on one processor. Big: about 200 MB. --other takes other inputs, for a check that a gain isn't one for these
 files only. --beside adds a program that answers to all names, such as an older build, or a folder of programs. --only
 keeps the rows whose command begins with one of the comma-separated WORDS. --save writes every row with the build, the
 machine and the date. Whatever takes longer than two seconds runs three times only.
@@ -85,6 +85,7 @@ def look(who, c):
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)  # of a fork beside a thread that has ended
 PTRACE = ctypes.CDLL(None, use_errno=True).ptrace; PTRACE.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+if not big: os.sched_setaffinity(0, {max(os.sched_getaffinity(0))})  # moving between processors costs more than some of these calls
 SINK = bytearray(1 << 16); k = 1e3; rows = []; once("gnu", ["cat", "t"])
 print(f"{'milliseconds, ' + str(runs) + ' runs':34}" + "".join(f"{w:>9}{'max':>9}" for w in WHO) + "   ours is faster than " + ", ".join(w for w in WHO if w != "ours"))
 for c in ROWS:
