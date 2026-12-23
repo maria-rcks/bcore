@@ -52,7 +52,7 @@ By accident it was shown the titles of two commits from the private repository w
 
 It knew the papers, Knuth, the psABI and the processor manuals from before and didn't open them for this.
 
-**What the joiner added or changed** after reading all of the above: how `ctx` words lost output, `write_on` in `sys`, the language check in `main`, the copy from file to file in `cat`, reading plain text in `wc`, steps in `seq`, the reason `nl` gives for lost output, how `sort` finds its keys when it merges, and small changes elsewhere. All of `memory.c` is its own as well: copying in overlapping blocks is a common technique, and it follows no particular source.
+**What the joiner added or changed** after reading all of the above: how `ctx` words lost output, `write_on` in `sys`, the checks of the language and the lookup of names in `main`, the two questions to the processor in `start.c`, the copy from file to file in `cat`, the inner loop of `copy_numbered` in `fast`, reading plain text in `wc`, steps in `seq`, the reason `nl` gives for lost output, how `sort` finds its keys when it merges and which files it keeps, and small changes elsewhere. All of `memory.c` is its own as well: copying in overlapping blocks is a common technique, and it follows no particular source.
 
 ## Not part of the program
 
