@@ -108,8 +108,14 @@ pub fn write_on(fd: i32, data: [u8], mut at: u64) needs { Sys, std.os.Libc } fai
     }
 }
 
-/// Whether this program may read (4), write (2) or run (1) a file, or whether it is there at all (0).
-pub fn may(path: [u8], what: i32) -> bool needs { Sys, std.os.Libc } { Sys.sys_access_at_quiet(std.os.AT_FDCWD, cpath(path).view_of(), what, if std.os.linux() { AS_WORKING } else { 0 }) == 0 }
+/// Whether this program may read (4) or run (1) a file, or whether it is there at all (0).
+pub fn may(path: [u8], what: i32) -> bool needs { Sys, std.os.Libc } {
+    let p = cpath(path)
+    if !std.os.linux() { return Sys.sys_access(p.view_of(), what) == 0 }
+    let code: i32 = try { let _ = Sys.sys_access_at(std.os.AT_FDCWD, p.view_of(), what, AS_WORKING)?; 0 } catch { std.os.Errno { code } => code }
+    // EPERM, which a file never gives here: a sandbox refuses the question itself, but not the older one.
+    if code == 1 { Sys.sys_access(p.view_of(), what) == 0 } else { code == 0 }
+}
 
 // Text for C, and from it.
 

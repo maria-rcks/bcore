@@ -156,6 +156,17 @@ def cut_off(ours, orig):
         with tempfile.TemporaryDirectory(prefix="bt-look-", dir="/dev/shm") as d:
             open(d + "/a", "w").write("x"); n += 1; r = subprocess.run([shutil.which("strace"), "-qq", "-o", "/dev/null", "-P", d + "/a", "-e", "trace=%file", "-e", "inject=lstat,newfstatat,stat:error=EIO", ours, "rm", "-i", d + "/a"], input=b"n\n", capture_output=True, env={"LC_ALL": "C", "PATH": "/none"})
             if r.returncode == 0 or not os.path.exists(d + "/a"): bad.append(("rm", ["-i"], "the look fails", r.returncode, r.stderr, os.path.exists(d + "/a")))
+            # At a terminal a file nobody may write to needs a question, too, and when the look at it fails it stays.
+            open(d + "/ro", "w").write("x"); os.chmod(d + "/ro", 0o444); os.chmod(d, 0o755); os.chown(d, NOBODY, NOBODY) if os.getuid() == 0 else None
+            for args in (["ro"], ["-r", "ro"]):
+                m, t = os.openpty(); os.write(m, b"n\n"); n += 1
+                r = subprocess.run([shutil.which("strace"), "-qq", "-o", "/dev/null", "-e", "trace=%file", "-e", "inject=lstat,newfstatat,stat:error=EIO", ours, "rm"] + args, cwd=d, stdin=t, capture_output=True, env={"LC_ALL": "C", "PATH": "/none"}, preexec_fn=(lambda: (os.setgroups([]), os.setresgid(*[NOBODY] * 3), os.setresuid(*[NOBODY] * 3))) if os.getuid() == 0 else None); os.close(m); os.close(t)
+                if r.returncode == 0 or not os.path.exists(d + "/ro"): bad.append(("rm", args, "at a terminal the look fails", r.returncode, r.stderr[-90:]))
+            # Some sandboxes refuse to say what the effective user may do. Commands start all the same.
+            for t, a in (("env", ["true"]), ("nice", ["true"]), ("timeout", ["5", "true"]), ("env", ["/usr/bin/true"]), ("env", ["gone"]), ("timeout", ["5", "gone"]), ("nice", [d + "/ro"])):
+                r = [subprocess.run([shutil.which("strace"), "-qq", "-f", "-o", "/dev/null", "-e", "trace=faccessat2", "-e", "inject=faccessat2:error=EPERM", *e, *a], capture_output=True, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"}) for e in ([f"{orig}/{t}"], [ours, t])]; n += 1
+                g, o = [(x.returncode, x.stdout, x.stderr.replace(orig.encode() + b"/", b"")) for x in r]
+                if g != o: bad.append((t, a, "faccessat2 refused", g, o))
             open(d + "/t", "w").write("".join(f"line {i}\n" for i in range(9000)))
             for t, a in (("head", ["-n", "-5"]), ("head", ["-c", "-5"]), ("tail", ["-n", "5"]), ("tail", ["-c", "9"]), ("tail", ["-n", "+5"]), ("wc", ["-c"]), ("sort", [])):
                 for when in range(1, 5):

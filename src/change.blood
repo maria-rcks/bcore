@@ -708,6 +708,7 @@ priv fn rm_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         if always { return false }
         for name in p.rest {
             let s = files_look(HERE, name, NO_FOLLOW)
+            if s.code != 0 && s.code != ENOENT && s.code != ENOTDIR { return false }
             if s.code == 0 && !files_link(s) && (rm_shut(HERE, cpath(name)) != 0 || files_folder(s) && deep && !rm_free(name)) { return false }
         }
     }
@@ -717,10 +718,10 @@ priv fn rm_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         let done = rm_plain(name)
         if done && asks {
             let s = files_look(HERE, name, NO_FOLLOW)
-            if ours && s.code != 0 && s.code != ENOENT && s.code != ENOTDIR {
+            if s.code != 0 && s.code != ENOENT && s.code != ENOTDIR {
                 // Without knowing what it is there is no question, and without a question nothing goes.
-                rm_failed(mut c, name, s.code)
-                continue
+                if ours { rm_failed(mut c, name, s.code); continue }
+                done = false
             }
             if s.code == 0 && !files_folder(s) {
                 // At a terminal the original asks about a file nobody can write to, but never about a link.

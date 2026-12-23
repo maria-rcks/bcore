@@ -37,7 +37,9 @@ priv fn Hunt.next(mut h: Hunt) -> Option<std.bytes.Bytes> needs { Sys, std.os.Li
         h.at = end + 1
         if end == h.path.len() { h.over = true }
         let p = cpath(file)
-        let code: i32 = try { let _ = Sys.sys_access_at(AT_CWD, p.view_of(), 0, if std.os.linux() { AS_WORKING } else { 0 })?; 0 } catch { std.os.Errno { code } => code }
+        // A look and not a question about rights: some sandboxes refuse the question for the effective user.
+        let st = std.sys.zero_stat()
+        let code: i32 = try { let _ = Sys.sys_stat(p, mut st)?; 0 } catch { std.os.Errno { code } => code }
         if code == 0 { return .Some(file) }
         h.failed(code)
     }
@@ -55,8 +57,6 @@ priv fn Hunt.failed(mut h: Hunt, code: i32) {
 }
 
 priv fn Hunt.why(h: Hunt) -> i32 { if h.denied { EACCES } else { h.code } }
-
-priv const AT_CWD: i32 = -100
 
 /// Whether the command is an ordinary program, so that starting it all but can't fail.
 priv fn launch_sure(name: [u8], path: Option<std.bytes.Bytes>) -> bool needs { Sys, std.os.Libc } {
