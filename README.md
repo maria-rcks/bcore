@@ -7,37 +7,14 @@
 
 ## How much faster
 
-| | bcore | GNU | uutils | toybox | BusyBox | sbase | FreeBSD | Against the best other |
-|---|--:|--:|--:|--:|--:|--:|--:|---|
-| **Large file, ms** | | | | | | | | |
-| `wc` | 37.7 | 227 | 300 | 258 | 420 | 3705 | 411 | 6.0x faster than GNU |
-| `sort` | 242 | 360 | 231 | 985 | 1378 | 768 | 4027 | 1.05x slower than uutils |
-| `sort -k2` | 621 | 1065 | 2903 | 54319 | 54258 | 35968 | 15606 | 1.72x faster than GNU |
-| `cut -d: -f2` | 91.8 | 221 | 221 | 1568 | 1735 | 1416 | 4601 | 2.4x faster than GNU |
-| `cat -n` | 43.5 | 120 | 224 | - | 1753 | - | 1009 | 2.8x faster than GNU |
-| `uniq -c` | 96.3 | 366 | 303 | 745 | 1783 | 749 | 646 | 3.2x faster than uutils |
-| `tr a-z A-Z` | 37.0 | 95.2 | 77.3 | - | 301 | 4759 | 1313 | 2.1x faster than uutils |
-| `sha256sum` | 131 | 131 | 139 | 11827 | 162 | 697 | - | level |
-| `cat \| ...` | 75.5 | 94.9 | 31.4 | 106 | 48.6 | 237 | 46.4 | 2.4x slower than uutils |
-| **Small file, ms** | | | | | | | | |
-| `cat` | 0.14 | 0.46 | 0.71 | 0.17 | 0.15 | 0.14 | 0.36 | level |
-| `sort` | 0.14 | 0.47 | 1.02 | 0.22 | 0.24 | 0.19 | 1.28 | 1.39x faster than sbase |
-| `cp`, 3 KB | 0.14 | 0.58 | 0.83 | 0.17 | 0.15 | 0.14 | 0.34 | 1.04x faster than sbase |
-| `rm -f`, one file | 0.12 | 0.41 | 0.63 | 0.15 | 0.13 | 0.14 | 0.38 | 1.05x faster than BusyBox |
-| `true` | 0.09 | 0.26 | 0.46 | 0.12 | 0.10 | 0.10 | 0.25 | 1.08x faster than sbase |
-| **Most memory, MB** | | | | | | | | |
-| `cat`, small | 0.3 | 1.8 | 4.3 | 0.5 | 0.6 | 0.3 | 1.8 | level |
-| `sort`, large | 304 | 633 | 280 | 261 | 260 | 287 | 965 | 1.2x more than BusyBox |
-| **Size on disk, MB** | | | | | | | | |
-| the tools | 0.69 | 2.40 | 13.68 | 0.78 | 1.24 | 0.49 | 0.82 | 1.4x more than sbase |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
+  <img src="docs/numbers-light.svg" alt="Count the words in 200 MB: bcore 38 ms, GNU 227 ms, toybox 258 ms, uutils 300 ms, FreeBSD 411 ms, BusyBox 420 ms, sbase 3.7 s. Cut a column out of 200 MB: bcore 92 ms, GNU 221 ms, uutils 221 ms, sbase 1.4 s, toybox 1.6 s, BusyBox 1.7 s, FreeBSD 4.6 s. Sort 3.6 million lines: uutils 231 ms, bcore 242 ms, GNU 360 ms, sbase 768 ms, toybox 985 ms, BusyBox 1.4 s, FreeBSD 4.0 s. Pass 200 MB to another program: uutils 31 ms, FreeBSD 46 ms, BusyBox 49 ms, bcore 76 ms, GNU 95 ms, toybox 106 ms, sbase 237 ms. Sort a small file: bcore 140 µs, sbase 194 µs, toybox 221 µs, BusyBox 245 µs, GNU 471 µs, uutils 1.0 ms, FreeBSD 1.3 ms. Copy a small file: bcore 138 µs, sbase 143 µs, BusyBox 148 µs, toybox 165 µs, FreeBSD 342 µs, GNU 585 µs, uutils 828 µs." width="760">
+</picture>
 
-**Fastest of all in 71 of 100 rows, level in 15, behind in 14.** Each row is compared with the best of the others, and level means within 3 in 100.
+Fastest in 71 of 100 tests, tied in 15, behind in 14. It is furthest behind, up to 2.7 times, where `cat`, `head` and `tail` only pass on a large file. All files were in memory, so a disk adds its own time to every program.
 
-Behind are five rows in which `cat`, `head` and `tail` only pass on a large file. uutils lets the kernel hand over the file's own pages there, so a reader can see changes made after `cat` has finished, and bcore won't do that. `sort` of a large file is behind by 1.05 because uutils uses every processor, and doing the same is what comes next. `timeout` and `nice` are behind toybox, which runs its own `true` where the others start a program. The other six are 1.03 to 1.08 behind, on small files because of the start, which gets shorter step by step.
-
-Against GNU alone, calls on small files are 1.6 to 6.9 times faster, most of them about three times.
-
-The large file has 3.6 million lines and 201 MB, the small one 200 lines and 11 KB. `-` means that a program can't do it. Measured in memory on 8 processors of an AMD EPYC with GNU coreutils 9.7, uutils 0.13.0, toybox 0.8.15, BusyBox 1.38.0, sbase of December 2026 and FreeBSD 15.1's tools. [All rows](docs/numbers.md), how they were measured, and the command that repeats it. [What was tried](docs/climb.md) to get there.
+[All tests](docs/numbers.md)
 
 ## What to know first
 

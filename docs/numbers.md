@@ -17,9 +17,9 @@ One command repeats it, with `--big` for the large files:
 
     python3 test/speed.py ./bcore /usr/bin --beside uutils=PROGRAM --beside toybox=PROGRAM --beside busybox=PROGRAM --beside sbase=PROGRAM --beside freebsd=FOLDER
 
-**How to read the last column.** It compares with the fastest of all the others in that row. Within 3 in 100 counts as level. That is less than chance can do: between two halves of the same runs, the small rows differ by 2 in 100 and the large ones by 6, and one large row in ten by 18.
+**How to read the last column.** It compares with the fastest of all the others in that row. Within 3 in 100 counts as tied. That is less than chance can do: between two halves of the same runs, the small rows differ by 2 in 100 and the large ones by 6, and one large row in ten by 18.
 
-**The count: fastest of all in 71 of 100 rows, level in 15, behind in 14.**
+**Fastest in 71 of 100 tests, tied in 15, behind in 14.**
 
 Things to know about some rows:
 
@@ -36,8 +36,8 @@ Things to know about some rows:
 | `head -n 50 t` | 0.13 | 0.45 | 0.75 | 0.17 | 0.18 | 0.16 | 0.32 | 1.21x faster than sbase |
 | `head -c -5 t` | 0.13 | 0.44 | 0.65 | - | 0.20 | - | - | 1.46x faster than BusyBox |
 | `tail -n 20 t` | 0.12 | 0.40 | 0.69 | 0.15 | 0.16 | 0.14 | 0.28 | 1.17x faster than sbase |
-| `tail -n +100 t` | 0.13 | 0.40 | 0.68 | 0.15 | 0.15 | 0.13 | 0.32 | level |
-| `cat t` | 0.14 | 0.46 | 0.71 | 0.17 | 0.15 | 0.14 | 0.36 | level |
+| `tail -n +100 t` | 0.13 | 0.40 | 0.68 | 0.15 | 0.15 | 0.13 | 0.32 | tied |
+| `cat t` | 0.14 | 0.46 | 0.71 | 0.17 | 0.15 | 0.14 | 0.36 | tied |
 | `cat -n t` | 0.21 | 0.55 | 0.84 | - | 0.67 | - | 0.49 | 2.4x faster than FreeBSD |
 | `nl -ba t` | 0.15 | 0.44 | 0.71 | 0.24 | 0.27 | 0.21 | 0.42 | 1.40x faster than sbase |
 | `cut -c1-120 t` | 0.13 | 0.39 | 0.60 | 0.21 | 0.23 | 0.16 | 0.42 | 1.16x faster than sbase |
@@ -59,33 +59,33 @@ Things to know about some rows:
 | `sort -t: -k2,2n t` | 0.16 | 0.46 | 0.98 | 0.29 | 0.33 | 0.23 | 1.24 | 1.45x faster than sbase |
 | `sha1sum t` | 0.12 | 0.82 | 0.52 | 0.16 | 0.15 | 0.15 | - | 1.25x faster than BusyBox |
 | `sha256sum t` | 0.13 | 0.89 | 0.57 | 0.75 | 0.16 | 0.16 | - | 1.21x faster than sbase |
-| `sha384sum t` | 0.15 | 0.96 | 0.61 | 0.57 | 0.18 | 0.15 | - | level |
-| `sha512sum t` | 0.15 | 0.99 | 0.62 | 0.58 | 0.18 | 0.16 | - | level |
+| `sha384sum t` | 0.15 | 0.96 | 0.61 | 0.57 | 0.18 | 0.15 | - | tied |
+| `sha512sum t` | 0.15 | 0.99 | 0.62 | 0.58 | 0.18 | 0.16 | - | tied |
 | `b2sum t` | 0.13 | 0.40 | 0.56 | - | - | - | - | 3.1x faster than GNU |
 | `md5sum t` | 0.13 | 0.80 | 0.52 | 0.16 | 0.15 | 0.13 | - | 1.05x slower than sbase |
 | `shasum t` | 0.19 | 10.2 | - | - | - | - | - | 54x faster than GNU |
 | `shasum -a 256 t` | 0.21 | 10.5 | - | - | - | - | - | 50x faster than GNU |
-| `date` | 0.11 | 0.35 | 1.09 | 0.14 | 0.12 | 0.11 | 0.28 | level |
+| `date` | 0.11 | 0.35 | 1.09 | 0.14 | 0.12 | 0.11 | 0.28 | tied |
 | `date -u +%s` | 0.11 | 0.36 | 0.59 | 0.14 | 0.13 | 0.13 | 0.29 | 1.12x faster than sbase |
 | `basename /a/b.c` | 0.12 | 0.41 | 0.57 | 0.16 | 0.13 | 0.12 | 0.39 | 1.04x faster than sbase |
 | `dirname /a/b.c` | 0.11 | 0.36 | 0.50 | 0.13 | 0.11 | 0.11 | 0.27 | 1.03x slower than sbase |
 | `readlink -f t` | 0.11 | 0.36 | 0.53 | 0.14 | 0.13 | 0.11 | - | 1.06x faster than sbase |
 | `realpath t` | 0.11 | 0.36 | 0.52 | 0.15 | 0.13 | - | 0.27 | 1.23x faster than BusyBox |
 | `true` | 0.09 | 0.26 | 0.46 | 0.12 | 0.10 | 0.10 | 0.25 | 1.08x faster than sbase |
-| `env A=1 true` | 0.36 | 0.59 | 0.90 | 0.37 | 0.36 | 0.35 | 0.49 | level |
+| `env A=1 true` | 0.36 | 0.59 | 0.90 | 0.37 | 0.36 | 0.35 | 0.49 | tied |
 | `timeout 5 true` | 0.42 | 0.75 | 1.06 | 0.26 | 0.47 | - | 0.61 | 1.63x slower than toybox |
 | `nice -n 5 true` | 0.36 | 0.64 | 0.90 | 0.18 | 0.36 | 0.36 | 0.51 | 2.0x slower than toybox |
 | `cp k3 new` | 0.14 | 0.58 | 0.83 | 0.17 | 0.15 | 0.14 | 0.34 | 1.04x faster than sbase |
 | `mv k3 k4` | 0.11 | 0.53 | 0.66 | 0.15 | 0.12 | 0.12 | 0.30 | 1.04x faster than sbase |
 | `rm -f k5` | 0.12 | 0.41 | 0.63 | 0.15 | 0.13 | 0.14 | 0.38 | 1.05x faster than BusyBox |
-| `mkdir dd` | 0.13 | 0.55 | 0.66 | 0.17 | 0.14 | 0.13 | 0.30 | level |
+| `mkdir dd` | 0.13 | 0.55 | 0.66 | 0.17 | 0.14 | 0.13 | 0.30 | tied |
 | `touch t` | 0.11 | 0.42 | 0.61 | 0.14 | 0.13 | 0.12 | 0.29 | 1.06x faster than sbase |
-| `ln -s t ll` | 0.14 | 0.44 | 0.72 | 0.16 | 0.14 | 0.14 | 0.76 | level |
+| `ln -s t ll` | 0.14 | 0.44 | 0.72 | 0.16 | 0.14 | 0.14 | 0.76 | tied |
 | `chmod 644 t` | 0.13 | 0.47 | 0.76 | 0.17 | 0.15 | 0.14 | 0.33 | 1.07x faster than sbase |
 | `mktemp ./mXXXXXX` | 0.13 | 0.41 | 0.61 | 0.16 | 0.14 | 0.13 | 0.31 | 1.07x faster than sbase |
 | `cp t new` | 0.15 | 0.71 | 0.97 | 0.19 | 0.17 | 0.16 | 0.38 | 1.06x faster than sbase |
 | `tee new` | 0.16 | 0.52 | 0.78 | 0.20 | 0.21 | 0.19 | 0.36 | 1.16x faster than sbase |
-| `\| cat t` | 0.15 | 0.44 | 0.64 | 0.18 | 0.14 | 0.17 | 0.34 | level |
+| `\| cat t` | 0.15 | 0.44 | 0.64 | 0.18 | 0.14 | 0.17 | 0.34 | tied |
 | `\| tail -n +100 t` | 0.15 | 0.47 | 0.78 | 0.18 | 0.20 | 0.17 | 0.35 | 1.08x faster than sbase |
 | `\| tr a-z A-Z` | 0.17 | 0.49 | 0.83 | - | 0.23 | 0.52 | 0.56 | 1.36x faster than BusyBox |
 | `\| seq 1 3 100` | 0.15 | 0.47 | 0.75 | 0.19 | 0.18 | 0.17 | 0.38 | 1.11x faster than sbase |
@@ -124,12 +124,12 @@ Things to know about some rows:
 | `sort -rn t` | 234 | 316 | 322 | 3449 | 6839 | 8724 | 3754 | 1.35x faster than GNU |
 | `sort -k2 t` | 621 | 1065 | 2903 | 54319 | 54258 | 35968 | 15606 | 1.72x faster than GNU |
 | `sort -t: -k2,2n t` | 350 | 494 | 516 | 2676 | 3500 | 1348 | 6115 | 1.41x faster than GNU |
-| `sha1sum t` | 110 | 111 | 112 | 534 | 131 | 701 | - | level |
-| `sha256sum t` | 131 | 131 | 139 | 11827 | 162 | 697 | - | level |
-| `sha384sum t` | 223 | 219 | 258 | 8764 | 455 | 487 | - | level |
-| `sha512sum t` | 212 | 207 | 299 | 8180 | 444 | 475 | - | level |
-| `b2sum t` | 197 | 198 | 260 | - | - | - | - | level |
-| `md5sum t` | 238 | 237 | 291 | 490 | 318 | 355 | - | level |
+| `sha1sum t` | 110 | 111 | 112 | 534 | 131 | 701 | - | tied |
+| `sha256sum t` | 131 | 131 | 139 | 11827 | 162 | 697 | - | tied |
+| `sha384sum t` | 223 | 219 | 258 | 8764 | 455 | 487 | - | tied |
+| `sha512sum t` | 212 | 207 | 299 | 8180 | 444 | 475 | - | tied |
+| `b2sum t` | 197 | 198 | 260 | - | - | - | - | tied |
+| `md5sum t` | 238 | 237 | 291 | 490 | 318 | 355 | - | tied |
 | `shasum t` | 126 | 296 | - | - | - | - | - | 2.4x faster than GNU |
 | `shasum -a 256 t` | 124 | 513 | - | - | - | - | - | 4.1x faster than GNU |
 | `cp t new` | 93.4 | 94.7 | 95.8 | 89.4 | 95.9 | 195 | 92.5 | 1.04x slower than toybox |
