@@ -172,7 +172,7 @@ def rules(d):
     for folder in ("usr/bin", "bin"):
         shutil.copy(OURS, f"{d}/root/{folder}/bcore")
         for t in ("rm", "cp"): os.symlink("bcore", f"{d}/root/{folder}/{t}")
-    inside = lambda *words: ["timeout", "9", "unshare", "-r", "chroot", f"{d}/root", *words]
+    inside = lambda *words: ["timeout", "9", "unshare", "-r", "-R", f"{d}/root", *words]
     yield "bcore as its own original", lambda: says(inside("/usr/bin/rm", "--help"), 127, missing(b"rm")), ()
     yield "copying an empty file without an original", lambda: says(["bash", "-c", '"$@" /usr/bin/cp /tmp/e /tmp/f && ls "$0"', f"{d}/root/tmp", *inside()], 0, b"", b"e\nf\n"), ()
     open(f"{d}/root/tmp/e", "w").close()
