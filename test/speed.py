@@ -5,7 +5,7 @@ usage: speed.py OURS ORIGINALS [--big] [--other] [--beside NAME=PROGRAM]... [--o
 Small: a file of 200 lines, all programs on one processor. Big: about 200 MB. --other takes other inputs, for a check that a gain isn't one for these
 files only. --beside adds a program that answers to all names, such as an older build, or a folder of programs. --only
 keeps the rows whose command begins with one of the comma-separated WORDS. --save writes every row with the build, the
-machine and the date. Whatever takes longer than two seconds runs three times only.
+machine and the date. Whatever takes longer than two seconds runs three times only, and once if it takes longer than four.
 Prints the middle and the slowest run of each, how many times faster ours is, and then the most memory each one had.
 There `!` marks an answer that isn't the original's, and `-` a call that failed.
 """
@@ -96,7 +96,7 @@ for c in ROWS:
     for i in range(runs * 20 if big and once("gnu", c) < 0.01 else runs):
         # Shuffled, because what ran before leaves the caches warm or cold: after a large program a small one takes a third longer.
         for w in ORDER.sample(list(got), len(got)):
-            if len(got[w]) < 3 or None in got[w] or got[w][0] < 2: got[w].append(once(w, c))
+            if not got[w] or None in got[w] or got[w][0] < 2 or got[w][0] < 4 and len(got[w]) < 3: got[w].append(once(w, c))
     mid = {w: statistics.median(v) * k if None not in v else None for w, v in got.items()}; rows.append({"row": " ".join(c), "ms": mid, "mb": mb, "same": same, "all": {w: [x and round(x * k, 4) for x in v] for w, v in got.items()}})
     print(f"{' '.join(c)[:33]:34}" + "".join(f"{mid[w]:9.{2 if big else 3}f}{max(got[w]) * k:9.2f}" if mid.get(w) else f"{'-':>9}{'-':>9}" for w in WHO) + "   " + "".join(f"{mid[w] / mid['ours']:7.2f}" if mid.get(w) and mid["ours"] else f"{'-':>7}" for w in WHO if w != "ours"), flush=True)
 print(f"\n{'MB at most':34}" + "".join(f"{w:>9}" for w in WHO))
