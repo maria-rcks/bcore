@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time our binary beside GNU's and others, in turns, as whole processes on files in /dev/shm.
+"""Time our binary beside GNU's and others, in shuffled turns, as whole processes on files in /dev/shm.
 
 usage: speed.py OURS ORIGINALS [--big] [--other] [--beside NAME=PROGRAM]... [--only WORDS] [--runs N] [--save FILE]
 Small: a file of 200 lines, all programs on one processor. Big: about 200 MB. --other takes other inputs, for a check that a gain isn't one for these
@@ -84,6 +84,7 @@ def look(who, c):
     return (round(peak, 1), sum.hexdigest() + str(made)) if st == 0 else None
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)  # of a fork beside a thread that has ended
+ORDER = random.Random(1)
 PTRACE = ctypes.CDLL(None, use_errno=True).ptrace; PTRACE.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
 if not big: os.sched_setaffinity(0, {max(os.sched_getaffinity(0))})  # moving between processors costs more than some of these calls
 SINK = bytearray(1 << 16); k = 1e3; rows = []; once("gnu", ["cat", "t"])
@@ -92,9 +93,9 @@ for c in ROWS:
     seen = {w: look(w, c) for w in WHO}; again = look("gnu", c)
     same = {w: v[1] == again[1] if seen["gnu"][1] == again[1] else None for w, v in seen.items() if v}; mb = {w: v[0] for w, v in seen.items() if v}
     got = {w: [] for w in WHO if seen[w]}
-    for i in range(runs):
-        names = list(got); names = names[i % len(names):] + names[:i % len(names)]  # what runs right after what costs a little
-        for w in names if i // len(names) % 2 else names[::-1]:
+    for i in range(runs * 20 if big and once("gnu", c) < 0.01 else runs):
+        # Shuffled, because what ran before leaves the caches warm or cold: after a large program a small one takes a third longer.
+        for w in ORDER.sample(list(got), len(got)):
             if len(got[w]) < 3 or None in got[w] or got[w][0] < 2: got[w].append(once(w, c))
     mid = {w: statistics.median(v) * k if None not in v else None for w, v in got.items()}; rows.append({"row": " ".join(c), "ms": mid, "mb": mb, "same": same, "all": {w: [x and round(x * k, 4) for x in v] for w, v in got.items()}})
     print(f"{' '.join(c)[:33]:34}" + "".join(f"{mid[w]:9.{2 if big else 3}f}{max(got[w]) * k:9.2f}" if mid.get(w) else f"{'-':>9}{'-':>9}" for w in WHO) + "   " + "".join(f"{mid[w] / mid['ours']:7.2f}" if mid.get(w) and mid["ours"] else f"{'-':>7}" for w in WHO if w != "ours"), flush=True)

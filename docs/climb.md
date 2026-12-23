@@ -46,6 +46,8 @@ Two runs of the same build differ by 1 to 3 in 100, `tee` and `cp` by up to 20, 
 
 Under a thousandth of a second, what the machine does beside it hides everything. Gains of 10 microseconds in 100 only showed once all programs ran on one processor in turns. Before that, putting the code in order looked useless.
 
+What ran before counts as well. A program of 13 MB leaves the caches cold, and `cat` of a small file takes 40 microseconds longer after it than after a small one. In a fixed order the same program always has the same neighbour, so the order is shuffled.
+
 ## Tried and undone
 
 - **`splice` for `cat`, `head` and `tail`.** uutils moves a file into a pipe this way in a third of the time. It is ruled out: `splice` hands the reader the file's own pages, so if the file is changed before the reader gets there, the reader sees the change. GNU's `cat` has copied the bytes by then, and bcore promises GNU's answer. These rows stay lost to uutils.
