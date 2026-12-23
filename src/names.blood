@@ -264,7 +264,7 @@ priv fn names_resolve(name: [u8], must: Must, here: [u8], mut path: std.bytes.By
             } else if e < rest.len() && (after == rest.len() || names_dots(rest, after, 1) || names_dots(rest, after, 2)) {
                 // It exists and isn't a link. What follows asks for a folder without looking inside.
                 path.push_str("/\0")
-                let bad: i32 = try { let _ = Sys.sys_access_at(-100, path.view_of(), 0, 0)?; 0 } catch { std.os.Errno { code } => code }
+                let bad: i32 = try { let _ = Sys.sys_access_at(-100, path.view_of(), 0, if std.os.linux() { AS_WORKING } else { 0 })?; 0 } catch { std.os.Errno { code } => code }
                 path.truncate(path.len() - 2)
                 if bad != 0 { return bad }
             }

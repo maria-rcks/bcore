@@ -8,6 +8,9 @@ pub const ENOTDIR: i32 = 20
 pub const EROFS: i32 = 30
 pub const ELOOP: i32 = 40
 
+/// Asks what the user may do whom the program works for, not the one who started it.
+pub const AS_WORKING: i32 = 0x200
+
 pub const O_RDONLY: i32 = 0
 
 /// C's `struct tm`: the nine numbers from seconds to daylight saving, the offset from UTC, and the zone's name.
@@ -104,6 +107,9 @@ pub fn write_on(fd: i32, data: [u8], mut at: u64) needs { Sys, std.os.Libc } fai
         at += n.to_u64()
     }
 }
+
+/// Whether this program may read (4), write (2) or run (1) a file, or whether it is there at all (0).
+pub fn may(path: [u8], what: i32) -> bool needs { Sys, std.os.Libc } { Sys.sys_access_at_quiet(std.os.AT_FDCWD, cpath(path).view_of(), what, if std.os.linux() { AS_WORKING } else { 0 }) == 0 }
 
 // Text for C, and from it.
 

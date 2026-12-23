@@ -122,6 +122,23 @@ def crash_one(a):
     new = [s for s in kills["ours states"] if s not in kills["gnu states"]]
     wipe(top); return t, args, kills["gnu"], kills["ours"], out, new
 
+def lookups(ours, orig):
+    """As root: which of two programs starts, and what may be read, when the real and the effective user differ."""
+    d = tempfile.mkdtemp(prefix="bt-who-", dir="/var/tmp"); os.chmod(d, 0o755); n = 0; bad = []
+    def put(p, text, own, mode): open(p, "w").write(text); os.chmod(p, mode); os.chown(p, own, own)
+    for f, own, mode, its, may in (("root", 0, 0o700, 0, 0o755), ("mine", NOBODY, 0o700, NOBODY, 0o755), ("pub", 0, 0o755, 0, 0o755), ("x-root", 0, 0o755, 0, 0o700), ("x-mine", 0, 0o755, NOBODY, 0o700), ("x-none", 0, 0o755, 0, 0o644)):
+        os.mkdir(f"{d}/{f}"); put(f"{d}/{f}/tool", f"#!/bin/sh\necho from {f}\n", its, may); os.mkdir(f"{d}/{f}/in"); os.chmod(f"{d}/{f}", mode); os.chown(f"{d}/{f}", own, own)
+    calls = [(t, a, p) for p in ("root:pub", "mine:pub", "root:mine:pub", "x-root:pub", "x-mine:pub", "x-root:x-mine:pub", "x-none:pub", "x-none", "x-root", "x-mine", "root", "mine", "gone") for t, a in (("env", ["tool"]), ("nice", ["tool"]), ("timeout", ["5", "tool"]), ("timeout", ["5", "gone"]))]
+    calls += [(t, a + [f"{d}/{x}/tool"], "pub") for x in ("root", "mine", "x-root", "x-mine", "x-none") for t, a in (("env", []), ("nice", []), ("timeout", ["5"]), ("cat", []), ("sort", []), ("wc", ["-c"]))]
+    calls += [(t, a + [f"{d}/{x}/in" + e], "pub") for x in ("root", "mine") for e in ("", "/", "/.", "/..") for t, a in (("realpath", []), ("realpath", ["-e"]), ("readlink", ["-f"]))]
+    def go(exe, t, a, p, ids):
+        r = subprocess.run([t] + a, executable=exe, stdin=subprocess.DEVNULL, capture_output=True, env={"PATH": ":".join(f"{d}/{x}" for x in p.split(":")), "LC_ALL": "C"}, timeout=9, preexec_fn=lambda: (os.setgroups([]), os.setresgid(NOBODY, NOBODY, NOBODY), os.setresuid(*ids))); return r.returncode, r.stdout, r.stderr
+    for ids in ((0, 0, 0), (NOBODY,) * 3, (0, NOBODY, NOBODY), (NOBODY, 0, 0)):
+        for t, a, p in calls:
+            g, o = go(f"{orig}/{t}", t, a, p, ids), go(ours, t, a, p, ids); n += 1
+            if g != o: bad.append(([t] + a, p, f"real {ids[0]} effective {ids[1]}", g, o))
+    subprocess.run(["rm", "-rf", d]); print("lookups", n, "differences", len(bad)); [print("  ", *x) for x in bad[:6]]
+
 ANSWERS = [b"y\n", b"y\n", b"y\n", b"n\n", b"n\n", b"Yes\n", b"\n", b" y\n", b"1\n"]
 
 def ask_setup(d, seed):
@@ -193,6 +210,7 @@ if __name__ == "__main__":
             if fixed: os.mkdir(place + "/still/folder"); os.symlink("open", place + "/still/link"); subprocess.run(["mount", "-o", "remount,ro", place + "/still"], check=True); more += [place + "/still/link", place + "/still/folder", place + "/still/gone"]
         try:
             with mp.Pool(jobs) as p: got = p.map(ask, [(ours, orig, float(sys.argv[4]), base, seed * 100 + i, more) for i in range(jobs)])
+            if os.getuid() == 0: lookups(ours, orig)
         finally:
             if os.getuid() == 0 and fixed: subprocess.run(["umount", place + "/still"])
             shutil.rmtree(place); shutil.rmtree(run)

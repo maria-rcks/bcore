@@ -37,7 +37,7 @@ priv fn Hunt.next(mut h: Hunt) -> Option<std.bytes.Bytes> needs { Sys, std.os.Li
         h.at = end + 1
         if end == h.path.len() { h.over = true }
         let p = cpath(file)
-        let code: i32 = try { let _ = Sys.sys_access_at(AT_CWD, p.view_of(), 0, 0)?; 0 } catch { std.os.Errno { code } => code }
+        let code: i32 = try { let _ = Sys.sys_access_at(AT_CWD, p.view_of(), 0, if std.os.linux() { AS_WORKING } else { 0 })?; 0 } catch { std.os.Errno { code } => code }
         if code == 0 { return .Some(file) }
         h.failed(code)
     }
@@ -63,7 +63,7 @@ priv fn launch_sure(name: [u8], path: Option<std.bytes.Bytes>) -> bool needs { S
     let h = Hunt.new(name, path)
     let .Some(file) = h.next() else { return false }
     let .Some(i) = path_info(file) else { return false }
-    i.regular() && Sys.sys_access(cpath(file).view_of(), 1) == 0
+    i.regular() && may(file, 1)
 }
 
 /// The command in quotes as messages show it: curly ones in UTF-8, straight ones otherwise. `None` for

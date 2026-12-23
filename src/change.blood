@@ -9,8 +9,6 @@ namespace bcore
 priv const HERE: i32 = -100
 priv const NO_FOLLOW: i32 = 0x100
 priv const AS_FOLDER: i32 = 0x200
-/// Asks for the user the program works for, not for the one who started it.
-priv const AS_WORKING: i32 = 0x200
 
 priv const O_WRONLY: i32 = 0x1
 priv const O_RDWR: i32 = 0x2

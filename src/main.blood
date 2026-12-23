@@ -174,7 +174,7 @@ pub fn original_there(tool: [u8]) -> bool needs { Sys, std.os.Libc } {
         let path = std.bytes.of_str(folder)
         path.push_bytes(tool)
         path.push_byte(0)
-        if Sys.sys_access(path, 1) == 0 && Sys.sys_barred(path) == 0 { return true }
+        if may(path.view_range(0, path.len() - 1), 1) && Sys.sys_barred(path) == 0 { return true }
     }
     false
 }
