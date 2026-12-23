@@ -29,7 +29,7 @@ If your coreutils isn't 9.7, a few answers can differ between what bcore does it
 |---|---|
 | `cat` `head` `tail` `nl` | `tail -f`, `nl -bpREGEX` |
 | `cut` `wc` `uniq` `tr` | `wc -L`, `uniq -w` in UTF-8, some sets of `tr` such as `[=x=]` |
-| `sort` | `-o`, `-g`, `-R`; text keys on 64 MB or more, with `-f`, `-d` or `-i` on 32 MB or more; whatever would take more than 500 MB of memory |
+| `sort` | `-o`, `-g`, `-R`; `-m` on 64 MB or more, and `-f`, `-d` or `-i` on 128 MB or more; whatever would take more than 500 MB of memory |
 | `sha1sum` `sha256sum` `sha384sum` `sha512sum` `md5sum` `b2sum` `shasum` | `md5sum`, `b2sum`, `sha384sum` and `sha512sum` of large files; `-c` unless every line is plain and matches |
 | `basename` `dirname` `readlink` `realpath` `base64` `seq` | `realpath --relative-to`, `seq` with fractions or `-f` |
 | `date` | `-d` with anything but `@SECONDS`, setting the clock |

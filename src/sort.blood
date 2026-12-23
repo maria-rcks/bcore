@@ -50,10 +50,10 @@ priv struct SortPlan {
 priv const SORT_MEMORY: u64 = 500 << 20
 /// The most text from a pipe. Its buffer doubles, and at 256 MB old and new together would be too much.
 priv const SORT_PIPE_MOST: u64 = 240 << 20
-/// From here on the original's threads are faster at comparing text.
-priv const SORT_TEXT_MOST: u64 = 64 << 20
-/// The same where bytes are changed or left out first, as for `-f` and `-d`: short lines fall behind sooner.
-priv const SORT_CHANGED_MOST: u64 = 32 << 20
+/// The most to merge, which the original does without holding it all.
+priv const SORT_MERGE_MOST: u64 = 64 << 20
+/// The most where bytes are changed or left out first, as for `-f` and `-d`, because that needs the text twice.
+priv const SORT_CHANGED_MOST: u64 = 128 << 20
 /// The `line` of a record that `-u` drops.
 priv const SORT_GONE: u64 = std.u64.MAX
 
@@ -275,9 +275,8 @@ priv fn sort_count(v: [u8], mut at: u64) -> Option<u64> {
 /// Reads every input into `d`, each ending in a line end. `false` leaves the call to the original,
 /// with standard input as it was. `ends` gets the place in `d` where each input ends.
 priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: std.bytes.Bytes, mut ends: Vec<u64>) -> bool needs { Sys, std.os.Libc } {
-    let most = if p.merge { SORT_TEXT_MOST } else { SORT_MEMORY }
-    for k in p.keys { if k.kind == .Text { most = SORT_TEXT_MOST } }
-    for k in p.keys { if k.translated() { most = SORT_CHANGED_MOST } }
+    let most = if p.merge { SORT_MERGE_MOST } else { SORT_MEMORY }
+    for k in p.keys { if k.translated() && most > SORT_CHANGED_MOST { most = SORT_CHANGED_MOST } }
     let began: Option<u64> = .None
     let stdin: u64 = 0
     let size: u64 = 0
@@ -415,12 +414,28 @@ priv fn sort_keyed(mut recs: Vec<Rec>, d: [u8], t: [u8], p: SortPlan, lo: u64, h
         }
     }
     let i = lo
+    let near = lo
     while i < hi {
         let j = i + 1
-        while j < hi && sort_same(t, recs[i], recs[j], k) { j += 1 }
+        while j < hi {
+            if j >= near { near = sort_near(recs, t, j, hi) }
+            if !sort_same(t, recs[i], recs[j], k) { break }
+            j += 1
+        }
         sort_level(mut recs, d, p, i, j, level + 1)
         i = j
     }
+}
+
+/// Reads a byte of each of the next texts, so that the processor fetches them all at once and not one after the
+/// other when their turn comes. Answers up to where.
+@inline
+priv fn sort_near(recs: Vec<Rec>, t: [u8], from: u64, hi: u64) -> u64 {
+    let to = if hi - from < 32 { hi } else { from + 32 }
+    let sum: u64 = 0
+    for i in from..to { if recs[i].from < t.len() { sum = sum ^ t[recs[i].from].to_u64() } }
+    let _ = sum.black_box()
+    to
 }
 
 @inline
@@ -470,7 +485,18 @@ priv fn sort_print(mut c: Ctx, p: SortPlan, d: [u8], recs: Vec<Rec>) needs { Sys
     let n = recs.len()
     let whole = p.keys.len() == 0
     c.out.reserve(if d.len() < OUT_FULL { d.len() } else { OUT_FULL })
+    let near: u64 = 0
     for i in 0..n {
+        if i == near {
+            // As in `sort_near`, but in the order of printing and at the start of the line.
+            near = if n - i < 32 { n } else { i + 32 }
+            let sum: u64 = 0
+            for j in i..near {
+                let at = recs[if whole && p.reverse { n - 1 - j } else { j }].line
+                if at < d.len() { sum = sum ^ d[at].to_u64() }
+            }
+            let _ = sum.black_box()
+        }
         let r = if whole && p.reverse { recs[n - 1 - i] } else { recs[i] }
         if r.line == SORT_GONE { continue }
         if whole && p.unique && i > 0 {
