@@ -95,13 +95,27 @@ __attribute__((noreturn)) static void start_end(const char *text, const char *na
 __attribute__((used, section(".note.bcore"), aligned(4))) static const struct { unsigned name, text, kind; char who[8], what[32]; } start_sign = {
     sizeof "bcore", sizeof start_sign.what, 1, "bcore", "starts originals, never itself"};
 
-/* Whether the file is a bcore. Started as the original, it would look for the original again, for ever. */
+/* The path this program was started by, from the kernel. */
+static const char *start_path;
+
+/* Whether the file is a bcore, or may be one. Started as the original, it would look for the original again, for
+ * ever. */
 int start_itself(const char *path) {
     char page[4096];
     long fd = start_call(2, (long)path, 0x80000, 0); /* open, O_CLOEXEC */
-    if (fd < 0) return 0;
-    long size = start_call(0, fd, (long)page, sizeof page); /* read */
-    start_call(3, fd, 0, 0); /* close */
+    if (fd == -2) return 0; /* ENOENT: starting it fails, too, and says why */
+    long size = -1;
+    if (fd >= 0) {
+        size = start_call(0, fd, (long)page, sizeof page); /* read */
+        start_call(3, fd, 0, 0); /* close */
+    }
+    if (size < 0) {
+        /* It can't be read, but perhaps run. Then all that is left to ask is whether it is this very file. A
+         * `struct stat` begins with the device and the file's number. */
+        word a[18], b[18];
+        if (!start_path || start_call(4, (long)path, (long)a, 0) || start_call(4, (long)start_path, (long)b, 0)) return 1;
+        return a[0] == b[0] && a[1] == b[1];
+    }
     for (long at = 0; at + (long)sizeof start_sign.what <= size; at += 4) {
         word n = 0;
         while (n < sizeof start_sign.what && page[at + (long)n] == start_sign.what[n]) n++;
@@ -135,11 +149,9 @@ __attribute__((noreturn)) static void start_original(char **words, char **vars, 
 }
 
 __attribute__((used)) static void start_check(word *stack) {
-    if (start_able()) return;
     char **words = (char **)(stack + 1), **vars = words + stack[0] + 1;
     word *pairs = (word *)vars;
     while (*pairs) pairs++;
-    const char *started = 0;
-    for (pairs++; pairs[0]; pairs += 2) if (pairs[0] == 31) started = (const char *)pairs[1]; /* AT_EXECFN */
-    start_original(words, vars, started);
+    for (pairs++; pairs[0]; pairs += 2) if (pairs[0] == 31) start_path = (const char *)pairs[1]; /* AT_EXECFN */
+    if (!start_able()) start_original(words, vars, start_path);
 }
