@@ -9,6 +9,8 @@ namespace bcore
 priv const HERE: i32 = -100
 priv const NO_FOLLOW: i32 = 0x100
 priv const AS_FOLDER: i32 = 0x200
+/// Asks for the user the program works for, not for the one who started it.
+priv const AS_WORKING: i32 = 0x200
 
 priv const O_WRONLY: i32 = 0x1
 priv const O_RDWR: i32 = 0x2
@@ -667,7 +669,7 @@ priv fn mv_over(from: [u8], dir: i32, to: [u8], force: bool) -> bool needs { Sys
     let b = files_look(dir, to, NO_FOLLOW)
     if !files_plain(a) || !files_plain(b) || files_same(a.i, b.i) { return false }
     // The original may ask about a file nobody can write to.
-    if !force && Sys.sys_access_at_quiet(dir, cpath(to).view_of(), 2, 0) != 0 { return false }
+    if !force && Sys.sys_access_at_quiet(dir, cpath(to).view_of(), 2, AS_WORKING) != 0 { return false }
     mv_rename(from, dir, to, false) == 0
 }
 
@@ -764,7 +766,7 @@ priv fn rm_failed(mut c: Ctx, name: [u8], code: i32) needs { Sys, std.os.Libc } 
 priv fn rm_shut(dir: i32, path: [u8]) -> i32 needs { Sys, std.os.Libc } {
     // AT_EUID, the user the kernel started this program for.
     if Sys.sys_auxval(12) == 0 { return 0 }
-    try { let _ = Sys.sys_access_at(dir, path, 2, 0)?; 0 } catch { std.os.Errno { code } => code }
+    try { let _ = Sys.sys_access_at(dir, path, 2, AS_WORKING)?; 0 } catch { std.os.Errno { code } => code }
 }
 
 /// Whether a name ends in one that isn't `.` or `..`, without a slash behind it.
