@@ -123,7 +123,7 @@ def g_handover(r):
     return [r.choice(["%s\\n", "[%s]", "%s|"])] + [r.choice(["", "a", "it's", "x" * r.choice([1, 23, 24, 200, 5000]), "é", "a b", "-n", "$HOME", "*"]) for _ in range(r.randrange(40))]
 
 GEN = {k[2:]: v for k, v in list(globals().items()) if k.startswith("g_") and k not in ("g_paths", "g_run", "g_check")}
-LOCALES = [{}, {"TZ": "America/New_York"}, {"TZ": "Asia/Kolkata"}, {"TZ": "Foo/Bar"}, {"LC_ALL": "C", "A": "0", "B": "b"}, {"LC_ALL": "C.UTF-8"}, {"LANG": "C.UTF-8"}, {"LANG": "en_US.UTF-8"}, {"LC_ALL": "xx_YY.UTF-8"}]
+LOCALES = [{}, {"TZ": "America/New_York"}, {"TZ": "Asia/Kolkata"}, {"TZ": "Foo/Bar"}, {"LC_ALL": "C", "A": "0", "B": "b"}, {"LC_ALL": "C.UTF-8"}, {"LANG": "C.UTF-8"}, {"LANG": "en_US.UTF-8"}, {"LC_ALL": "xx_YY.UTF-8"}, {"LANG": "C.UTF-8", "LC_TIME": "xx_YY.UTF-8"}, {"LC_CTYPE": "C.UTF-8", "LANG": "xx_YY"}]
 
 def setup(d, data):
     with open(os.path.join(d, "scr"), "w") as f: f.write("echo script $1\n")

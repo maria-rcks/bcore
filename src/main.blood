@@ -98,8 +98,18 @@ priv fn main_ours(c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if env_get("POSIXLY_CORRECT\0") is .Some(_) { return false }
     if env_get("LD_PRELOAD\0") is .Some(v) && v.len() > 0 { return false }
     if main_closed() || translated() { return false }
-    if utf8_locale() is .None { for w in c.words { if !std.bytes.is_ascii(w) { return false } } }
+    if utf8_locale() is .Some(wide) { if wide && main_mixed() { return false } } else { for w in c.words { if !std.bytes.is_ascii(w) { return false } } }
     true
+}
+
+/// Whether a part of the locale is one that may not be installed. The C library then takes none of it and stays with
+/// `C`, also for characters.
+priv fn main_mixed() -> bool needs { Sys, std.os.Libc } {
+    if env_get("LC_ALL\0") is .Some(v) && v.len() > 0 { return false }
+    for name in ["LC_COLLATE\0", "LC_TIME\0", "LC_MESSAGES\0", "LC_NUMERIC\0", "LC_MONETARY\0", "LC_PAPER\0", "LC_NAME\0", "LC_ADDRESS\0", "LC_TELEPHONE\0", "LC_MEASUREMENT\0", "LC_IDENTIFICATION\0"] {
+        if known_locale([name.clone(), "LANG\0", "LANG\0"]) is .None { return true }
+    }
+    known_locale(["LC_CTYPE\0", "LANG\0", "LANG\0"]) is .None
 }
 
 /// Whether standard input, output or error is closed. One call asks about all three.
