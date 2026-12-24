@@ -15,7 +15,7 @@
 
 The list isn't complete: errors in the command line and `--help` also go to the original, and so does the first file that can't be opened in most tools.
 
-**The language matters.** In `C` and `C.UTF-8` all of the above holds. With `en_US.UTF-8`, which many systems set, `sort`, `uniq`, `date`, `shasum`, counting words or characters with `wc`, and `tr` with classes such as `[:upper:]` go to the original as well, because only the installed locale can say how they behave. In other languages everything does.
+**The language matters.** In `C` and `C.UTF-8` all of the above holds. If only a part of the locale is another one, such as `LC_COLLATE`, or its characters aren't UTF-8, everything goes to the original. With `en_US.UTF-8`, which many systems set, `sort`, `uniq`, `date`, `shasum`, counting words or characters with `wc`, and `tr` with classes such as `[:upper:]` go to the original as well, because only the installed locale can say how they behave. In other languages everything does.
 
 ## Known differences
 

@@ -12,8 +12,10 @@ priv struct ExprState {
     words: Vec<std.bytes.Bytes>
     at: u64
     /// Whether characters can have several bytes. `None` where only the original knows the locale. Then all words are
-    /// ASCII, and nothing may depend on the order of letters.
+    /// ASCII.
     utf8: Option<bool>
+    /// Whether texts are in the order of their bytes.
+    ordered: bool
     deep: u64 = 0
 }
 
@@ -30,7 +32,7 @@ pub fn expr(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         let w: [u8] = c.words[1]
         if w.len() > 2 && (std.bytes.starts_with(b"--help", w) || std.bytes.starts_with(b"--version", w)) { return false }
     }
-    let e = ExprState { words: c.words.clone(), at: if std.bytes.eq(c.words[1], b"--") { 2 } else { 1 }, utf8: utf8_locale() }
+    let e = ExprState { words: c.words.clone(), at: if std.bytes.eq(c.words[1], b"--") { 2 } else { 1 }, utf8: utf8_locale(), ordered: order_known() }
     if e.at == e.words.len() { return false }
     c.werr_status = 3
     try {
@@ -54,7 +56,9 @@ priv fn expr_say(text: str) -> ExprStop { ExprStop.Say { text: own(text) } }
 
 /// A message that ends in one of the words, in quotes.
 priv fn expr_named(e: ExprState, text: str, at: u64) -> ExprStop {
-    if launch_quoted(e.words[at], e.utf8 ?? true) is .Some(q) {
+    // Which quotes they are depends on whether the locale is installed.
+    let .Some(utf8) = e.utf8 else { return ExprStop.Original }
+    if launch_quoted(e.words[at], utf8) is .Some(q) {
         let m = own(text)
         m.push_bytes(q)
         return ExprStop.Say { text: move m }
@@ -161,7 +165,7 @@ priv fn expr_compare(mut e: ExprState, live: bool) -> ExprValue fails { ExprStop
         } else {
             order = std.bytes.cmp(x, y)
             // Another locale may put them the other way round, but never calls two printable texts the same.
-            if e.utf8 is .None && !(order is .Equal) && (how < 2 || how > 4 || !expr_printable(x) || !expr_printable(y)) { fail ExprStop.Original }
+            if !e.ordered && !(order is .Equal) && (how < 2 || how > 4 || !expr_printable(x) || !expr_printable(y)) { fail ExprStop.Original }
         }
         let yes = match how {
             0 => order is .Less

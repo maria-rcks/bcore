@@ -140,7 +140,8 @@ def g_expr(r):
     return a
 
 GEN = {k[2:]: v for k, v in list(globals().items()) if k.startswith("g_") and k not in ("g_paths", "g_run", "g_check")}
-LOCALES = [{}, {"TZ": "America/New_York"}, {"TZ": "Asia/Kolkata"}, {"TZ": "Foo/Bar"}, {"LC_ALL": "C", "A": "0", "B": "b"}, {"LC_ALL": "C.UTF-8"}, {"LANG": "C.UTF-8"}, {"LANG": "en_US.UTF-8"}, {"LC_ALL": "xx_YY.UTF-8"}, {"LANG": "C.UTF-8", "LC_TIME": "xx_YY.UTF-8"}, {"LC_CTYPE": "C.UTF-8", "LANG": "xx_YY"}]
+LOCALES = [{}, {"TZ": "America/New_York"}, {"TZ": "Asia/Kolkata"}, {"TZ": "Foo/Bar"}, {"LC_ALL": "C", "A": "0", "B": "b"}, {"LC_ALL": "C.UTF-8"}, {"LANG": "C.UTF-8"}, {"LANG": "en_US.UTF-8"}, {"LC_ALL": "xx_YY.UTF-8"}, {"LANG": "C.UTF-8", "LC_TIME": "xx_YY.UTF-8"}, {"LC_CTYPE": "C.UTF-8", "LANG": "xx_YY"},
+           {"LC_COLLATE": "en_US.UTF-8"}, {"LC_CTYPE": "C", "LANG": "en_US.UTF-8"}, {"LC_COLLATE": "C", "LANG": "en_US.UTF-8"}, {"LC_NUMERIC": "de_DE.UTF-8"}, {"LC_TIME": "de_DE.UTF-8", "LANG": "C"}, {"LC_CTYPE": "en_US.iso88591"}]
 
 def setup(d, data):
     with open(os.path.join(d, "scr"), "w") as f: f.write("echo script $1\n")

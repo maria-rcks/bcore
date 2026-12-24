@@ -570,6 +570,10 @@ pub fn known_locale(names: [str; 3]) -> Option<bool> needs { Sys, std.os.Libc } 
 /// The same for what decides about characters.
 pub fn utf8_locale() -> Option<bool> needs { Sys, std.os.Libc } { known_locale(["LC_ALL\0", "LC_CTYPE\0", "LANG\0"]) }
 
+/// Whether texts are in the order of their bytes here. Every tool that puts texts in order, or asks whether two are the
+/// same, has to ask this first: in any other locale only the original knows the order.
+pub fn order_known() -> bool needs { Sys, std.os.Libc } { known_locale(["LC_ALL\0", "LC_COLLATE\0", "LANG\0"]) is .Some(_) }
+
 /// How many bytes the character at `at` has, or 0 if no well-formed one starts there.
 pub fn utf8_len(d: [u8], at: u64) -> u64 {
     if at >= d.len() { return 0 }

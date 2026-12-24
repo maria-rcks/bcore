@@ -56,8 +56,9 @@ pub fn main() -> u8 {
             c.tool = own(main_last(c.words[0]))
             known = main_known(c.tool)
         }
-        // Only `sort` holds so much that it may not get it. The others read and print by the way.
-        if !std.bytes.eq(c.tool, b"sort") { Sys.sys_memory_firm() }
+        // Only `sort` holds so much that it may not get it, and `expr` prints nothing before its end. The others read and
+        // print by the way.
+        if !std.bytes.eq(c.tool, b"sort") && !std.bytes.eq(c.tool, b"expr") { Sys.sys_memory_firm() }
         if known && main_ours(c) && main_run(mut c) {
             c.finish()
             // Nothing is left to do, and giving back the memory would only take time.
@@ -100,18 +101,39 @@ priv fn main_ours(c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if env_get("POSIXLY_CORRECT\0") is .Some(_) { return false }
     if env_get("LD_PRELOAD\0") is .Some(v) && v.len() > 0 { return false }
     if main_closed() || translated() { return false }
-    if utf8_locale() is .Some(wide) { if wide && main_mixed() { return false } } else { for w in c.words { if !std.bytes.is_ascii(w) { return false } } }
+    if main_mixed() { return false }
+    if utf8_locale() is .None { if !main_utf8() { return false }; for w in c.words { if !std.bytes.is_ascii(w) { return false } } }
     true
 }
 
-/// Whether a part of the locale is one that may not be installed. The C library then takes none of it and stays with
-/// `C`, also for characters.
+/// Whether a part of the locale is a real one while characters are those of `C` or `C.UTF-8`. Then only the original knows
+/// that part, and if it isn't installed the C library takes none of the locale and stays with `C`, also for characters.
 priv fn main_mixed() -> bool needs { Sys, std.os.Libc } {
+    if utf8_locale() is .None { return false }
     if env_get("LC_ALL\0") is .Some(v) && v.len() > 0 { return false }
+    // Without any of the parts, all of them are what `LANG` says.
+    if std.os.linux() && Sys.sys_start_parts() == 0 { return false }
     for name in ["LC_COLLATE\0", "LC_TIME\0", "LC_MESSAGES\0", "LC_NUMERIC\0", "LC_MONETARY\0", "LC_PAPER\0", "LC_NAME\0", "LC_ADDRESS\0", "LC_TELEPHONE\0", "LC_MEASUREMENT\0", "LC_IDENTIFICATION\0"] {
         if known_locale([name.clone(), "LANG\0", "LANG\0"]) is .None { return true }
     }
-    known_locale(["LC_CTYPE\0", "LANG\0", "LANG\0"]) is .None
+    false
+}
+
+/// Whether the locale for characters, one that isn't known otherwise, says that it is one of UTF-8. `en_US` alone isn't.
+priv fn main_utf8() -> bool needs { Sys, std.os.Libc } {
+    for name in ["LC_ALL\0", "LC_CTYPE\0", "LANG\0"] {
+        let .Some(v) = env_get(name) else { continue }
+        if v.len() == 0 { continue }
+        let t: [u8] = v.view_of()
+        let .Some(dot) = std.bytes.rfind_byte(t, '.') else { return false }
+        let set = std.bytes.Bytes.new()
+        for b in t[dot + 1..] {
+            if b == '@' { break }
+            if b != '-' { set.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+        }
+        return std.bytes.eq(set, b"utf8")
+    }
+    false
 }
 
 /// Whether standard input, output or error is closed. One call asks about all three.

@@ -216,6 +216,17 @@ extern char **environ;
 /* An entry of the environment that this process was started with, as long as nothing has changed it. */
 word start_entry(word i) { return (word)environ[i]; }
 
+/* Whether there is a variable for a part of the locale, such as LC_TIME, with something in it. */
+int start_parts(void) {
+    for (char **e = environ; *e; e++) {
+        const char *p = *e;
+        if (p[0] != 'L' || p[1] != 'C' || p[2] != '_') continue;
+        while (*p && *p != '=') p++;
+        if (*p && p[1]) return 1;
+    }
+    return 0;
+}
+
 long read(int fd, void *to, word n);
 long write(int fd, const void *from, word n);
 int *__errno_location(void);

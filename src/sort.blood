@@ -65,7 +65,7 @@ pub fn sort(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let words = c.words.clone()
     let .Some(args) = parse(words, 1, b"bcCdfhik:mMnrsuVzt:", sort_longs()) else { return false }
     let .Some(p) = sort_plan(args.hits) else { return false }
-    if known_locale(["LC_ALL\0", "LC_COLLATE\0", "LANG\0"]) is .None { return false }
+    if !order_known() { return false }
     if known_locale(["LC_ALL\0", "LC_CTYPE\0", "LANG\0"]) is .None { return false }
     if known_locale(["LC_ALL\0", "LC_NUMERIC\0", "LANG\0"]) is .None { return false }
     if known_locale(["LC_ALL\0", "LC_TIME\0", "LANG\0"]) is .None { return false }

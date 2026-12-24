@@ -86,6 +86,8 @@ pub shareable extern service Sys {
     fn sys_barred(@ptr path: [u8]) -> i32 = "start_barred";
     /// Ours, in `memory.c`: where an entry of the environment is, or 0 after the last.
     @target(os: "linux") fn sys_start_entry(i: u64) -> u64 = "start_entry";
+    /// Ours, in `memory.c`: whether a variable for a part of the locale is set.
+    @target(os: "linux") fn sys_start_parts() -> i32 = "start_parts";
     /// Ours, in `pass.c`: passes at most `max` bytes of a file on and answers how many went out.
     @target(os: "linux") fn sys_pass_direct(fd: i32, max: i64) -> i64 = "pass_direct";
     /// Ours, in `sum.c`: a second thread reads a file into two blocks in turns, while the other one is summed.

@@ -35,7 +35,7 @@ pub fn uniq(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let .Some(p) = parse(c.words, 1, b"cdDuizf:s:w:", longs) else { return false }
     // Which lines count as alike can also depend on the order a locale sorts in.
     let .Some(wide) = utf8_locale() else { return false }
-    if known_locale(["LC_ALL\0", "LC_COLLATE\0", "LANG\0"]) is .None { return false }
+    if !order_known() { return false }
     let u = Uniq { wide }
     for h in p.hits {
         match h.id {

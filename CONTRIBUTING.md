@@ -13,7 +13,7 @@ An answer has to be the original's, byte for byte: output, messages, exit status
 | File in `src/` | What it is for |
 |---|---|
 | `main` | picks the tool, and starts the original |
-| `ctx` | output, messages, opening files, and what counts as lost output |
+| `ctx` | output, messages, opening files, what counts as lost output, and the locale. A tool that puts texts in order asks `order_known` first |
 | `opts` | command lines |
 | `quote` | names in messages |
 | `reader` | whole lines from a file or pipe |
