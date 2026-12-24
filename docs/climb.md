@@ -49,6 +49,7 @@ Two runs of the same build differ by 1 to 3 in 100, `tee` and `cp` by up to 20, 
 | `sha1sum`, `sha256sum`, `b2sum`, large | 138, 142, 253 | 106, 115, 174 | a second thread reads the file into one block of 2 MB while the other is summed. With small blocks or small pages it gains nothing. `b2sum` no longer hands large files to the original |
 | `md5sum`, large | 275, the original's | 255 | the same, and a routine that adds what was worked out last at the end of each step |
 | `sha384sum`, `sha512sum`, large | 288, the original's | 245 | the same, and rounds of which one half runs in the integer units and the other in the vector units. All 22 steps of a round in the four integer units took 7 cycles, now it is under 6. Only with AVX-512, otherwise the original does it |
+| `sort t`, `sort` of the same lines mixed, large | 102, 353 | 82, 335 | four threads read the file into new memory and count its lines, and three of them fetch the memory for the records while the first one already fills it. After a pause, 111 before and 73 now. On a machine that then has to ask its host for the memory, that part alone took 160 with one thread and 57 with four |
 
 ## Measuring
 
@@ -71,7 +72,7 @@ The rows that aren't won are in [all numbers](numbers.md). Four reasons are left
 
 - **`cat` and `tail` of a large file into a pipe** stay behind uutils, see `splice` above. Three threads that prepare large pages come closest without it, and would only catch up with a reader that is itself the limit.
 - **`timeout true` and `nice true`** stay behind toybox, which starts no program.
-- **`sort t`, large,** loses to uutils only after a pause, see the note in all numbers. It would take less memory: the text and two records for each line are all in there at once.
+- **`sort`** needs the text once, 32 bytes for each line, and 32 more while it puts lines in order. Leaving the text in the file and only mapping it would save most of that, but then `sort f | (sleep 1; cat > f)` would lose the file.
 - **A new large file** from `cp`, `tee` or `>` takes the kernel the same time for everyone.
 
 ## What limits the rest

@@ -4,7 +4,7 @@
 |---|---|
 | `cat` `head` `tail` `nl` | `tail -f`, `nl -bpREGEX` |
 | `cut` `wc` `uniq` `tr` | `wc -L`, `uniq -w` in UTF-8, some sets of `tr` such as `[=x=]` |
-| `sort` | `-o`, `-g`, `-R`; `-m` on 64 MB or more, and `-f`, `-d` or `-i` on 128 MB or more; whatever would take more than 500 MB of memory |
+| `sort` | `-o`, `-g`, `-R`; `-m` on 64 MB or more, and `-f`, `-d` or `-i` on 128 MB or more; whatever would take more than 500 MB of memory, or more than three quarters of what the system, the process or its container has left. Then the original gets a `-S` that fits, because it doesn't look at the container's limit itself |
 | `sha1sum` `sha256sum` `sha384sum` `sha512sum` `md5sum` `b2sum` `shasum` | `sha384sum` and `sha512sum` of files over 1 MB on a processor without AVX-512; `-c` unless every line is plain and matches |
 | `basename` `dirname` `readlink` `realpath` `base64` `seq` | `realpath --relative-to`, `seq` with fractions or `-f` |
 | `expr` | numbers past 64 bits; patterns with `\\|`, `\1`, `\w` and the like, repeated groups or `[.x.]`, and wrong ones; the order of texts in `en_US.UTF-8` |

@@ -37,7 +37,6 @@ pub shareable extern service Sys {
     fn sys_execve(@ptr path: [u8], @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "execve";
     fn sys_chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir";
     fn sys_nice(by: i32) -> i32 = "nice";
-    @target(os: "linux") fn sys_getrlimit(what: i32, @ptr mut limits: [u64]) -> i32 = "getrlimit";
     fn sys_setpgid(pid: i32, group: i32) -> i32 = "setpgid";
     fn sys_signal(sig: i32, handler: u64) -> u64 = "signal";
     fn sys_sigprocmask(how: i32, set: SigSet, mut old: SigSet) -> i32 = "sigprocmask";
@@ -100,6 +99,13 @@ pub shareable extern service Sys {
     @target(os: "linux") fn sys_sha512_start(@ptr mut m: [u64], short: i32) = "sha512_start";
     @target(os: "linux") fn sys_sha512_more(@ptr mut m: [u64], data: [u8]) = "sha512_more";
     @target(os: "linux") fn sys_sha512_finish(@ptr mut m: [u64], @ptr mut sum: [u8], size: u64) = "sha512_finish";
+    /// Ours, in `many.c`: a few threads do the next read of at least `least` bytes together and count the `eol` in it, how
+    /// many there were, or all ones, and what memory may still be taken.
+    @target(os: "linux") fn sys_many_next(least: u64, eol: i32) = "many_next";
+    @target(os: "linux") fn sys_many_counted() -> u64 = "many_counted";
+    @target(os: "linux") fn sys_memory_left(all: i32) -> u64 = "memory_left";
+    /// Ours, in `memory.c`: from now on large blocks get all of their memory at once, by several threads.
+    @target(os: "linux") fn sys_memory_ahead() = "memory_ahead";
     /// Ours, in `memory.c`: reads and writes once, for a small file.
     fn sys_pass_small(fd: i32) -> i64 = "pass_small";
     fn sys_ftruncate(fd: i32, size: i64) -> i32 = "ftruncate";

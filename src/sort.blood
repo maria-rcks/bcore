@@ -54,6 +54,10 @@ priv const SORT_PIPE_MOST: u64 = 240 << 20
 priv const SORT_MERGE_MOST: u64 = 64 << 20
 /// The most where bytes are changed or left out first, as for `-f` and `-d`, because that needs the text twice.
 priv const SORT_CHANGED_MOST: u64 = 128 << 20
+/// From this size on it pays off to have several threads read, and to ask how much memory is left.
+priv const SORT_THREADS: u64 = 16 << 20
+/// From a pipe this much has to come before anyone asks.
+priv const SORT_LOOK: u64 = 4 << 20
 /// The `line` of a record that `-u` drops.
 priv const SORT_GONE: u64 = std.u64.MAX
 
@@ -80,12 +84,14 @@ pub fn sort(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     let d = std.bytes.Bytes.new()
     let ends: Vec<u64> = []
-    if !sort_read(mut c, p, names, mut d, mut ends) { return false }
+    let count: Option<u64> = .None
+    if !sort_read(mut c, p, names, mut d, mut ends, mut count) { return false }
     if p.merge {
         sort_merge(mut c, p, d, ends)
         return true
     }
-    let recs = split_lines(d, p.eol)
+    if d.len() >= SORT_THREADS && std.os.linux() { Sys.sys_memory_ahead() }
+    let recs = split_lines(d, p.eol, count)
     let n = recs.len()
     if p.keys.len() == 0 { sort_text(mut recs, d, 0, n) } else { sort_level(mut recs, d, p, 0, n, 0) }
     sort_print(mut c, p, d, recs)
@@ -274,7 +280,7 @@ priv fn sort_count(v: [u8], mut at: u64) -> Option<u64> {
 
 /// Reads every input into `d`, each ending in a line end. `false` leaves the call to the original,
 /// with standard input as it was. `ends` gets the place in `d` where each input ends.
-priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: std.bytes.Bytes, mut ends: Vec<u64>) -> bool needs { Sys, std.os.Libc } {
+priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: std.bytes.Bytes, mut ends: Vec<u64>, mut count: Option<u64>) -> bool needs { Sys, std.os.Libc } {
     let most = if p.merge { SORT_MERGE_MOST } else { SORT_MEMORY }
     for k in p.keys { if k.translated() && most > SORT_CHANGED_MOST { most = SORT_CHANGED_MOST } }
     let began: Option<u64> = .None
@@ -293,9 +299,13 @@ priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: s
         }
     }
     if stdin > 1 || size >= most { return false }
-    // The original sorts in pieces on the disk where memory is short. Everything here is in memory, and more than a
-    // process may have ends it. The text, two records for each line, and changed keys fit into 80 times a small text.
-    if sort_limit() is .Some(limit) && (began is .None && stdin > 0 || size > limit / 80) { return false }
+    // How much there may be of text and records together.
+    let limit = sort_limit(size)
+    if size >= limit { return sort_pieces(mut c, limit) }
+    // Of a pipe nobody knows how much will come, and while its buffer doubles, old and new are there together.
+    let unknown = stdin > 0 && began is .None
+    if unknown && limit / 4 < most { most = limit / 4 }
+    let threads = names.len() == 1 && stdin == 0 && !p.merge && size >= SORT_THREADS && std.os.linux()
     d.reserve(size + names.len() + 64)
     let had_from: u64 = 0
     let had_to: u64 = 0
@@ -309,6 +319,19 @@ priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: s
         } else { c.read_in = true }
         try {
             loop {
+                if threads && d.len() == 0 {
+                    Sys.sys_many_next(size, p.eol.to_i32())
+                    let _ = fill_more(mut d, fd, size)?
+                    if Sys.sys_many_counted() != std.u64.MAX { count = .Some(Sys.sys_many_counted()) }
+                    // An empty file ends here, and what was added meanwhile comes below.
+                    if d.len() == 0 { break }
+                }
+                if unknown && d.len() >= SORT_LOOK {
+                    unknown = false
+                    limit = sort_limit(d.len())
+                    if limit < std.u64.MAX { limit += d.len() }
+                    if limit / 4 < most { most = limit / 4 }
+                }
                 // One byte more than is left, to meet the end without growing.
                 let room = d.cap() - d.len()
                 if fill_more(mut d, fd, if room > 32 { room } else { 1048576 })? == 0 || d.len() >= most { break }
@@ -332,26 +355,35 @@ priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: s
         ends.push(d.len())
     }
     // Sorting needs every record twice, and the keys as they compare can be as long as the text.
-    if good && d.len() > 1 << 20 {
+    if good && (d.len() > 1 << 20 || limit < SORT_MEMORY) {
         let text = d.len()
         for k in p.keys { if k.translated() { text = d.len() * 2 } }
-        if text + std.bytes.count_byte(d, p.eol) * 64 > SORT_MEMORY { good = false }
+        let lines = if count is .Some(n) { n + 1 } else { std.bytes.count_byte(d, p.eol) }
+        if text + lines * 64 > (if limit < SORT_MEMORY { limit } else { SORT_MEMORY }) { good = false }
     }
     if good { return true }
     if c.read_in { c.give_back(d.view_range(had_from, had_to), began, 2) }
-    false
+    sort_pieces(mut c, limit)
 }
 
-/// How much memory this process may have, where that is limited: as a whole or for its data.
-priv fn sort_limit() -> Option<u64> needs { Sys, std.os.Libc } {
-    let least = std.u64.MAX
-    if std.os.linux() {
-        for what in [9i32, 2] {
-            let limits: [u64; 2] = [std.u64.MAX, std.u64.MAX]
-            if Sys.sys_getrlimit(what, mut limits) == 0 && limits[0] < least { least = limits[0] }
-        }
+/// How much memory text and records may take: three quarters of what is left, for more goes on beside them. For a small
+/// text only the limits of this process are looked at.
+priv fn sort_limit(size: u64) -> u64 needs { Sys, std.os.Libc } {
+    if !std.os.linux() { return std.u64.MAX }
+    Sys.sys_memory_left(if size >= SORT_LOOK { 1 } else { 0 }) / 4 * 3
+}
+
+/// Leaves the call to the original, which sorts in pieces on the disk, and tells it how large they may be where memory is
+/// short. Of the limit for its group it knows nothing, and would be ended there.
+priv fn sort_pieces(mut c: Ctx, limit: u64) -> bool {
+    if limit < SORT_MEMORY {
+        let size = std.bytes.Bytes.new()
+        size.push_u64(if limit / 2048 > 1024 { limit / 2048 } else { 1024 })
+        size.push_byte('K')
+        let _ = c.words.insert(1, move size) ?? ()
+        let _ = c.words.insert(1, own(b"-S")) ?? ()
     }
-    if least == std.u64.MAX { .None } else { .Some(least) }
+    false
 }
 
 /// Reports a file that isn't there, which comes before anything is read. `d` stays empty, so nothing
