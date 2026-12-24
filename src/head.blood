@@ -87,7 +87,10 @@ priv fn head_file(mut c: Ctx, fd: i32, want: HeadWant, name: [u8]) needs { Sys, 
         if want.count < size && c.copy_rest(fd, size - want.count, mut buf)? > 0 { head_shrunk(mut c, name) }
         return
     }
-    let cut = lines_cut(mut c, fd, span, want.count, want.eol, mut buf)?.start
+    let found = lines_cut(mut c, fd, span, want.count, want.eol, mut buf)?
+    // The original prints nothing then, and says nothing either.
+    if found.gone { return }
+    let cut = found.start
     if cut > span.at {
         lines_seek(mut c, fd, span.at)?
         if c.copy_rest(fd, cut - span.at, mut buf)? > 0 { head_shrunk(mut c, name) }
@@ -244,9 +247,10 @@ pub fn lines_span(fd: i32) -> Option<LinesSpan> needs { Sys, std.os.Libc } {
     .Some(LinesSpan { at, end: i.size })
 }
 
-/// Where the last lines start, and the place in the file of the block that was read last.
+/// Where the last lines start, and the place in the file of the block that was read last. `gone` says that the file was
+/// cut in front of a place where the search looked.
 @derive(Copy)
-pub struct LinesCut { start: u64, block: u64 }
+pub struct LinesCut { start: u64, block: u64, gone: bool = false }
 
 /// Goes to a place in a file. From anywhere else the lines would be the wrong ones.
 pub fn lines_seek(mut c: Ctx, fd: i32, at: u64) needs { Sys, std.os.Libc } fails { std.os.Errno } {
@@ -255,23 +259,32 @@ pub fn lines_seek(mut c: Ctx, fd: i32, at: u64) needs { Sys, std.os.Libc } fails
     c.sought = .None
 }
 
+/// How much the original looks at in one go, counted from the start of the span.
+priv const LINES_LOOK: u64 = 8192
+
 /// Finds the last `count` lines of `span` from its end, a block at a time.
 pub fn lines_cut(mut c: Ctx, fd: i32, span: LinesSpan, count: u64, eol: u8, mut buf: std.bytes.Bytes) -> LinesCut needs { Sys, std.os.Libc } fails { std.os.Errno } {
     buf.clear()
     let to = span.end
     if count == 0 { return LinesCut { start: to, block: to } }
     let left = count
-    let size: u64 = 8192
+    // The last piece first, so that all others end where the original's do.
+    let size = (span.end - span.at - 1) % LINES_LOOK + 1
+    let last = true
+    let gone = false
     while to > span.at {
         let from = if to - span.at > size { to - size } else { span.at }
         lines_seek(mut c, fd, from)?
         buf.clear()
         while buf.len() < to - from { if fill_more(mut buf, fd, to - from - buf.len())? == 0 { break } }
-        // The end of the last line starts no other line.
-        let len = if to == span.end && buf.len() > 0 { buf.len() - 1 } else { buf.len() }
-        if lines_back(buf.view_range(0, len), mut left, eol) is .Some(k) { return LinesCut { start: from + k, block: from } }
+        let piece = if size < LINES_LOOK { size } else { LINES_LOOK }
+        if from + buf.len() + piece <= to { gone = true }
+        // The end of the last line starts no other line. After a cut that is another line than it was.
+        let len = if last && buf.len() > 0 { buf.len() - 1 } else { buf.len() }
+        if buf.len() > 0 { last = false }
+        if lines_back(buf.view_range(0, len), mut left, eol) is .Some(k) { return LinesCut { start: from + k, block: from, gone } }
         to = from
         size = 131072
     }
-    LinesCut { start: span.at, block: to }
+    LinesCut { start: span.at, block: to, gone }
 }

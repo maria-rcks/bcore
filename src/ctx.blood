@@ -364,6 +364,7 @@ priv fn ctx_sorts(c: Ctx) -> bool { std.bytes.eq(c.tool, b"sort") }
 /// Writes to standard output and answers the error's number, or 0.
 priv fn ctx_write(mut c: Ctx, data: [u8], mut taken: u64) -> i32 needs { Sys, std.os.Libc } {
     c.wrote = true
+    Sys.sys_memory_firm()
     let code: i32 = try { write_on(1, data, mut taken)?; 0 } catch {
         std.os.Errno { code } => {
             c.last_code = code
@@ -412,6 +413,7 @@ pub fn Ctx.complain_end(mut c: Ctx, text: [u8], code: i32, end: u8) needs { Sys,
 
 /// One message in one piece. If it can't be written, nobody is left to tell.
 priv fn ctx_say(c: Ctx, text: [u8], code: i32, end: u8) needs { Sys, std.os.Libc } {
+    Sys.sys_memory_firm()
     let m = std.bytes.Bytes.with_capacity(text.len() + 128)
     if c.words.len() > 0 {
         // Perl calls a script by its own name, however it was started.

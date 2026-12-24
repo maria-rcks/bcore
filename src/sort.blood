@@ -304,7 +304,7 @@ priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: s
     if size >= limit { return sort_pieces(mut c, limit) }
     // Of a pipe nobody knows how much will come, and while its buffer doubles, old and new are there together.
     let unknown = stdin > 0 && began is .None
-    if unknown && limit / 4 < most { most = limit / 4 }
+    if unknown && limit < std.u64.MAX { return sort_pieces(mut c, limit) }
     let threads = names.len() == 1 && stdin == 0 && !p.merge && size >= SORT_THREADS && std.os.linux()
     d.reserve(size + names.len() + 64)
     let had_from: u64 = 0
@@ -316,7 +316,10 @@ priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: s
         if !std.bytes.eq(n, b"-") {
             fd = try { open_read(n)? } catch { std.os.Errno { .. } => -1 }
             if fd < 0 { good = false; break }
-        } else { c.read_in = true }
+        } else {
+            c.read_in = true
+            sort_stdin()
+        }
         try {
             loop {
                 if threads && d.len() == 0 {
@@ -367,10 +370,16 @@ priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: s
 }
 
 /// How much memory text and records may take: three quarters of what is left, for more goes on beside them. For a small
-/// text only the limits of this process are looked at.
+/// text only the limits of this process are looked at. All ones where there is no limit.
 priv fn sort_limit(size: u64) -> u64 needs { Sys, std.os.Libc } {
     if !std.os.linux() { return std.u64.MAX }
-    Sys.sys_memory_left(if size >= SORT_LOOK { 1 } else { 0 }) / 4 * 3
+    let left = Sys.sys_memory_left(if size >= SORT_LOOK { 1 } else { 0 })
+    if left == std.u64.MAX { left } else { left / 4 * 3 }
+}
+
+/// Before standard input is read: from a file it can be put back if memory runs out later, from a pipe it can't.
+priv fn sort_stdin() needs { Sys, std.os.Libc } {
+    if seek(0, 0, std.os.SEEK_CUR) is .Some(at) { Sys.sys_memory_back(at.to_i64()) } else { Sys.sys_memory_firm() }
 }
 
 /// Leaves the call to the original, which sorts in pieces on the disk, and tells it how large they may be where memory is
@@ -626,6 +635,7 @@ priv fn sort_next(d: [u8], at: u64, end: u64, eol: u8) -> Line {
 
 /// `-c` and `-C`: looks at two lines at a time, so the input may be endless.
 priv fn sort_check(mut c: Ctx, p: SortPlan, name: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    if std.bytes.eq(name, b"-") { sort_stdin() }
     let .Open { fd } = c.open(name, .Bare) else { return false }
     let r = Reader.new(fd)
     let count: u64 = 0

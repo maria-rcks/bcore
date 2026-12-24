@@ -104,6 +104,10 @@ pub shareable extern service Sys {
     @target(os: "linux") fn sys_many_next(least: u64, eol: i32) = "many_next";
     @target(os: "linux") fn sys_many_counted() -> u64 = "many_counted";
     @target(os: "linux") fn sys_memory_left(all: i32) -> u64 = "memory_left";
+    /// Ours, in `start.c`: from now on nobody else can take the call over if memory is refused, and where standard input
+    /// has to go back to if somebody does.
+    fn sys_memory_firm() = "memory_firm";
+    fn sys_memory_back(at: i64) = "memory_back";
     /// Ours, in `memory.c`: from now on large blocks get all of their memory at once, by several threads.
     @target(os: "linux") fn sys_memory_ahead() = "memory_ahead";
     /// The processor's own clock, and BLAKE2b without its vector units.

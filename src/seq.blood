@@ -42,6 +42,9 @@ pub fn seq(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let step: i64 = if count == 3 { given[1].v } else { 1 }
     if step == 0 { return false }
     let width: u64 = if !even { 0 } else if first.width > last.width { first.width } else { last.width }
+    // An output that isn't waited for takes as much of the original's pages as fits, and less of pieces of other sizes.
+    let way = last.v - first.v
+    if way / step > 4000 && Sys.sys_fd_flags(1, 3) & 2048 != 0 && std.os.linux() { return false }
     seq_print(mut c, first.v, step, last.v, width, sep)
     true
 }

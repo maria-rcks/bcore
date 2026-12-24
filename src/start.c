@@ -183,6 +183,19 @@ __attribute__((noreturn)) static void start_give_up(word *stack) {
  * has one file less to map and no page to copy, only an empty one to give. Without that step `size` is 0. */
 __attribute__((used, section(".rodata.start_image"), aligned(8))) static const volatile struct { char mark[24]; word *at, size, words[256]; } start_image = {"bcore variables go here"};
 
+/* When the system refuses memory. As long as nothing was printed, and standard input can be put back to where it was, the
+ * original does the call instead, with the words it was started with. */
+static int refused_firm;
+static long refused_at = -1;
+void memory_firm(void) { refused_firm = 1; }
+void memory_back(long at) { refused_at = at; }
+void memory_refused(void) {
+    if (refused_firm) return;
+    refused_firm = 1;
+    if (refused_at >= 0) start_call(8, 0, refused_at, 0); /* lseek, SEEK_SET */
+    start_give_up(start_kept.stack);
+}
+
 __attribute__((used)) static void start_check(word *stack) {
     for (word i = 0; i < start_image.size; i++) start_image.at[i] = start_image.words[i];
     if (!start_able(stack)) start_give_up(stack);

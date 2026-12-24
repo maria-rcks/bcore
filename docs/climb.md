@@ -59,6 +59,8 @@ Under a thousandth of a second, what the machine does beside it hides everything
 
 What ran before counts as well. A program of 13 MB leaves the caches cold, and `cat` of a small file takes 40 microseconds longer after it than after a small one. In a fixed order the same program always has the same neighbour, so the order is shuffled.
 
+How a program's file was written counts, too. Fresh from the linker, `true` takes 2 microseconds longer than a copy of the same file, so all programs are measured as copies.
+
 ## Tried and undone
 
 - **`splice` for `cat`, `head` and `tail`.** uutils moves a file into a pipe this way in a third of the time. It is ruled out: `splice` hands the reader the file's own pages, so if the file is changed before the reader gets there, the reader sees the change. GNU's `cat` has copied the bytes by then, and bcore promises GNU's answer. These rows stay lost to uutils.

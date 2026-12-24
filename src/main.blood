@@ -56,6 +56,8 @@ pub fn main() -> u8 {
             c.tool = own(main_last(c.words[0]))
             known = main_known(c.tool)
         }
+        // Only `sort` holds so much that it may not get it. The others read and print by the way.
+        if !std.bytes.eq(c.tool, b"sort") { Sys.sys_memory_firm() }
         if known && main_ours(c) && main_run(mut c) {
             c.finish()
             // Nothing is left to do, and giving back the memory would only take time.
