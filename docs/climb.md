@@ -67,21 +67,16 @@ What ran before counts as well. A program of 13 MB leaves the caches cold, and `
 
 ## What comes next
 
-The lost rows are in [all numbers](numbers.md). In the order of the distance and of how often people meet them:
+The rows that aren't won are in [all numbers](numbers.md). Three reasons are left:
 
-- **`sort` of large files** on every processor. uutils does that, and is as fast now.
-- **`cat` into a file** on the same disk is a little behind, though every program asks the kernel to copy.
-- **The start**, for `dirname`, `md5sum` and `tail` on small files.
-
-The five rows that only pass on a large file stay lost, see `splice` above, and so do `timeout true` and `nice true`, where toybox starts no program.
+- **`cat` and `tail` of a large file into a pipe** stay behind uutils, see `splice` above. Three threads that prepare large pages come closest without it, and would only catch up with a reader that is itself the limit.
+- **`timeout true` and `nice true`** stay behind toybox, which starts no program.
+- **A new large file** from `cp`, `tee` or `>` takes the kernel the same time for everyone.
 
 ## What limits the rest
 
-- **Starting.** sbase starts as fast, and its `cat` of a small file is 3 microseconds of 100 ahead: it makes two calls to the system less. bcore asks whether the standard descriptors are open and what kind of file it writes to.
-- **`tr a-z A-Z`** needs little more than the 30 ms it takes to read 201 MB.
+- **Starting.** Of the 0.125 milliseconds that `true` takes, about 0.1 are the kernel starting any program at all. What is left is six to eight page faults and seven calls to the system.
+- **`tr a-z A-Z`** needs little more than the time it takes to read the file.
 - **`sort -V`** of large files is a little slower than GNU's.
-
-- **`cat`, `head -c -5`, `tail -n +100` of a large file** only copy, so they are as fast as the memory.
 - **`wc -m` with characters past ASCII** checks that they are sound, as GNU does. uutils is a tenth to a fifth faster there.
-- **Checksums** and `b2sum` of large files go to the original.
-
+- **Checksums from a pipe** aren't read ahead.

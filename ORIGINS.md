@@ -48,11 +48,20 @@ By accident it was shown the titles of two commits from the private repository w
 | `copy_span`, `copy_plain`, `copy_columns`, `ByteMap`, `split_lines` | its own design |
 | `sort_text` | Sinha, Zobel and Ring, *Cache-efficient string sorting using copying*, ACM Journal of Experimental Algorithmics 11 (2007), and Bingmann and Sanders, *Parallel String Sample Sort*, ESA 2013 |
 | `sort_by_pre` | Knuth, *The Art of Computer Programming* 3, Algorithm 5.2.5R, with counted places instead of linked lists |
-| `start.c` | the x86-64 psABI, Intel's and AMD's manuals for `cpuid` and `xgetbv`, and Linux's numbers for system calls |
+| `start.c` | the x86-64 psABI, and Linux's numbers for system calls |
 
 It knew the papers, Knuth, the psABI and the processor manuals from before and didn't open them for this.
 
-**What the joiner added or changed** after reading all of the above: how `ctx` words lost output, `write_on` in `sys`, the checks of the language and the lookup of names in `main`, the two questions to the processor and the mark by which it knows itself in `start.c`, after reading how bproc (MIT, by the same owner) does it in its `start.c` and `main`, the copy from file to file in `cat`, the inner loop of `copy_numbered` in `fast`, reading plain text in `wc`, steps in `seq`, the reason `nl` gives for lost output, how `sort` finds its keys when it merges and which files it keeps, and small changes elsewhere. All of `memory.c` is its own as well: copying in overlapping blocks is a common technique, and it follows no particular source.
+**What the joiner added or changed** after reading all of the above: how `ctx` words lost output, `write_on` in `sys`, the checks of the language and the lookup of names in `main`, the mark by which it knows itself in `start.c`, after reading how bproc (MIT, by the same owner) does it in its `start.c` and `main`, the copy from file to file in `cat`, the inner loop of `copy_numbered` in `fast`, reading plain text in `wc`, steps in `seq`, the reason `nl` gives for lost output, how `sort` finds its keys when it merges and which files it keeps, and small changes elsewhere. All of `memory.c` is its own as well: copying in overlapping blocks is a common technique, and it follows no particular source.
+
+**`pass.c`, `sum.c`, the present start in `start.c`, and the other changes for speed of 24 December 2026** are by one more agent, whose job was speed. It read this repository and none of the other programs' source. It ran them and watched them with `strace`.
+
+| Piece | What it follows |
+|---|---|
+| `pass.c`, and reading ahead in `sum.c` | Linux's manual pages, and measurements |
+| MD5 in `sum.c` | RFC 1321. That the two halves of its second function can be added one after the other is a known trick, which it knew from before |
+| SHA-512 in `sum.c` | FIPS 180-4. The constants were computed and compared. Working out the schedules of two blocks side by side is a published technique, which it knew from before. Dividing a round between integer and vector units came out of measurements |
+| trying instructions in `start.c`, `order.txt` | measurements, and traces of the program itself |
 
 ## Not part of the program
 

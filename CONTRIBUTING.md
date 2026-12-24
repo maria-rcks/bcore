@@ -20,7 +20,10 @@ An answer has to be the original's, byte for byte: output, messages, exit status
 | `fast` | engines that work on large blocks |
 | `sys` | the calls to the C library |
 | `memory.c` | copying, and large blocks of memory, in place of the C library's |
-| `start.c` | runs first and asks whether the processor can run the rest |
+| `pass.c` | large files on their way to a pipe or to `/dev/null` |
+| `sum.c` | checksums of large files: reading ahead, MD5 and SHA-512 |
+| `order.txt` | the order of functions and variables in the program. Only speed depends on it |
+| `start.c` | runs first: sets the variables, and tries whether the processor can run the rest |
 
 All files share one namespace, so names of your own begin with the tool's: `head_lines`, `cut_fields`. Error texts come from `reason`, because musl's differ from glibc's.
 
