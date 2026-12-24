@@ -34,11 +34,10 @@ static long start_call4(long number, long a, long b, long c, long d) {
 
 /* What a signal handler needs: where the kernel left the words, and what was set for the signal before. */
 struct start_action { void *call; word flags; void *back; word mask; };
-static struct { word *stack; struct start_action had; word blocked; } start_kept;
+static struct { word *stack; struct start_action had; } start_kept;
 
 static void start_restore(void) {
     start_call4(13, 4, (long)&start_kept.had, 0, 8); /* rt_sigaction, SIGILL */
-    if (start_kept.blocked & 1 << 3) start_call4(14, 2, (long)&start_kept.blocked, 0, 8); /* rt_sigprocmask, SIG_SETMASK */
 }
 
 __attribute__((noreturn)) static void start_give_up(word *stack);
@@ -54,10 +53,13 @@ __attribute__((noreturn)) static void start_unknown(int signal) {
  * the processor by CPUID goes to the host on a virtual machine and takes longer than all else before `main`, so this
  * runs one instruction of each kind. What isn't there raises SIGILL. */
 static int start_able(word *stack) {
-    const word ill = 1 << 3;
+    word blocked = 0;
     const struct start_action mine = {(void *)start_unknown, 0x44000000, (void *)start_unknown, 0}; /* SA_NODEFER, SA_RESTORER */
     start_kept.stack = stack;
-    start_call4(14, 1, (long)&ill, (long)&start_kept.blocked, 8); /* rt_sigprocmask, SIG_UNBLOCK */
+    /* Whoever has blocked the signal gets the original without a trial: it couldn't be caught, and one that waits already
+     * has to stay where it is. */
+    start_call4(14, 0, 0, (long)&blocked, 8); /* rt_sigprocmask, only asks */
+    if (blocked & 1 << 3) start_give_up(stack);
     if (start_call4(13, 4, (long)&mine, (long)&start_kept.had, 8)) return 0;
     word a, zeros;
     /* SSSE3, AVX2 and FMA with the wide registers, F16C, SSE4.2, POPCNT, MOVBE, BMI1, BMI2 */
@@ -183,14 +185,20 @@ __attribute__((noreturn)) static void start_give_up(word *stack) {
  * has one file less to map and no page to copy, only an empty one to give. Without that step `size` is 0. */
 __attribute__((used, section(".rodata.start_image"), aligned(8))) static const volatile struct { char mark[24]; word *at, size, words[256]; } start_image = {"bcore variables go here"};
 
-/* When the system refuses memory. As long as nothing was printed, and standard input can be put back to where it was, the
- * original does the call instead, with the words it was started with. */
+/* When the system refuses memory and there is no other. As long as nothing was printed, and standard input can be put
+ * back to where it was, the original does the call instead, with the words it was started with. Otherwise the program ends
+ * as the original would, for Blood can't be told that there is none. */
 static int refused_firm;
 static long refused_at = -1;
 void memory_firm(void) { refused_firm = 1; }
 void memory_back(long at) { refused_at = at; }
-void memory_refused(void) {
-    if (refused_firm) return;
+__attribute__((noreturn)) void memory_refused(void) {
+    if (refused_firm) {
+        char **words = (char **)(start_kept.stack + 1);
+        const char *name = start_kept.stack[0] ? start_last(*words) : "bcore";
+        if (start_program(name) && words[1]) name = start_last(words[1]);
+        start_end(name, ": memory exhausted", "", start_same(name, "sort", 5) ? 2 : 1);
+    }
     refused_firm = 1;
     if (refused_at >= 0) start_call(8, 0, refused_at, 0); /* lseek, SEEK_SET */
     start_give_up(start_kept.stack);

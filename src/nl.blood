@@ -136,7 +136,15 @@ priv fn nl_file(mut c: Ctx, mut s: Nl, fd: i32, mut buf: std.bytes.Bytes, mut ou
 /// Prints whole lines. Only the last one of a file may lack its end, and gets one.
 priv fn nl_block(mut c: Ctx, mut s: Nl, d: [u8], mut out: std.bytes.Bytes) needs { Sys, std.os.Libc } {
     let most = d.len() + (std.bytes.count_byte(d, '\n') + 1) * (s.pad.len() + 24) + 64
-    if out.len() < most { out = std.bytes.Bytes.zeroed(most) }
+    if out.len() < most {
+        // Without room for all of it, one half after the other, as far as there are lines to part.
+        if most > 65536 && Sys.sys_memory_there(most) == 0 && std.bytes.rfind_byte(d[..d.len() / 2], '\n') is .Some(k) {
+            nl_block(mut c, mut s, d[..k + 1], mut out)
+            nl_block(mut c, mut s, d[k + 1..], mut out)
+            return
+        }
+        out = std.bytes.Bytes.zeroed(most)
+    }
     let size = out.len()
     let stuck = false
     let n = nl_lines(mut s, d, mut out.slice_mut(0, size), mut stuck)

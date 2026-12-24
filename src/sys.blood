@@ -107,6 +107,8 @@ pub shareable extern service Sys {
     /// has to go back to if somebody does.
     fn sys_memory_firm() = "memory_firm";
     fn sys_memory_back(at: i64) = "memory_back";
+    /// Ours, in `memory.c`: whether a block of this size can be had. If so, the next large one is it.
+    fn sys_memory_there(size: u64) -> i32 = "memory_there";
     /// Ours, in `memory.c`: from now on large blocks get all of their memory at once, by several threads.
     @target(os: "linux") fn sys_memory_ahead() = "memory_ahead";
     /// The processor's own clock, and BLAKE2b without its vector units.

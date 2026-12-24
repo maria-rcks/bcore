@@ -19,7 +19,7 @@ An answer has to be the original's, byte for byte: output, messages, exit status
 | `reader` | whole lines from a file or pipe |
 | `fast` | engines that work on large blocks |
 | `sys` | the calls to the C library |
-| `memory.c` | copying, and large blocks of memory, in place of the C library's |
+| `memory.c` | copying, and large blocks of memory, in place of the C library's. Blood ends a program that is refused memory, so whatever can do with less asks `sys_memory_there` first, and a large block that is refused comes out of the program's own room |
 | `pass.c` | large files on their way to a pipe or to `/dev/null` |
 | `many.c` | several threads that read a large file into new memory, and how much memory is left |
 | `sum.c` | checksums of large files: reading ahead, MD5 and SHA-512 |

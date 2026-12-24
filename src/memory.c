@@ -137,18 +137,43 @@ static word step_of(word n, word *size) {
 /* Whether large blocks are wanted whole and at once. */
 static int ahead;
 void many_need(void *at, word size);
-void memory_refused(void); /* in start.c; comes back only if the original can't take over */
+__attribute__((noreturn)) void memory_refused(void); /* in start.c */
 void memory_ahead(void) { ahead = 1; }
 
 /* Pages of 2 MB for a very large block, where the system leaves that to the program: the first use of every page
  * costs a trap, and 4 KB pages make 500 times as many. */
-static void *large(word n) {
+static byte *spare;
+static word spare_size;
+
+/* Whether a block of `n` bytes can be had. If so it is kept for the next large one. For whatever can also do with less:
+ * Blood ends the program when it asks for memory and gets none. */
+int memory_there(word n) {
+    word all = (n + 8192 + 4095) & ~4095ul;
+    byte *p = mmap(0, all, 3, 0x22, -1, 0);
+    if (p == (void *)-1) return 0;
+    if (spare) munmap(spare, spare_size);
+    spare = p;
+    spare_size = all;
+    return 1;
+}
+
+static void *large(word n, int *fresh) {
     if (n > ~0ul >> 1) return 0;
     word all = (n + 64 + 4095) & ~4095ul;
-    byte *p = mmap(0, all, 3, 0x22, -1, 0);
+    byte *p = spare;
+    if (p && all <= spare_size) {
+        all = spare_size;
+        spare = 0;
+    } else p = mmap(0, all, 3, 0x22, -1, 0);
     if (p == (void *)-1) {
-        memory_refused();
-        return 0;
+        /* What the program has already may still do. Such a block has no pages of its own and is never given back. */
+        n = (n + 15) & ~15ul;
+        if ((word)(room_end - room_at) < n + 4096) memory_refused();
+        struct head *h = (struct head *)(room_end -= n + 16);
+        if ((byte *)h < room_used) *fresh = 0;
+        h->size = n;
+        h->pages = 0;
+        return h + 1;
     }
     if (all >= HUGE) {
         madvise(p, all, 14);
@@ -163,7 +188,7 @@ static void *large(word n) {
 /* `fresh` says whether the block holds nothing but zeros. */
 static void *take(word n, int *fresh) {
     *fresh = 1;
-    if (n > LARGE) return large(n);
+    if (n > LARGE) return large(n, fresh);
     word size, k = step_of(n, &size);
     if (idle[k]) {
         struct idle *b = idle[k];
@@ -173,10 +198,7 @@ static void *take(word n, int *fresh) {
     }
     if ((word)(room_end - room_at) < size + 16) {
         byte *more = mmap(0, 4 * ROOM, 3, 0x22, -1, 0);
-        if (more == (void *)-1) {
-            memory_refused();
-            return 0;
-        }
+        if (more == (void *)-1) memory_refused();
         room_at = more;
         room_end = more + 4 * ROOM;
     }
@@ -235,7 +257,7 @@ void free(void *p) {
     if (!p) return;
     struct head *h = (struct head *)p - 1;
     if (h->size > LARGE) {
-        munmap(h->pages, h->size + 64);
+        if (h->pages) munmap(h->pages, h->size + 64);
         return;
     }
     word size, k = step_of(h->size, &size);
@@ -246,15 +268,12 @@ void free(void *p) {
 void *realloc(void *p, word n) {
     if (!p) return malloc(n);
     struct head *h = (struct head *)p - 1;
-    if (h->size > LARGE && n > LARGE) {
+    if (h->size > LARGE && n > LARGE && h->pages) {
         if (n > ~0ul >> 1) return 0;
         word all = (n + 64 + 4095) & ~4095ul;
         if (all == h->size + 64) return p;
         byte *q = mremap(h->pages, h->size + 64, all, 1);
-        if (q == (void *)-1) {
-            memory_refused();
-            return 0;
-        }
+        if (q == (void *)-1) memory_refused();
         if (all >= HUGE) madvise(q, all, 14);
         h = (struct head *)(q + 48);
         h->size = all - 64;

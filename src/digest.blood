@@ -277,7 +277,7 @@ priv const SUM_AHEAD: u64 = 2097152
 
 /// Whether there is another block, which `SumFeed.block` then has.
 priv fn SumFeed.next(mut f: SumFeed, mut buf: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } fails { std.os.Errno } {
-    if std.os.linux() && f.turn == 0 && f.size == SUM_CHUNK && file_info(f.fd) is .Some(i) && i.regular() && i.size > SUM_SMALL {
+    if std.os.linux() && f.turn == 0 && f.size == SUM_CHUNK && file_info(f.fd) is .Some(i) && i.regular() && i.size > SUM_SMALL && Sys.sys_memory_there(SUM_AHEAD * 2) != 0 {
         buf = std.bytes.Bytes.zeroed(SUM_AHEAD * 2)
         f.ahead = Sys.sys_ahead_start(f.fd, mut buf.slice_mut(0, SUM_AHEAD * 2), SUM_AHEAD) != 0
     }
