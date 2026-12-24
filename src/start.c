@@ -25,31 +25,50 @@ static long start_call(long number, long a, long b, long c) {
     return result;
 }
 
-static void start_cpuid(unsigned leaf, unsigned *a, unsigned *b, unsigned *c) {
-    unsigned d;
-    __asm__ volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(d) : "a"(leaf), "c"(0));
+static long start_call4(long number, long a, long b, long c, long d) {
+    long result;
+    register long fourth __asm__("r10") = d;
+    __asm__ volatile("syscall" : "=a"(result) : "a"(number), "D"(a), "S"(b), "d"(c), "r"(fourth) : "rcx", "r11", "memory");
+    return result;
 }
 
-/* Whether the processor has all of x86-64-v3, as the psABI lists it, and the system saves the wide registers. On a
- * virtual machine every question goes to the host and takes up to a microsecond, so there are only two. */
-static int start_able(void) {
-    unsigned a, b, c;
-    /* SSE3, SSSE3, FMA, CMPXCHG16B, SSE4.1, SSE4.2, MOVBE, POPCNT, XSAVE, OSXSAVE, AVX, F16C */
-    const unsigned one = 1u << 0 | 1u << 9 | 1u << 12 | 1u << 13 | 1u << 19 | 1u << 20 | 1u << 22 | 1u << 23 | 1u << 26 | 1u << 27 | 1u << 28 | 1u << 29;
-    start_cpuid(1, &a, &b, &c);
-    if ((c & one) != one) return 0;
-    /* The low and the high halves of the wide registers. */
-    unsigned low, high;
-    __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
-    if ((low & 6) != 6) return 0;
-    /* BMI1, AVX2, BMI2. With XSAVE there are leaves up to 13, so this one exists. */
-    const unsigned seven = 1u << 3 | 1u << 5 | 1u << 8;
-    start_cpuid(7, &a, &b, &c);
-    if ((b & seven) != seven) return 0;
+/* What a signal handler needs: where the kernel left the words, and what was set for the signal before. */
+struct start_action { void *call; word flags; void *back; word mask; };
+static struct { word *stack; struct start_action had; word blocked; } start_kept;
+
+static void start_restore(void) {
+    start_call4(13, 4, (long)&start_kept.had, 0, 8); /* rt_sigaction, SIGILL */
+    if (start_kept.blocked & 1 << 3) start_call4(14, 2, (long)&start_kept.blocked, 0, 8); /* rt_sigprocmask, SIG_SETMASK */
+}
+
+__attribute__((noreturn)) static void start_give_up(word *stack);
+
+/* The processor doesn't know one of the instructions below. */
+__attribute__((noreturn)) static void start_unknown(int signal) {
+    (void)signal;
+    start_restore();
+    start_give_up(start_kept.stack);
+}
+
+/* Whether the processor has all of x86-64-v3, as the psABI lists it, and the system saves the wide registers. Asking
+ * the processor by CPUID goes to the host on a virtual machine and takes longer than all else before `main`, so this
+ * runs one instruction of each kind. What isn't there raises SIGILL. */
+static int start_able(word *stack) {
+    const word ill = 1 << 3;
+    const struct start_action mine = {(void *)start_unknown, 0x44000000, (void *)start_unknown, 0}; /* SA_NODEFER, SA_RESTORER */
+    start_kept.stack = stack;
+    start_call4(14, 1, (long)&ill, (long)&start_kept.blocked, 8); /* rt_sigprocmask, SIG_UNBLOCK */
+    if (start_call4(13, 4, (long)&mine, (long)&start_kept.had, 8)) return 0;
+    word a, zeros;
+    /* SSSE3, AVX2 and FMA with the wide registers, F16C, SSE4.2, POPCNT, MOVBE, BMI1, BMI2 */
+    __asm__ volatile(
+        "pshufb %%xmm0, %%xmm0\n vpxor %%ymm0, %%ymm0, %%ymm0\n vpaddd %%ymm0, %%ymm0, %%ymm0\n vfmadd231ps %%ymm0, %%ymm0, %%ymm0\n vcvtph2ps %%xmm0, %%ymm0\n"
+        " vpcmpgtq %%xmm0, %%xmm0, %%xmm0\n popcntq %1, %0\n movbeq (%2), %0\n andnq %0, %0, %0\n shlxq %0, %0, %0\n rorxq $1, %0, %0\n vzeroupper\n"
+        : "=&r"(a) : "r"(1ul), "r"(stack) : "cc", "memory");
     /* LZCNT. Without it the same bytes are BSR, which counts from the other end. LAHF needs no question, for only
      * the first 64-bit processors were without it. */
-    word zeros;
     __asm__ volatile("lzcntq %1, %0" : "=r"(zeros) : "r"(1ul) : "cc");
+    start_restore();
     return zeros == 63;
 }
 
@@ -151,12 +170,15 @@ __attribute__((noreturn)) static void start_original(char **words, char **vars, 
     start_end("bcore: cannot start the original ", name, barred == 1 ? ": only bcore itself is there" : barred == 2 ? ": only another Blood tool is there" : barred ? ": what is there can't be read" : "", 127);
 }
 
-__attribute__((used)) static void start_check(word *stack) {
-    if (start_able()) return;
+__attribute__((noreturn)) static void start_give_up(word *stack) {
     char **words = (char **)(stack + 1), **vars = words + stack[0] + 1;
     word *pairs = (word *)vars;
     while (*pairs) pairs++;
     const char *started = 0;
     for (pairs++; pairs[0]; pairs += 2) if (pairs[0] == 31) started = (const char *)pairs[1]; /* AT_EXECFN */
     start_original(words, vars, started);
+}
+
+__attribute__((used)) static void start_check(word *stack) {
+    if (!start_able(stack)) start_give_up(stack);
 }

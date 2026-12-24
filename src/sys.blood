@@ -83,6 +83,9 @@ pub shareable extern service Sys {
     fn sys_strlen(at: u64) -> u64 = "strlen";
     /// Ours, in `start.c`: why a file must not be started as the original, or 0.
     fn sys_barred(@ptr path: [u8]) -> i32 = "start_barred";
+    /// Ours, in `pass.c`: passes at most `max` bytes of a file on and answers how many went out.
+    @target(os: "linux") fn sys_pass_direct(fd: i32, max: i64) -> i64 = "pass_direct";
+    @target(os: "linux") fn sys_pass_pipe(fd: i32, max: i64) -> i64 = "pass_pipe";
     fn sys_ftruncate(fd: i32, size: i64) -> i32 = "ftruncate";
     fn sys_getenv(@ptr name: [u8]) -> u64 = "getenv";
     fn sys_poll_back(@ptr mut fds: [u64], n: u64, wait: i32) -> i32 = "poll";
@@ -201,12 +204,15 @@ pub fn seek(fd: i32, off: i64, whence: i32) -> Option<u64> needs { Sys, std.os.L
     try { .Some(Sys.sys_lseek(fd, off, whence)?.to_u64()) } catch { std.os.Errno { .. } => .None }
 }
 
-/// What is known of a file. `block` is the size to read and write in, and `full` says that it has no holes.
+/// What is known of a file. `block` is the size to read and write in, `full` says that it has no holes, and
+/// `memory` that it is one of the kernel's memory devices, such as `/dev/null`.
 @derive(Copy)
-pub struct Info { mode: u32, size: u64, block: u64, dev: u64, ino: u64, full: bool }
+pub struct Info { mode: u32, size: u64, block: u64, dev: u64, ino: u64, full: bool, memory: bool }
 
 /// Whether it is a regular file.
 pub fn Info.regular(i: Info) -> bool { i.mode & 0xf000 == 0x8000 }
+
+pub fn Info.pipe(i: Info) -> bool { i.mode & 0xf000 == 0x1000 }
 
 /// Of an open file.
 pub fn file_info(fd: i32) -> Option<Info> needs { Sys, std.os.Libc } {
@@ -233,5 +239,7 @@ pub fn info_of(st: std.sys.CStat) -> Info {
         ino: w[1].to_u64()
         // Counted in 512 bytes whatever `block` is.
         full: blocks >= size / 512
+        // Character devices with the major number 1.
+        memory: std.os.linux() && mode & 0xf000 == 0x2000 && w[5] >> 8 == 1
     }
 }

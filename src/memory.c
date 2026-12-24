@@ -113,8 +113,8 @@ int munmap(void *at, word n);
 int madvise(void *at, word n, int advice);
 void *memset(void *to, int value, word n);
 
-/* The room is an object of its own, so that the linker can put it last. The alignment is for the page on which the
- * program's variables begin. */
+/* The room is an object of its own, so that the linker can put it where build.sh wants it. The alignment is for the
+ * page on which the program's variables begin. */
 extern byte room[ROOM];
 byte *room_at __attribute__((aligned(4096))) = room;
 static byte *room_end = room + ROOM;

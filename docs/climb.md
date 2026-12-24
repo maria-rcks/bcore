@@ -41,6 +41,9 @@ Two runs of the same build differ by 1 to 3 in 100, `tee` and `cp` by up to 20, 
 | `cat -n t` | 74 | 59 | keeps the last digit apart, because reading 32 bytes of which one was just written makes the processor wait, and looks at 64 bytes at a time, so that most lines take the same path |
 | starting, `true` and `cat` of 200 short lines | 0.112, 0.133 | 0.101, 0.103 | three things. Small blocks come from room in the program itself: the C library's needed seven calls to the system. The runtime's memory for each thread became plain memory, as there is one thread. And the code every call runs lies together at the front, with the variables and the room on neighbouring pages, which took the page faults of `cat` from 19 to 11 |
 | the same | | 0.001 less | two questions to the processor instead of four, for on a virtual machine each one goes to the host |
+| `cat t`, `head -c -5 t`, `tail -n +100 t` to `/dev/null`, large | 27.4, 25.4, 26.3 | 8.2, 7.0, 7.6 | `sendfile` where the output is one of the kernel's memory devices, which are done with the bytes when the call returns |
+| `cat t`, `tail -n +100 t`, large, into a pipe | 88, 90 | 54, 56 | the file is read into new pages of 2 MB, and `vmsplice` gives those pages to the pipe, which grows to 1 MB. No page is used twice, because a reader may have passed it on into another pipe. Without large pages it would be slower than a copy, so then it copies |
+| every small call | | 0.007 to 0.038 less | the instructions of x86-64-v3 are tried, not asked for: `cpuid` goes to the host on a virtual machine and took 0.0016 each time. Code lies in the order that a trace of small calls gave, not by file, in one segment with the constants. What every call writes to shares pages. `cat` prints from the buffer it read into, and `md5sum` no longer maps a second one |
 
 ## Measuring
 

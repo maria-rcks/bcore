@@ -40,6 +40,7 @@ pub fn cat(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let plain = !(s.number || s.squeeze || s.ends || s.tabs || s.marks)
     if p.rest.len() == 0 { p.rest.push(own(b"-")) }
     let target = file_info(1)
+    let out_is = target
     let block = block_for(target)
     if target is .Some(t) && !t.regular() { target = .None }
     let most: u64 = 65536
@@ -58,13 +59,21 @@ pub fn cat(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
                     try {
                         if plain {
                             if target is .Some(_) && cat_copied(mut c, fd)? { c.close(fd); continue }
+                            // A pipe pays off only once a file turns out to be large.
+                            let tried = false
+                            if out_is is .Some(o) && o.memory {
+                                tried = true
+                                if c.pass_file(fd, out_is, std.u64.MAX) > 0 { c.close(fd); continue }
+                            }
                             while true {
                                 // A small file is done with a small buffer.
                                 let got = fill(mut buf, fd, most)?
                                 if got == 0 { break }
-                                if got == most { most = block }
-                                c.put(buf)
-                                c.flush()
+                                c.put_now(buf)
+                                if got == most {
+                                    most = block
+                                    if !tried { tried = true; let _ = c.pass_file(fd, out_is, std.u64.MAX) }
+                                }
                             }
                         } else {
                             while fill(mut buf, fd, 65536)? > 0 { cat_block(mut c, mut s, buf, mut out); c.flush() }

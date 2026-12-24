@@ -16,6 +16,9 @@ priv const COPY_BLOCK: u64 = 262144
 /// The same where the output is a pipe, which holds no more than this. The reader gets to work sooner.
 priv const PIPE_BLOCK: u64 = 65536
 
+/// A file has to be this large for a pipe to get new memory instead of copies.
+priv const PASS_LEAST: u64 = 2097152
+
 pub struct Ctx {
     /// The command line, the name first.
     words: Vec<std.bytes.Bytes>
@@ -253,7 +256,29 @@ pub fn Ctx.die(mut c: Ctx, text: [u8], code: i32) needs { Sys, std.os.Libc } {
 }
 
 /// How much to read at once for an output that only passes on.
-pub fn block_for(out: Option<Info>) -> u64 { if out is .Some(i) && i.mode & 0xf000 == 0x1000 { PIPE_BLOCK } else { COPY_BLOCK } }
+pub fn block_for(out: Option<Info>) -> u64 { if out is .Some(i) && i.pipe() { PIPE_BLOCK } else { COPY_BLOCK } }
+
+/// Prints `data` at once, for a tool with nothing waiting that notices a failure at once.
+pub fn Ctx.put_now(mut c: Ctx, data: [u8]) needs { Sys, std.os.Libc } {
+    let taken: u64 = 0
+    let code = ctx_write(mut c, data, mut taken)
+    if code != 0 { ctx_lose(mut c, code) }
+}
+
+/// Lets the kernel pass on as much of the file `fd` as it can, at most `max` bytes, where the output `out` allows it.
+/// Answers how much that was. What is left, and any error, is for the caller to meet by reading and writing.
+pub fn Ctx.pass_file(mut c: Ctx, fd: i32, out: Option<Info>, max: u64) -> u64 needs { Sys, std.os.Libc } {
+    // Where standard input ends up after an error shows, so it is read as the original reads it.
+    if !std.os.linux() || fd == 0 || c.out.len() > 0 { return 0 }
+    let .Some(o) = out else { return 0 }
+    if !o.memory && !o.pipe() { return 0 }
+    let .Some(i) = file_info(fd) else { return 0 }
+    if !i.regular() || o.pipe() && i.size < PASS_LEAST { return 0 }
+    let most: i64 = if max > 1 << 62 { 1 << 62 } else { max.to_i64() }
+    let n = (if o.memory { Sys.sys_pass_direct(fd, most) } else { Sys.sys_pass_pipe(fd, most) }).to_u64()
+    if n > 0 { c.wrote = true; c.given += n }
+    n
+}
 
 /// Prints what is left in `fd`, at most `max` bytes, as it comes in. It never reads more than that.
 pub fn Ctx.copy_rest(mut c: Ctx, fd: i32, max: u64, mut buf: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {
@@ -264,10 +289,17 @@ pub fn Ctx.copy_rest(mut c: Ctx, fd: i32, max: u64, mut buf: std.bytes.Bytes) ne
         let got = fill(mut buf, fd, if left < most { left } else { most })?
         if got == 0 { return }
         // Asking what the output is pays only for a file that is large.
-        if first && got == PIPE_BLOCK { most = block_for(file_info(1)) }
+        let large = first && got == PIPE_BLOCK
         first = false
         c.put_block(buf)
         left -= got
+        if large {
+            let out = file_info(1)
+            most = block_for(out)
+            let n = c.pass_file(fd, out, left)
+            if n > 0 { ctx_hold(mut c, n) }
+            left -= n
+        }
         if left > 0 { c.tick(fd) }
     }
 }

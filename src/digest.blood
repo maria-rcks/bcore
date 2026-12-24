@@ -309,7 +309,12 @@ priv fn sum_of(kind: Sum, fd: i32, mut buf: std.bytes.Bytes, mut sum: std.bytes.
 /// Replaces what `buf` holds with everything `fd` still has.
 priv fn sum_slurp(fd: i32, mut buf: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {
     buf.clear()
-    while fill_more(mut buf, fd, SUM_CHUNK)? > 0 {}
+    // Room that is there already will do. A small file then needs no second block.
+    let ask = SUM_CHUNK
+    while fill_more(mut buf, fd, ask)? > 0 {
+        let room = buf.cap() - buf.len()
+        ask = if room >= 4096 && room < SUM_CHUNK { room } else { SUM_CHUNK }
+    }
 }
 
 /// `-c`: prints the results when all lines are plain and match. Otherwise nothing was printed, what
