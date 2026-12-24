@@ -1,0 +1,579 @@
+/// `expr`: one expression from the command line. It reads nothing and prints at the very end, so whatever isn't certain
+/// on the way there, such as a number past 64 bits or a rare pattern, still goes to the original.
+namespace bcore
+
+/// Why there is no value: the original has to find it, or a message says it.
+priv enum ExprStop { Original, Say { text: std.bytes.Bytes } }
+
+/// A value is a number that was worked out, or a text, which may look like one.
+priv struct ExprValue { text: std.bytes.Bytes, number: Option<i64> = .None }
+
+priv struct ExprState {
+    words: Vec<std.bytes.Bytes>
+    at: u64
+    /// Whether characters can have several bytes. `None` where only the original knows the locale. Then all words are
+    /// ASCII, and nothing may depend on the order of letters.
+    utf8: Option<bool>
+    deep: u64 = 0
+}
+
+/// More brackets or prefixes inside each other than this are the original's.
+priv const EXPR_DEEP: u64 = 200
+/// Numbers up to `EXPR_FAR` can be added without leaving 64 bits, and a product may get as large as `EXPR_MOST`.
+priv const EXPR_FAR: i64 = 4_000_000_000_000_000_000
+priv const EXPR_MOST: i64 = 9_000_000_000_000_000_000
+
+pub fn expr(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if c.words.len() < 2 { return false }
+    // `--help` and `--version`, also shortened, count only alone.
+    if c.words.len() == 2 {
+        let w: [u8] = c.words[1]
+        if w.len() > 2 && (std.bytes.starts_with(b"--help", w) || std.bytes.starts_with(b"--version", w)) { return false }
+    }
+    let e = ExprState { words: c.words.clone(), at: if std.bytes.eq(c.words[1], b"--") { 2 } else { 1 }, utf8: utf8_locale() }
+    if e.at == e.words.len() { return false }
+    c.werr_status = 3
+    try {
+        let v = expr_or(mut e, true)?
+        if e.at < e.words.len() { fail expr_named(e, "syntax error: unexpected argument ", e.at) }
+        c.status = if expr_null(v) { 1 } else { 0 }
+        if v.number is .Some(n) { c.out.push_i64(n) } else { c.out.push_bytes(v.text) }
+        c.out.push_byte('\n')
+        true
+    } catch {
+        ExprStop.Original => false
+        ExprStop.Say { text } => {
+            c.complain(text, 0)
+            c.status = 2
+            true
+        }
+    }
+}
+
+priv fn expr_say(text: str) -> ExprStop { ExprStop.Say { text: own(text) } }
+
+/// A message that ends in one of the words, in quotes.
+priv fn expr_named(e: ExprState, text: str, at: u64) -> ExprStop {
+    if launch_quoted(e.words[at], e.utf8 ?? true) is .Some(q) {
+        let m = own(text)
+        m.push_bytes(q)
+        return ExprStop.Say { text: move m }
+    }
+    ExprStop.Original
+}
+
+priv fn expr_text(text: [u8]) -> ExprValue { ExprValue { text: own(text) } }
+priv fn expr_number(n: i64) -> ExprValue { ExprValue { text: std.bytes.Bytes.new(), number: .Some(n) } }
+
+/// The value as text, for what looks at characters.
+priv fn expr_shown(v: ExprValue) -> std.bytes.Bytes {
+    if v.number is .Some(n) {
+        let b = std.bytes.Bytes.new()
+        b.push_i64(n)
+        return b
+    }
+    v.text.clone()
+}
+
+/// Whether a text is a number: digits, perhaps behind one `-`.
+priv fn expr_digits(t: [u8]) -> bool {
+    let i: u64 = if t.len() > 0 && t[0] == '-' { 1 } else { 0 }
+    if i == t.len() { return false }
+    while i < t.len() {
+        if t[i] < '0' || t[i] > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+/// Nothing, or zero in any spelling.
+priv fn expr_null(v: ExprValue) -> bool {
+    if v.number is .Some(n) { return n == 0 }
+    let t: [u8] = v.text
+    if t.len() == 0 { return true }
+    if !expr_digits(t) { return false }
+    for b in t { if b != '0' && b != '-' { return false } }
+    true
+}
+
+/// The number a value stands for, or `None` for a text that is none.
+priv fn expr_value(v: ExprValue) -> Option<i64> fails { ExprStop } {
+    if v.number is .Some(n) { return .Some(n) }
+    let t: [u8] = v.text
+    if !expr_digits(t) { return .None }
+    let minus = t[0] == '-'
+    let i: u64 = if minus { 1 } else { 0 }
+    while i + 1 < t.len() && t[i] == '0' { i += 1 }
+    if t.len() - i > 18 { fail ExprStop.Original }
+    let n: i64 = 0
+    while i < t.len() {
+        n = n * 10 + (t[i] - '0').to_i64()
+        i += 1
+    }
+    .Some(if minus { 0 - n } else { n })
+}
+
+/// Passes one of `names` if it comes next, and answers which.
+priv fn expr_next(mut e: ExprState, names: [str]) -> Option<u64> {
+    if e.at >= e.words.len() { return .None }
+    for i in 0..names.len() {
+        if std.bytes.eq(e.words[e.at], names[i]) {
+            e.at += 1
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `|`. Where `live` is false the value isn't needed, and only mistakes in the grammar count.
+priv fn expr_or(mut e: ExprState, live: bool) -> ExprValue fails { ExprStop } {
+    let a = expr_and(mut e, live)?
+    while expr_next(mut e, ["|"]) is .Some(_) {
+        let need = expr_null(a)
+        let b = expr_and(mut e, live && need)?
+        if need { a = if expr_null(b) { expr_number(0) } else { b } }
+    }
+    a
+}
+
+priv fn expr_and(mut e: ExprState, live: bool) -> ExprValue fails { ExprStop } {
+    let a = expr_compare(mut e, live)?
+    while expr_next(mut e, ["&"]) is .Some(_) {
+        let need = !expr_null(a)
+        let b = expr_compare(mut e, live && need)?
+        if !need || expr_null(b) { a = expr_number(0) }
+    }
+    a
+}
+
+priv fn expr_compare(mut e: ExprState, live: bool) -> ExprValue fails { ExprStop } {
+    let a = expr_sum(mut e, live)?
+    while expr_next(mut e, ["<", "<=", "=", "==", "!=", ">=", ">"]) is .Some(how) {
+        let b = expr_sum(mut e, live)?
+        if !live { a = expr_number(0); continue }
+        let x = expr_shown(a)
+        let y = expr_shown(b)
+        let order: Ordering = .Equal
+        if expr_digits(x) && expr_digits(y) {
+            let m = expr_value(a)? ?? 0
+            let n = expr_value(b)? ?? 0
+            order = if m < n { .Less } else if m > n { .Greater } else { .Equal }
+        } else {
+            order = std.bytes.cmp(x, y)
+            // Another locale may put them the other way round, but never calls two printable texts the same.
+            if e.utf8 is .None && !(order is .Equal) && (how < 2 || how > 4 || !expr_printable(x) || !expr_printable(y)) { fail ExprStop.Original }
+        }
+        let yes = match how {
+            0 => order is .Less
+            1 => !(order is .Greater)
+            2 | 3 => order is .Equal
+            4 => !(order is .Equal)
+            5 => !(order is .Less)
+            _ => order is .Greater
+        }
+        a = expr_number(if yes { 1 } else { 0 })
+    }
+    a
+}
+
+priv fn expr_printable(t: [u8]) -> bool {
+    for b in t { if b < 32 || b > 126 { return false } }
+    true
+}
+
+priv fn expr_sum(mut e: ExprState, live: bool) -> ExprValue fails { ExprStop } {
+    let a = expr_product(mut e, live)?
+    while expr_next(mut e, ["+", "-"]) is .Some(how) {
+        let b = expr_product(mut e, live)?
+        if !live { continue }
+        let (m, n) = expr_pair(a, b)?
+        if m > EXPR_FAR || m < 0 - EXPR_FAR || n > EXPR_FAR || n < 0 - EXPR_FAR { fail ExprStop.Original }
+        a = expr_number(if how == 0 { m + n } else { m - n })
+    }
+    a
+}
+
+priv fn expr_pair(a: ExprValue, b: ExprValue) -> (i64, i64) fails { ExprStop } {
+    if !(a.number is .Some(_)) && !expr_digits(a.text) || !(b.number is .Some(_)) && !expr_digits(b.text) { fail expr_say("non-integer argument") }
+    (expr_value(a)? ?? 0, expr_value(b)? ?? 0)
+}
+
+priv fn expr_product(mut e: ExprState, live: bool) -> ExprValue fails { ExprStop } {
+    let a = expr_match(mut e, live)?
+    while expr_next(mut e, ["*", "/", "%"]) is .Some(how) {
+        let b = expr_match(mut e, live)?
+        if !live { continue }
+        let (m, n) = expr_pair(a, b)?
+        if how == 0 {
+            let p = if m < 0 { 0 - m } else { m }
+            let q = if n < 0 { 0 - n } else { n }
+            if q != 0 && p > EXPR_MOST / q { fail ExprStop.Original }
+            a = expr_number(m * n)
+        } else {
+            if n == 0 { fail expr_say("division by zero") }
+            a = expr_number(if how == 1 { m / n } else { m % n })
+        }
+    }
+    a
+}
+
+priv fn expr_match(mut e: ExprState, live: bool) -> ExprValue fails { ExprStop } {
+    let a = expr_prefix(mut e, live)?
+    while expr_next(mut e, [":"]) is .Some(_) {
+        let b = expr_prefix(mut e, live)?
+        if live { a = expr_found(e, expr_shown(a), expr_shown(b))? }
+    }
+    a
+}
+
+/// The functions with a name, or a single value.
+priv fn expr_prefix(mut e: ExprState, live: bool) -> ExprValue fails { ExprStop } {
+    // Each level calls the next one for what stands behind it.
+    if e.deep >= EXPR_DEEP { fail ExprStop.Original }
+    e.deep += 1
+    let v = expr_function(mut e, live)?
+    e.deep -= 1
+    v
+}
+
+priv fn expr_function(mut e: ExprState, live: bool) -> ExprValue fails { ExprStop } {
+    if e.at >= e.words.len() { fail expr_named(e, "syntax error: missing argument after ", e.at - 1) }
+    if expr_next(mut e, ["+", "length", "match", "index", "substr", "(", ")"]) is .Some(how) {
+        match how {
+            0 => {
+                if e.at >= e.words.len() { fail expr_named(e, "syntax error: missing argument after ", e.at - 1) }
+                e.at += 1
+                return expr_text(e.words[e.at - 1])
+            }
+            1 => {
+                let a = expr_prefix(mut e, live)?
+                if !live { return expr_number(0) }
+                return expr_number(expr_letters(e, expr_shown(a))?.at.len().to_i64() - 1)
+            }
+            2 => {
+                let a = expr_prefix(mut e, live)?
+                let b = expr_prefix(mut e, live)?
+                return if live { expr_found(e, expr_shown(a), expr_shown(b))? } else { a }
+            }
+            3 => {
+                let a = expr_prefix(mut e, live)?
+                let b = expr_prefix(mut e, live)?
+                if !live { return a }
+                let text = expr_letters(e, expr_shown(a))?
+                let some = expr_letters(e, expr_shown(b))?
+                for i in 0..text.codes.len() { for x in some.codes { if x == text.codes[i] { return expr_number(i.to_i64() + 1) } } }
+                return expr_number(0)
+            }
+            4 => {
+                let a = expr_prefix(mut e, live)?
+                let b = expr_prefix(mut e, live)?
+                let d = expr_prefix(mut e, live)?
+                if !live { return a }
+                let shown = expr_shown(a)
+                let text = expr_letters(e, shown)?
+                let from = expr_value(b)? ?? 0
+                let size = expr_value(d)? ?? 0
+                let n = text.codes.len().to_i64()
+                if from <= 0 || size <= 0 || from > n { return expr_text(b"") }
+                let to = if size > n - from + 1 { n } else { from - 1 + size }
+                return expr_text(shown.view_of()[text.at[(from - 1).to_u64()]..text.at[to.to_u64()]])
+            }
+            5 => {
+                // Without the brackets' own level the depth wouldn't show here.
+                let v = expr_or(mut e, live)?
+                if e.at >= e.words.len() { fail expr_named(e, "syntax error: expecting ')' after ", e.at - 1) }
+                if !std.bytes.eq(e.words[e.at], b")") { fail expr_named(e, "syntax error: expecting ')' instead of ", e.at) }
+                e.at += 1
+                return v
+            }
+            _ => { fail expr_say("syntax error: unexpected ')'") }
+        }
+    }
+    e.at += 1
+    expr_text(e.words[e.at - 1])
+}
+
+// Patterns.
+
+/// The characters of a text, and where each begins, with the end of the text last.
+priv struct ExprLetters { codes: Vec<u32>, at: Vec<u64>, ascii: bool }
+
+priv fn expr_letters(e: ExprState, t: [u8]) -> ExprLetters fails { ExprStop } {
+    let r = ExprLetters { codes: Vec.with_capacity(t.len()), at: Vec.with_capacity(t.len() + 1), ascii: true }
+    let wide = e.utf8 ?? false
+    let i: u64 = 0
+    while i < t.len() {
+        r.at.push(i)
+        let b = t[i].to_u32()
+        if b >= 128 { r.ascii = false }
+        if b < 128 || !wide { r.codes.push(b); i += 1; continue }
+        let n = utf8_len(t, i)
+        if n == 0 { fail ExprStop.Original }
+        let code = if n == 2 { b & 31 } else if n == 3 { b & 15 } else { b & 7 }
+        for k in 1..n { code = code << 6 | (t[i + k] & 63).to_u32() }
+        r.codes.push(code)
+        i += n
+    }
+    r.at.push(t.len())
+    r
+}
+
+@derive(Copy, Eq)
+priv enum ExprKind { Letter, Any, Set, Open, Close, Begin, End }
+
+/// Once, as often as possible, or perhaps.
+@derive(Copy, Eq)
+priv enum ExprTimes { One, Many, Maybe }
+
+/// A step of a pattern. `code` is the letter, or the number of the set.
+@derive(Copy)
+priv struct ExprStep { kind: ExprKind, times: ExprTimes = .One, code: u32 = 0 }
+
+/// What stands between brackets: the ASCII ones as bits, and others one by one.
+priv struct ExprSet { low: u64 = 0, high: u64 = 0, more: Vec<u32> = [], not: bool = false }
+
+priv struct ExprPattern { steps: Vec<ExprStep> = [], sets: Vec<ExprSet> = [], groups: u64 = 0, classes: bool = false }
+
+priv const EXPR_STEPS: u64 = 600
+priv const EXPR_TABLE: u64 = 1 << 22
+
+priv fn ExprSet.add(mut s: ExprSet, code: u32) {
+    if code < 64 { s.low |= 1u64 << code.to_u64() } else if code < 128 { s.high |= 1u64 << (code - 64).to_u64() } else { s.more.push(code) }
+}
+
+priv fn ExprSet.has(s: ExprSet, code: u32) -> bool {
+    let found = false
+    if code < 64 { found = s.low >> code.to_u64() & 1 == 1 } else if code < 128 { found = s.high >> (code - 64).to_u64() & 1 == 1 } else { for x in s.more { if x == code { found = true } } }
+    found != s.not
+}
+
+/// Whether an ASCII character is in a class such as `alpha`; `None` for a name there isn't.
+priv fn expr_class(name: [u8], b: u32) -> Option<bool> {
+    let upper = b >= 65 && b <= 90
+    let lower = b >= 97 && b <= 122
+    let digit = b >= 48 && b <= 57
+    let names: [(str, bool); 12] = [
+        ("alpha", upper || lower), ("digit", digit), ("alnum", upper || lower || digit), ("upper", upper), ("lower", lower),
+        ("space", b == 32 || b >= 9 && b <= 13), ("blank", b == 32 || b == 9), ("punct", b > 32 && b < 127 && !(upper || lower || digit)),
+        ("print", b >= 32 && b < 127), ("graph", b > 32 && b < 127), ("cntrl", b < 32 || b == 127), ("xdigit", digit || b >= 65 && b <= 70 || b >= 97 && b <= 102),
+    ]
+    for n in names { if std.bytes.eq(n.0, name) { return .Some(n.1) } }
+    .None
+}
+
+/// Reads a set from behind its `[` and answers where it ends.
+priv fn expr_set(p: [u32], from: u64, mut set: ExprSet, mut classes: bool) -> u64 fails { ExprStop } {
+    let i = from
+    if i < p.len() && p[i] == 94 { set.not = true; i += 1 }
+    let first = true
+    loop {
+        if i >= p.len() { fail ExprStop.Original }
+        let a = p[i]
+        if a == 93 && !first { return i + 1 }
+        first = false
+        if a == 91 && i + 1 < p.len() && (p[i + 1] == 58 || p[i + 1] == 46 || p[i + 1] == 61) {
+            if p[i + 1] != 58 { fail ExprStop.Original }
+            let name = std.bytes.Bytes.new()
+            i += 2
+            while i < p.len() && p[i] >= 97 && p[i] <= 122 { name.push_byte(p[i].to_u8()); i += 1 }
+            if i + 1 >= p.len() || p[i] != 58 || p[i + 1] != 93 { fail ExprStop.Original }
+            i += 2
+            for b in 0u32..128 {
+                let .Some(yes) = expr_class(name, b) else { fail ExprStop.Original }
+                if yes { set.add(b) }
+            }
+            classes = true
+            // `[[:digit:]-z]` is a mistake.
+            if i + 1 < p.len() && p[i] == 45 && p[i + 1] != 93 { fail ExprStop.Original }
+            continue()
+        }
+        if i + 2 < p.len() && p[i + 1] == 45 && p[i + 2] != 93 {
+            let b = p[i + 2]
+            if a >= 128 || b >= 128 || b == 91 || a > b { fail ExprStop.Original }
+            for x in a..b + 1 { set.add(x) }
+            i += 3
+            // `[a-b-c]` is a mistake, too.
+            if i + 1 < p.len() && p[i] == 45 && p[i + 1] != 93 { fail ExprStop.Original }
+            continue()
+        }
+        set.add(a)
+        i += 1
+        continue()
+    }
+}
+
+/// Takes a pattern apart. What isn't one of the plain forms goes to the original, and so does every mistake.
+priv fn expr_pattern(p: [u32]) -> ExprPattern fails { ExprStop } {
+    let r = ExprPattern {}
+    let open: u64 = 0
+    // Whether a star here is only a star: at the start, and behind `\(` and an anchor.
+    let bare = true
+    let i: u64 = 0
+    while i < p.len() {
+        if r.steps.len() > EXPR_STEPS { fail ExprStop.Original }
+        let a = p[i]
+        i += 1
+        let step = ExprStep { kind: .Letter, code: a }
+        if a == 94 && bare && (i == 1 || r.steps[r.steps.len() - 1].kind == .Open) {
+            r.steps.push(ExprStep { kind: .Begin })
+            continue
+        }
+        if a == 36 && (i == p.len() || i + 1 < p.len() && p[i] == 92 && p[i + 1] == 41) {
+            r.steps.push(ExprStep { kind: .End })
+            // Whatever could repeat it is a mistake or odd.
+            bare = false
+            continue
+        }
+        if a == 42 && !bare { fail ExprStop.Original }
+        if a == 46 { step.kind = .Any }
+        if a == 91 {
+            let set = ExprSet {}
+            i = expr_set(p, i, mut set, mut r.classes)?
+            step = ExprStep { kind: .Set, code: r.sets.len().to_u32() }
+            r.sets.push(move set)
+        }
+        if a == 92 {
+            if i >= p.len() { fail ExprStop.Original }
+            let b = p[i]
+            i += 1
+            if b == 40 {
+                open += 1
+                r.groups += 1
+                r.steps.push(ExprStep { kind: .Open, code: r.groups.to_u32() })
+                bare = true
+                continue
+            }
+            if b == 41 {
+                if open == 0 { fail ExprStop.Original }
+                open -= 1
+                // A group that repeats keeps its last round, by rules of its own.
+                if i < p.len() && (p[i] == 42 || i + 1 < p.len() && p[i] == 92 && (p[i + 1] == 43 || p[i + 1] == 63 || p[i + 1] == 123)) { fail ExprStop.Original }
+                r.steps.push(ExprStep { kind: .Close })
+                bare = false
+                continue
+            }
+            // Letters and digits behind `\` may mean something, and so do these.
+            if b < 33 || b > 126 || b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 { fail ExprStop.Original }
+            for x in b"{}|+?<>`'" { if b == x.to_u32() { fail ExprStop.Original } }
+            step.code = b
+        }
+        bare = false
+        // How often.
+        if i < p.len() && p[i] == 42 {
+            step.times = .Many
+            i += 1
+        } else if i + 1 < p.len() && p[i] == 92 && p[i + 1] == 43 {
+            r.steps.push(step)
+            step.times = .Many
+            i += 2
+        } else if i + 1 < p.len() && p[i] == 92 && p[i + 1] == 63 {
+            step.times = .Maybe
+            i += 2
+        } else if i + 1 < p.len() && p[i] == 92 && p[i + 1] == 123 {
+            i += 2
+            let (least, some) = expr_count(p, mut i)
+            let most = least
+            let ends = true
+            if i < p.len() && p[i] == 44 {
+                i += 1
+                let (n, any) = expr_count(p, mut i)
+                most = n
+                ends = any
+                if !some && !any { fail ExprStop.Original }
+            } else if !some { fail ExprStop.Original }
+            if i + 1 >= p.len() || p[i] != 92 || p[i + 1] != 125 || least > 255 || most > 255 || ends && most < least { fail ExprStop.Original }
+            i += 2
+            for _k in 0..least { r.steps.push(step) }
+            if ends {
+                for _k in least..most { r.steps.push(ExprStep { kind: step.kind, times: .Maybe, code: step.code }) }
+                // A second sign for how often would repeat the whole.
+                if i < p.len() && (p[i] == 42 || i + 1 < p.len() && p[i] == 92 && (p[i + 1] == 43 || p[i + 1] == 63 || p[i + 1] == 123)) { fail ExprStop.Original }
+                continue
+            }
+            step.times = .Many
+        }
+        r.steps.push(step)
+        if step.times != .One && i + 1 < p.len() && p[i] == 92 && (p[i + 1] == 43 || p[i + 1] == 63 || p[i + 1] == 123) { fail ExprStop.Original }
+    }
+    if open > 0 { fail ExprStop.Original }
+    r
+}
+
+priv fn expr_count(p: [u32], mut i: u64) -> (u64, bool) {
+    let n: u64 = 0
+    let any = false
+    while i < p.len() && p[i] >= 48 && p[i] <= 57 {
+        if n < 1000 { n = n * 10 + (p[i] - 48).to_u64() }
+        any = true
+        i += 1
+    }
+    (n, any)
+}
+
+priv fn ExprPattern.takes(r: ExprPattern, s: ExprStep, code: u32) -> bool {
+    match s.kind {
+        .Letter => s.code == code
+        .Any => true
+        .Set => r.sets[s.code.to_u64()].has(code)
+        _ => false
+    }
+}
+
+/// `TEXT : PATTERN`. The match begins at the start of the text and is the longest there is. Among those, every step
+/// takes as much as it can, the first ones first.
+priv fn expr_found(e: ExprState, text: [u8], pattern: [u8]) -> ExprValue fails { ExprStop } {
+    let t = expr_letters(e, text)?
+    let p = expr_letters(e, pattern)?
+    let r = expr_pattern(p.codes)?
+    // Which letters past ASCII are in a class only the original knows, and what `$` and `^` make of an end of line.
+    if r.classes && !t.ascii { fail ExprStop.Original }
+    for x in t.codes { if x == 10 { for q in r.steps { if q.kind == .Begin || q.kind == .End { fail ExprStop.Original } } } }
+    let n = t.codes.len()
+    let k = r.steps.len()
+    let row = n + 1
+    if (k + 1) * row > EXPR_TABLE { fail ExprStop.Original }
+    // For each step and place, 1 more than where a match from there can end at most, or 0.
+    let far: Vec<u32> = Vec.filled((k + 1) * row, 0)
+    for at in 0..row { far[k * row + at] = at.to_u32() + 1 }
+    for back in 0..k {
+        let j = k - 1 - back
+        let s = r.steps[j]
+        for from in 0..row {
+            let at = n - from
+            let skip = far[(j + 1) * row + at]
+            let best: u32 = 0
+            if s.kind == .Open || s.kind == .Close || s.kind == .Begin && at == 0 || s.kind == .End && at == n { best = skip } else if s.kind != .Begin && s.kind != .End {
+                if s.times != .One { best = skip }
+                if at < n && r.takes(s, t.codes[at]) {
+                    let on = if s.times == .Many { far[j * row + at + 1] } else { far[(j + 1) * row + at + 1] }
+                    if on > best { best = on }
+                }
+            }
+            far[j * row + at] = best
+        }
+    }
+    let end = far[0]
+    if end == 0 { return if r.groups > 0 { expr_text(b"") } else { expr_number(0) } }
+    if r.groups == 0 { return expr_number((end - 1).to_i64()) }
+    // The way that ends there, to see where the first group lies.
+    let at: u64 = 0
+    let j: u64 = 0
+    let from: u64 = 0
+    let inside: u64 = 0
+    while j < k {
+        let s = r.steps[j]
+        if s.kind == .Open {
+            if inside > 0 { inside += 1 } else if s.code == 1 { from = at; inside = 1 }
+        } else if s.kind == .Close {
+            if inside == 1 { return expr_text(text[t.at[from]..t.at[at]]) }
+            if inside > 1 { inside -= 1 }
+        } else if s.kind != .Begin && s.kind != .End {
+            let takes = at < n && r.takes(s, t.codes[at])
+            if s.times == .Many {
+                if takes && far[j * row + at + 1] == end { at += 1; continue }
+            } else if s.times == .One || takes && far[(j + 1) * row + at + 1] == end { at += 1 }
+        }
+        j += 1
+    }
+    fail ExprStop.Original
+}

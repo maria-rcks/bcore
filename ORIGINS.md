@@ -63,6 +63,8 @@ It knew the papers, Knuth, the psABI and the processor manuals from before and d
 | SHA-512 in `sum.c` | FIPS 180-4. The constants were computed and compared. Working out the schedules of two blocks side by side is a published technique, which it knew from before. Dividing a round between integer and vector units came out of measurements |
 | trying instructions in `start.c`, `order.txt` | measurements, and traces of the program itself |
 
+**`expr`** is by the same agent. It worked out every rule by running Debian's `expr`, and read the manual besides. It looked at none of the other programs' source, nor at the pattern code of this owner's other projects. That the longest match can be found with a table of steps and places is common knowledge.
+
 ## Not part of the program
 
 None of these files puts code of its own into the program.

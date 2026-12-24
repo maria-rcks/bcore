@@ -122,6 +122,23 @@ def g_handover(r):
     """Not a tool: forms nobody covers natively, so the original must get every word unharmed."""
     return [r.choice(["%s\\n", "[%s]", "%s|"])] + [r.choice(["", "a", "it's", "x" * r.choice([1, 23, 24, 200, 5000]), "é", "a b", "-n", "$HOME", "*"]) for _ in range(r.randrange(40))]
 
+def g_expr(r):
+    num = lambda: r.choice(["0", "1", "2", "-1", "-0", "007", "10", "255", "4294967296", "999999999999999999", "9223372036854775807", "99999999999999999999", str(r.randrange(-50, 50)), str(r.randrange(10 ** r.randrange(1, 20)))])
+    word = lambda: r.choice(["", "a", "abc", "a.b", "X/usr/lib/", "X//", "/", "--with-x=y", "conf.tar.gz", "aaa", "a\nb", "1 ", "+1", "0x1", "length", "é", "aéb", "a'b"])
+    ops = ["+", "-", "*", "/", "%", "<", "<=", "=", "==", "!=", ">=", ">", "|", "&", ":"]
+    def pat(d=0):
+        o = "^" if d == 0 and r.random() < .1 else ""
+        for _ in range(r.randrange(5)): o += "\\(" + pat(d + 1) + "\\)" if d < 2 and r.random() < .2 else r.choice(["a", "b", "/", "-", "X", ".", ".", "[a-z]", "[^/]", "[]a-]", "[[:alpha:]]", "\\.", "é"]) + r.choice(["", "", "*", "*", "\\+", "\\?", "\\{1,2\\}", "\\{2\\}"])
+        return o + ("$" if r.random() < .15 else "")
+    def tree(d=0):
+        k = r.randrange(12)
+        if k < 4 or d > 3: return [num() if r.random() < .6 else word()]
+        if k < 9: return tree(d + 1) + [r.choice(ops)] + tree(d + 1)
+        return ["("] + tree(d + 1) + [")"] if k == 9 else [r.choice(["length", "+"])] + tree(d + 1) if k == 10 else ["substr", word(), num(), num()] if r.random() < .5 else ["index", word(), word()]
+    a = tree() if r.random() < .5 else [word(), ":", pat()]
+    if r.random() < .05: a.insert(r.randrange(len(a) + 1), r.choice(ops + ["(", ")", "length", "--"]))
+    return a
+
 GEN = {k[2:]: v for k, v in list(globals().items()) if k.startswith("g_") and k not in ("g_paths", "g_run", "g_check")}
 LOCALES = [{}, {"TZ": "America/New_York"}, {"TZ": "Asia/Kolkata"}, {"TZ": "Foo/Bar"}, {"LC_ALL": "C", "A": "0", "B": "b"}, {"LC_ALL": "C.UTF-8"}, {"LANG": "C.UTF-8"}, {"LANG": "en_US.UTF-8"}, {"LC_ALL": "xx_YY.UTF-8"}, {"LANG": "C.UTF-8", "LC_TIME": "xx_YY.UTF-8"}, {"LC_CTYPE": "C.UTF-8", "LANG": "xx_YY"}]
 

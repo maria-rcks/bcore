@@ -292,3 +292,28 @@ rm -rf dir full gone
 rm -rf dlink
 rm -f
 rm link
+expr 1 + 2
+expr 4100 '*' 1024 '*' 1024
+expr 7 / 2 - 1
+expr 7 % 3
+expr 0 '|' 5
+expr a '&' b
+expr 2 '<' 10
+expr abc = abd
+expr 2.34 '<=' 2.41
+expr '(' 1 + 2 ')' '*' 3
+expr length abc
+expr index abc cb
+expr substr abcdef 2 3
+expr match abc '.*'
+expr + length
+expr 00001 : '.*\(...\)'
+expr X/usr/lib/gcc : 'X\(.*[^/]\)//*[^/][^/]*/*$' '|' X/usr/lib/gcc : 'X\(//\)[^/]' '|' .
+expr conftest.o : '.*\.\(.*\)'
+expr xac_cv-1 : '.*[^-+._a-zA-Z0-9]'
+expr aaa : 'a\{1,2\}'
+expr a + 1
+expr 1 / 0
+expr 1 +
+expr 1 2
+expr ')'
