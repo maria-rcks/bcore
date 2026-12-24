@@ -30,6 +30,15 @@ Leave the programs in `/usr/bin` where they are, because bcore needs them. Where
 
 If your coreutils isn't 9.7, a few answers can differ between what bcore does itself and what it hands over. On a processor without AVX2 the original does everything.
 
+## Known differences
+
+An independent check found these, and they aren't fixed yet.
+
+- `head -n -N` can print nothing and report success when another program shortens the file in the moment before it is read. GNU prints what is left.
+- Under a few narrow values of `ulimit -v`, `sort` ends with "memory exhausted" and writes nothing, where GNU sorts.
+- `cat big | sort` in a container with little memory can be killed where GNU finishes, seen with 200 MB of input and limits up to 200 MB.
+- Where memory is refused, `nl`, `cut` and `uniq` can stop after a part of their output, and `rm -r` before it is done. They say so.
+
 ## Tests
 
 Random calls of every tool run beside the original, and output, messages, exit status and the place left in the input have to be equal. The commands that change files are also compared by whole folders, and killed at every system call to see that no data is lost. [CONTRIBUTING.md](../CONTRIBUTING.md) says how to run them.
