@@ -44,7 +44,7 @@ image=$(grep -abo 'bcore variables go here' "$out" | head -n 1 | cut -d: -f1); m
 for ((i = 0, p = 64; i < $(number "$out" 56 2); i++, p += 56)); do
   [ "$(number "$out" $p 4)$(number "$out" $((p + 4)) 4)" = 16 ] || continue  # PT_LOAD, to be read and written
   from=$(number "$out" $((p + 8)) 8); at=$(number "$out" $((p + 16)) 8); size=$(number "$out" $((p + 32)) 8); words=$(((size + 7) / 8))
-  [ $words -le 128 ] && [ $((at % 4096)) = 0 ] || break
+  [ $words -le 256 ] && [ $((at % 4096)) = 0 ] || break
   tail -c +$((from + 1)) "$out" | head -c "$size" > "$w/values"
   put $((image + 40)) < "$w/values"; bytes "$at" | put $((image + 24)); bytes $words | put $((image + 32)); bytes 0 | put $((p + 32)); moved=1
 done

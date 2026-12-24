@@ -181,7 +181,7 @@ __attribute__((noreturn)) static void start_give_up(word *stack) {
 
 /* What the program's variables start with. build.sh fills this in and takes them out of what the system loads: it then
  * has one file less to map and no page to copy, only an empty one to give. Without that step `size` is 0. */
-__attribute__((used, section(".rodata.start_image"), aligned(8))) static const volatile struct { char mark[24]; word *at, size, words[128]; } start_image = {"bcore variables go here"};
+__attribute__((used, section(".rodata.start_image"), aligned(8))) static const volatile struct { char mark[24]; word *at, size, words[256]; } start_image = {"bcore variables go here"};
 
 __attribute__((used)) static void start_check(word *stack) {
     for (word i = 0; i < start_image.size; i++) start_image.at[i] = start_image.words[i];
