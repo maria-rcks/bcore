@@ -71,6 +71,7 @@ pub fn sort(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if known_locale(["LC_ALL\0", "LC_TIME\0", "LANG\0"]) is .None { return false }
     if known_locale(["LC_ALL\0", "LC_MESSAGES\0", "LANG\0"]) is .None { return false }
     let names = args.rest.clone()
+    let bare = names.len() == 0
     // `+1` may be an old way to write a key.
     for n in names { if n.len() > 0 && n.view_of()[0] == '+' { return false } }
     if names.len() == 0 { names.push(own(b"-")) }
@@ -85,7 +86,7 @@ pub fn sort(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let d = std.bytes.Bytes.new()
     let ends: Vec<u64> = []
     let count: Option<u64> = .None
-    if !sort_read(mut c, p, names, mut d, mut ends, mut count) { return false }
+    if !sort_read(mut c, p, names, bare, mut d, mut ends, mut count) { return false }
     if p.merge {
         sort_merge(mut c, p, d, ends)
         return true
@@ -281,8 +282,8 @@ priv fn sort_count(v: [u8], mut at: u64) -> Option<u64> {
 // Reading.
 
 /// Reads every input into `d`, each ending in a line end. `false` leaves the call to the original,
-/// with standard input as it was. `ends` gets the place in `d` where each input ends.
-priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: std.bytes.Bytes, mut ends: Vec<u64>, mut count: Option<u64>) -> bool needs { Sys, std.os.Libc } {
+/// with standard input as it was. `bare` says that no input was named. `ends` gets the place in `d` where each input ends.
+priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, bare: bool, mut d: std.bytes.Bytes, mut ends: Vec<u64>, mut count: Option<u64>) -> bool needs { Sys, std.os.Libc } {
     let most = if p.merge { SORT_MERGE_MOST } else { SORT_MEMORY }
     for k in p.keys { if k.translated() && most > SORT_CHANGED_MOST { most = SORT_CHANGED_MOST } }
     let began: Option<u64> = .None
@@ -368,7 +369,7 @@ priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: s
         if text + lines * 64 > (if limit < SORT_MEMORY { limit } else { SORT_MEMORY }) { good = false }
     }
     if good { return true }
-    if c.read_in { c.give_back(d.view_range(had_from, had_to), began, 2) }
+    if c.read_in { sort_unread(mut c, p, bare, d.view_range(had_from, had_to), began) }
     sort_pieces(mut c, limit)
 }
 
@@ -385,12 +386,31 @@ priv fn sort_stdin() needs { Sys, std.os.Libc } {
     if seek(0, 0, std.os.SEEK_CUR) is .Some(at) { Sys.sys_memory_back(at.to_i64()) } else { Sys.sys_memory_firm() }
 }
 
-/// Leaves the call to the original, which sorts in pieces on the disk, and tells it how large they may be where memory is
-/// short. Of the limit for its group it knows nothing, and would be ended there.
-priv fn sort_pieces(mut c: Ctx, limit: u64) -> bool {
-    if limit < SORT_MEMORY {
+/// Gives standard input back for the original. Of a pipe it gets what was read as a file of its own, just before the
+/// pipe with the rest.
+priv fn sort_unread(mut c: Ctx, p: SortPlan, bare: bool, had: [u8], began: Option<u64>) needs { Sys, std.os.Libc } {
+    let at = c.words.len()
+    if !bare {
+        let found: u64 = 0
+        for i in 1..c.words.len() { if std.bytes.eq(c.words[i], b"-") { at = i; found += 1 } }
+        // `-t -` has one, too.
+        if found != 1 { c.give_back(had, began, 2); return }
+    }
+    if began is .Some(_) { c.give_back(had, began, 2); return }
+    let .Some(fd) = c.give_back_part(had, p.eol, 2) else { return }
+    let path = own(b"/dev/fd/")
+    path.push_u64(fd.to_u64())
+    if bare { c.words.push(own(b"-")) }
+    let _ = c.words.insert(at, move path) ?? ()
+}
+
+/// Leaves the call to the original, which sorts in pieces on the disk, and tells it how large they may be where its group
+/// has little memory left. It doesn't look at that, and would be ended there. The limits of the process it knows, and
+/// does better without advice.
+priv fn sort_pieces(mut c: Ctx, limit: u64) -> bool needs { Sys, std.os.Libc } {
+    if limit < SORT_MEMORY && limit < sort_limit(0) {
         let size = std.bytes.Bytes.new()
-        size.push_u64(if limit / 2048 > 1024 { limit / 2048 } else { 1024 })
+        size.push_u64(if limit / 4096 > 1024 { limit / 4096 } else { 1024 })
         size.push_byte('K')
         let _ = c.words.insert(1, move size) ?? ()
         let _ = c.words.insert(1, own(b"-S")) ?? ()

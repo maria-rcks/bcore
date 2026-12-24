@@ -495,12 +495,61 @@ pub fn Ctx.give_back(mut c: Ctx, had: [u8], began: Option<u64>, status: i32) nee
     Sys.sys_exit(status)
 }
 
+/// The same for a pipe whose lines may come in two parts: `had` and the rest of its last line go into a file without a
+/// name, whose number is the answer, and the pipe keeps what still comes. A whole copy would need the room twice, and fills
+/// the memory of a small container with pages that the disk hasn't taken yet. `None` if all had to be copied after all.
+pub fn Ctx.give_back_part(mut c: Ctx, had: [u8], eol: u8, status: i32) -> Option<i32> needs { Sys, std.os.Libc } {
+    let failed: i32 = 0
+    let part: i32 = try {
+        let fd = ctx_scratch()?
+        write_all(fd, had)?
+        let path = own(b"/dev/fd/")
+        path.push_u64(fd.to_u64())
+        let split = path_info(path) is .Some(i) && i.regular()
+        // The pipe can't take anything back, so the end of the line is met one byte at a time.
+        let line = std.bytes.Bytes.new()
+        let ended = had.len() == 0 || had[had.len() - 1] == eol
+        while split && !ended {
+            if fill_more(mut line, 0, 1)? == 0 || line.view_of()[line.len() - 1] == eol { ended = true } else if line.len() == 1 << 20 { split = false }
+        }
+        write_all(fd, line)?
+        if split { fd } else {
+            ctx_rest(fd)?
+            -1
+        }
+    } catch { std.os.Errno { code } => {
+        failed = code
+        -1
+    } }
+    if failed != 0 {
+        c.complain("cannot keep the input", failed)
+        Sys.sys_exit(status)
+    }
+    if part < 0 { .None } else { .Some(part) }
+}
+
 /// Makes standard input a file without a name that holds `had` and all that still comes.
 priv fn ctx_keep(had: [u8]) needs { Sys, std.os.Libc } fails { std.os.Errno } {
     let fd = ctx_scratch()?
     write_all(fd, had)?
+    ctx_rest(fd)?
+}
+
+/// Copies what standard input still has to the end of `fd`, which then takes its place.
+priv fn ctx_rest(fd: i32) needs { Sys, std.os.Libc } fails { std.os.Errno } {
     let buf = std.bytes.Bytes.new()
-    while fill(mut buf, 0, COPY_BLOCK)? > 0 { write_all(fd, buf)? }
+    let waiting: u64 = 0
+    while fill(mut buf, 0, COPY_BLOCK)? > 0 {
+        write_all(fd, buf)?
+        // What the disk hasn't taken yet counts as memory, and in a small container that can be all there is.
+        waiting += buf.len()
+        if waiting >= 8 << 20 {
+            // Where there is no disk behind it, that's an invalid call.
+            let failed: i32 = try { let _ = Sys.sys_fsync(fd)?; 0 } catch { std.os.Errno { code } => code }
+            if failed != 0 && failed != 22 { fail std.os.Errno { code: failed } }
+            waiting = 0
+        }
+    }
     let _ = Sys.sys_lseek(fd, 0, std.os.SEEK_SET)?
     let _ = Sys.sys_dup2(fd, 0)?
     let _ = Sys.sys_close(fd)

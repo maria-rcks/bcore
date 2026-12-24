@@ -67,6 +67,7 @@ pub shareable extern service Sys {
     fn sys_isatty(fd: i32) -> i32 = "isatty";
     fn sys_unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
     fn sys_dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn sys_fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync";
     fn sys_putenv(@ptr text: [u8]) -> i32 = "putenv";
     fn sys_localtime(@ptr t: [i64], mut tm: Tm) -> u64 = "localtime_r";
     fn sys_spawnattr_init(@ptr mut attr: [u8]) -> i32 = "posix_spawnattr_init";

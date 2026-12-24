@@ -35,6 +35,14 @@ def _(w):
         time.sleep(.35); os.truncate("f", to); out = p.stdout.read(); got.append((p.wait(), len(out), out[:60], out[-60:]))
     return got
 
+@example("head -n -N: the file is cut inside its last 8 KB before the first read")
+def _(w):
+    got = []
+    for n, size, to in (("-2", 1638600, 1638400), ("-2", 1638600, 1638404), ("-100", 20000, 16384), ("-3000", 1638600, 1638400), ("-2", 1638600, 1600000)):
+        write("f", b"".join(b"%07d\n" % i for i in range(1, 204826))[:size]); p = subprocess.Popen(["strace", "-qq", "-o", "/dev/null", "-P", "f", "-e", "trace=read", "-e", "inject=read:delay_enter=600ms:when=1", f"{WHO[w]}/head", "-n", n, "f"], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        time.sleep(.3); os.truncate("f", to); out = p.stdout.read(); got.append((p.wait(), len(out), out[-20:]))
+    return got
+
 # Memory that isn't given.
 
 @example("sort: a file that says it is empty, 12 MB allowed")
@@ -62,6 +70,13 @@ def _(w):
         p = subprocess.Popen(words, executable=f"{WHO[w]}/sort", env=ENV, stdin=open(src), stdout=subprocess.PIPE); n = 0
         while d := p.stdout.read(1 << 16): n += len(d)
         _, status, use = os.wait4(p.pid, 0); p.returncode = status; got.append((status, n, use.ru_maxrss < 300000))
+    return got
+@example("sort: narrow bands of memory in which the original only works without advice")
+def _(w):
+    write("e", b"\n" * 115200); write("h", b"".join(b"%d a%d\n" % (i * 7919 % 99991, i % 77) for i in range(150000))); got = []
+    for kb in range(5600, 16000, 400):
+        for words in (["sort", "-u", "e"], ["sort", "-k2", "h"], ["sort", "h"]):
+            if run("gnu", words, limits(AS=kb))[0] == 0: got.append((kb, words, run(w, words, limits(AS=kb))))
     return got
 @example("sums of files over 1 MB with little memory")
 def _(w):

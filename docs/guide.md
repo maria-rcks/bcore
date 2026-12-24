@@ -34,9 +34,7 @@ If your coreutils isn't 9.7, a few answers can differ between what bcore does it
 
 An independent check found these, and they aren't fixed yet.
 
-- `head -n -N` can print nothing and report success when another program shortens the file in the moment before it is read. GNU prints what is left.
-- Under a few narrow values of `ulimit -v`, `sort` ends with "memory exhausted" and writes nothing, where GNU sorts.
-- `cat big | sort` in a container with little memory can be killed where GNU finishes, seen with 200 MB of input and limits up to 200 MB.
+- `sort` from a pipe can be killed where GNU just finishes: in a container that has little more memory than GNU needs itself, with a line of several MB. Seen with a line of 12 MB and limits of 40 and 48 MB.
 - Where memory is refused, `nl`, `cut` and `uniq` can stop after a part of their output, and `rm -r` before it is done. They say so.
 
 ## Tests

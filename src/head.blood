@@ -271,6 +271,7 @@ pub fn lines_cut(mut c: Ctx, fd: i32, span: LinesSpan, count: u64, eol: u8, mut 
     // The last piece first, so that all others end where the original's do.
     let size = (span.end - span.at - 1) % LINES_LOOK + 1
     let last = true
+    let first = true
     let gone = false
     while to > span.at {
         let from = if to - span.at > size { to - size } else { span.at }
@@ -278,7 +279,9 @@ pub fn lines_cut(mut c: Ctx, fd: i32, span: LinesSpan, count: u64, eol: u8, mut 
         buf.clear()
         while buf.len() < to - from { if fill_more(mut buf, fd, to - from - buf.len())? == 0 { break } }
         let piece = if size < LINES_LOOK { size } else { LINES_LOOK }
-        if from + buf.len() + piece <= to { gone = true }
+        // Of the first piece nothing has to be left. The original takes that for a file which ends there.
+        if !first && from + buf.len() + piece <= to { gone = true }
+        first = false
         // The end of the last line starts no other line. After a cut that is another line than it was.
         let len = if last && buf.len() > 0 { buf.len() - 1 } else { buf.len() }
         if buf.len() > 0 { last = false }
