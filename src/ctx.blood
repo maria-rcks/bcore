@@ -327,13 +327,14 @@ priv fn ctx_pass_range(mut c: Ctx, fd: i32, max: u64) -> u64 needs { Sys, std.os
 }
 
 /// Prints what is left in `fd`, at most `max` bytes, as it comes in. It never reads more than that.
-pub fn Ctx.copy_rest(mut c: Ctx, fd: i32, max: u64, mut buf: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+/// Answers how much of `max` never came.
+pub fn Ctx.copy_rest(mut c: Ctx, fd: i32, max: u64, mut buf: std.bytes.Bytes) -> u64 needs { Sys, std.os.Libc } fails { std.os.Errno } {
     let left = max
     let most: u64 = PIPE_BLOCK
     let first = true
     while left > 0 {
         let got = fill(mut buf, fd, if left < most { left } else { most })?
-        if got == 0 { return }
+        if got == 0 { return left }
         // Asking what the output is pays only for a file that is large.
         let large = first && got == PIPE_BLOCK
         first = false
@@ -348,6 +349,7 @@ pub fn Ctx.copy_rest(mut c: Ctx, fd: i32, max: u64, mut buf: std.bytes.Bytes) ne
         }
         if left > 0 { c.tick(fd) }
     }
+    0
 }
 
 /// Closes `fd`, unless it is standard input.

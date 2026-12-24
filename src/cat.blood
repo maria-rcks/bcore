@@ -63,7 +63,8 @@ pub fn cat(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
                             let tried = false
                             if out_is is .Some(o) && o.memory {
                                 tried = true
-                                if c.pass_file(fd, out_is, std.u64.MAX) > 0 { c.close(fd); continue }
+                                // Reading goes on below whatever came of this: only that tells the end from an error.
+                                let _ = c.pass_file(fd, out_is, std.u64.MAX)
                             }
                             while true {
                                 if most == 65536 {

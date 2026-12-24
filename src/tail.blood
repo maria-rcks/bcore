@@ -109,7 +109,7 @@ priv fn tail_file(mut c: Ctx, fd: i32, want: TailWant, name: [u8]) needs { Sys, 
                 if fill(mut buf, fd, 200)? == 0 { return }
                 c.put_block(buf)
             }
-            c.copy_rest(fd, std.u64.MAX, mut buf)?
+            let _ = c.copy_rest(fd, std.u64.MAX, mut buf)?
         } catch { std.os.Errno { code } => c.die(lines_unread(mut c, name), code) }
         return
     }
@@ -127,7 +127,7 @@ priv fn tail_file(mut c: Ctx, fd: i32, want: TailWant, name: [u8]) needs { Sys, 
         }
     }
     lines_seek(mut c, fd, start)?
-    c.copy_rest(fd, span.end - start, mut buf)?
+    let _ = c.copy_rest(fd, span.end - start, mut buf)?
 }
 
 priv fn tail_skip_bytes(mut c: Ctx, fd: i32, skip: u64, mut buf: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {

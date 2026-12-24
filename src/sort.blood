@@ -293,6 +293,9 @@ priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: s
         }
     }
     if stdin > 1 || size >= most { return false }
+    // The original sorts in pieces on the disk where memory is short. Everything here is in memory, and more than a
+    // process may have ends it. The text, two records for each line, and changed keys fit into 80 times a small text.
+    if sort_limit() is .Some(limit) && (began is .None && stdin > 0 || size > limit / 80) { return false }
     d.reserve(size + names.len() + 64)
     let had_from: u64 = 0
     let had_to: u64 = 0
@@ -337,6 +340,18 @@ priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: s
     if good { return true }
     if c.read_in { c.give_back(d.view_range(had_from, had_to), began, 2) }
     false
+}
+
+/// How much memory this process may have, where that is limited: as a whole or for its data.
+priv fn sort_limit() -> Option<u64> needs { Sys, std.os.Libc } {
+    let least = std.u64.MAX
+    if std.os.linux() {
+        for what in [9i32, 2] {
+            let limits: [u64; 2] = [std.u64.MAX, std.u64.MAX]
+            if Sys.sys_getrlimit(what, mut limits) == 0 && limits[0] < least { least = limits[0] }
+        }
+    }
+    if least == std.u64.MAX { .None } else { .Some(least) }
 }
 
 /// Reports a file that isn't there, which comes before anything is read. `d` stays empty, so nothing
