@@ -37,6 +37,7 @@ pub shareable extern service Sys {
     fn sys_execve(@ptr path: [u8], @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "execve";
     fn sys_chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir";
     fn sys_nice(by: i32) -> i32 = "nice";
+    @target(os: "linux") fn sys_getrlimit(what: i32, @ptr mut limits: [u64]) -> i32 = "getrlimit";
     fn sys_setpgid(pid: i32, group: i32) -> i32 = "setpgid";
     fn sys_signal(sig: i32, handler: u64) -> u64 = "signal";
     fn sys_sigprocmask(how: i32, set: SigSet, mut old: SigSet) -> i32 = "sigprocmask";

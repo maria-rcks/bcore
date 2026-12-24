@@ -102,7 +102,7 @@ priv fn tail_file(mut c: Ctx, fd: i32, want: TailWant, name: [u8]) needs { Sys, 
         let skip = if want.count > 0 { want.count - 1 } else { 0 }
         if want.bytes { tail_skip_bytes(mut c, fd, skip, mut buf)? } else { tail_skip_lines(mut c, fd, skip, want.eol, mut buf)? }
         // Once it prints from the start on, a failed read ends the whole run and not only this file.
-        try { c.copy_rest(fd, std.u64.MAX, mut buf)? } catch { std.os.Errno { code } => c.die(lines_unread(mut c, name), code) }
+        try { let _ = c.copy_rest(fd, std.u64.MAX, mut buf)? } catch { std.os.Errno { code } => c.die(lines_unread(mut c, name), code) }
         return
     }
     let .Some(span) = lines_span(fd) else { tail_keep(mut c, fd, want, mut buf)?; return }
@@ -119,7 +119,7 @@ priv fn tail_file(mut c: Ctx, fd: i32, want: TailWant, name: [u8]) needs { Sys, 
         }
     }
     lines_seek(mut c, fd, start)?
-    c.copy_rest(fd, span.end - start, mut buf)?
+    let _ = c.copy_rest(fd, span.end - start, mut buf)?
 }
 
 priv fn tail_skip_bytes(mut c: Ctx, fd: i32, skip: u64, mut buf: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {
