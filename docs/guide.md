@@ -1,0 +1,35 @@
+# bcore in detail
+
+`cat`, `sort`, `cp` and 35 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One static file of 0.7 MB answers to all of the names, and gives the same answers as GNU coreutils 9.7 in everything compared so far.
+
+## How much faster
+
+Fastest in 63 of 100 tests, tied in 21, behind in 16. It is furthest behind, up to 2.4 times in these tests and about 3 in a check on another machine, where `cat`, `head` and `tail` only pass on a large file: uutils lets the reader see changes made after `cat` has finished, and bcore doesn't. All files were in memory, so a disk adds its own time to every program.
+
+[All tests](numbers.md)
+
+## What to know first
+
+What bcore can't answer as GNU does it doesn't try: it starts the original in `/usr/bin` with the same words. So it works beside coreutils and doesn't replace it. It is young, and it includes commands that delete and overwrite files.
+
+[What it answers itself, and what goes to the original](coverage.md)
+
+## Build and use
+
+It runs on Linux on x86-64. It needs [Blood](https://blood-lang.org) 0.0.20, clang, lld and musl. The numbers above are from a build with Debian 13's clang 19:
+
+    sudo apt install clang lld musl-dev
+    ./build.sh ./bcore
+
+Then put links to it in a folder that comes before `/usr/bin` in your `PATH`, such as `~/bin`:
+
+    mkdir -p ~/bin && cp bcore ~/bin/
+    for t in cat head sort cp; do ln -s bcore ~/bin/$t; done
+
+Leave the programs in `/usr/bin` where they are, because bcore needs them. Where there is no original, such a call ends with a message and the status 127. With `BLOOD_TOOLS_OFF=1` in the environment, every call goes to the original.
+
+If your coreutils isn't 9.7, a few answers can differ between what bcore does itself and what it hands over. On a processor without AVX2 the original does everything.
+
+## Tests
+
+Random calls of every tool run beside the original, and output, messages, exit status and the place left in the input have to be equal. The commands that change files are also compared by whole folders, and killed at every system call to see that no data is lost. [CONTRIBUTING.md](../CONTRIBUTING.md) says how to run them.
