@@ -514,14 +514,13 @@ priv struct OrderRoom { items: Vec<OrderItem>, other: Vec<OrderItem> }
 @derive(Copy)
 priv struct OrderGroup { lo: u64, hi: u64, depth: u64 }
 
-/// A record for every line of `d`, in order. The last line has its `eol` as well. `known` is about how many there are.
+/// A record for every line of `d`, in order. The last line has its `eol` as well. `known` is how many there are, if
+/// somebody has counted them. It may be off by the last one, whose end was added later.
 @overflow(wrap)
 pub fn split_lines(d: [u8], eol: u8, known: Option<u64>) -> Vec<Rec> {
-    // How many there will be is judged by the beginning, because counting them all would read the text twice.
-    // Memory that stays unused costs nothing, and if it isn't enough the list grows.
-    let some: u64 = if d.len() < 65536 { d.len() } else { 65536 }
-    let count = std.bytes.count_byte(d[0..some], eol)
-    let recs: Vec<Rec> = Vec.with_capacity(if known is .Some(n) { n + 1 } else if some == d.len() { count } else { (count + count / 16 + 1) * (d.len() / some + 1) })
+    // Counted and never judged by the beginning: 64 KB of empty lines in front of long ones would ask for a hundred
+    // times too much, and `sort` has the system hand out what it asks for.
+    let recs: Vec<Rec> = Vec.with_capacity(if known is .Some(n) { n + 1 } else { std.bytes.count_byte(d, eol) })
     let line: u64 = 0
     let at: u64 = 0
     while at + 64 <= d.len() {

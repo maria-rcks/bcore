@@ -55,6 +55,14 @@ def _(w):
     time.sleep(.5)
     with open("g", "ab") as f: f.write(one * 31)
     out, e = p.communicate(); return p.returncode, len(out), hash(out), e
+@example("sort: short lines first, long ones after them: no more memory than the text calls for")
+def _(w):
+    got = []; write("s", b"\n" * 65536 + (b"x" * 99 + b"\n") * 250000); write("one", b"z\n")
+    for words, src in ((["sort"], "s"), (["sort", "s", "one"], "one"), (["sort", "-n"], "s")):
+        p = subprocess.Popen(words, executable=f"{WHO[w]}/sort", env=ENV, stdin=open(src), stdout=subprocess.PIPE); n = 0
+        while d := p.stdout.read(1 << 16): n += len(d)
+        _, status, use = os.wait4(p.pid, 0); p.returncode = status; got.append((status, n, use.ru_maxrss < 300000))
+    return got
 @example("sums of files over 1 MB with little memory")
 def _(w):
     write("f", b"\0" * 1048577)

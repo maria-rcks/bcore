@@ -90,7 +90,9 @@ pub fn sort(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         sort_merge(mut c, p, d, ends)
         return true
     }
-    if d.len() >= SORT_THREADS && std.os.linux() { Sys.sys_memory_ahead() }
+    if count is .None { count = .Some(std.bytes.count_byte(d, p.eol)) }
+    // The records, and the two lists that order them, are filled to the last byte. Nothing larger is taken in advance.
+    if d.len() >= SORT_THREADS && std.os.linux() { Sys.sys_memory_ahead(((count ?? 0) + 1) * 32) }
     let recs = split_lines(d, p.eol, count)
     let n = recs.len()
     if p.keys.len() == 0 { sort_text(mut recs, d, 0, n) } else { sort_level(mut recs, d, p, 0, n, 0) }
@@ -362,6 +364,7 @@ priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, mut d: s
         let text = d.len()
         for k in p.keys { if k.translated() { text = d.len() * 2 } }
         let lines = if count is .Some(n) { n + 1 } else { std.bytes.count_byte(d, p.eol) }
+        count = .Some(lines)
         if text + lines * 64 > (if limit < SORT_MEMORY { limit } else { SORT_MEMORY }) { good = false }
     }
     if good { return true }

@@ -112,7 +112,7 @@ pub shareable extern service Sys {
     /// Ours, in `memory.c`: whether a block of this size can be had. If so, the next large one is it.
     fn sys_memory_there(size: u64) -> i32 = "memory_there";
     /// Ours, in `memory.c`: from now on large blocks get all of their memory at once, by several threads.
-    @target(os: "linux") fn sys_memory_ahead() = "memory_ahead";
+    @target(os: "linux") fn sys_memory_ahead(most: u64) = "memory_ahead";
     /// The processor's own clock, and BLAKE2b without its vector units.
     @target(os: "linux") fn sys_sum_clock() -> u64 = "sum_clock";
     fn sys_blake_start(@ptr mut b: [u64]) = "blake_start";

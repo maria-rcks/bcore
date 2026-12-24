@@ -82,7 +82,7 @@ None of these files puts code of its own into the program.
 | `test/pipes.py` | the author of `ctx` | No |
 | `test/engines.py` | the author of `start.c` | No |
 | `test/limits.py` | the joiner | No |
-| `test/found.py` | the author of `expr`, from faults found by running the program beside GNU's | No |
+| `test/found.py`, `test/memory.py` | the author of `expr`, from faults found by running the program beside GNU's | No |
 
 GNU's own test suite is not here. It was run on a build from just before the first commit. Four differences in error messages turned up in that round of testing. They reached the author of the corrections as descriptions of what was seen, not as tests.
 

@@ -134,11 +134,12 @@ static word step_of(word n, word *size) {
     return 33 + (top - 9) * 4 + k;
 }
 
-/* Whether large blocks are wanted whole and at once. */
-static int ahead;
+/* Large blocks up to this size are wanted whole and at once. Whoever sets it has counted, for what is taken in advance
+ * is gone whether it gets used or not. */
+static word ahead;
 void many_need(void *at, word size);
 __attribute__((noreturn)) void memory_refused(void); /* in start.c */
-void memory_ahead(void) { ahead = 1; }
+void memory_ahead(word most) { ahead = most; }
 
 /* Pages of 2 MB for a very large block, where the system leaves that to the program: the first use of every page
  * costs a trap, and 4 KB pages make 500 times as many. */
@@ -177,7 +178,7 @@ static void *large(word n, int *fresh) {
     }
     if (all >= HUGE) {
         madvise(p, all, 14);
-        if (ahead) many_need(p, all);
+        if (n <= ahead) many_need(p, n + 64);
     }
     struct head *h = (struct head *)(p + 48);
     h->size = all - 64;

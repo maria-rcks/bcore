@@ -19,7 +19,7 @@ An answer has to be the original's, byte for byte: output, messages, exit status
 | `reader` | whole lines from a file or pipe |
 | `fast` | engines that work on large blocks |
 | `sys` | the calls to the C library |
-| `memory.c` | copying, and large blocks of memory, in place of the C library's. Blood ends a program that is refused memory, so whatever can do with less asks `sys_memory_there` first, and a large block that is refused comes out of the program's own room |
+| `memory.c` | copying, and large blocks of memory, in place of the C library's. Blood ends a program that is refused memory, so whatever can do with less asks `sys_memory_there` first, and a large block that is refused comes out of the program's own room. `sys_memory_ahead` has large blocks filled at once, so its size has to be counted, never guessed from the beginning of the input |
 | `pass.c` | large files on their way to a pipe or to `/dev/null` |
 | `many.c` | several threads that read a large file into new memory, and how much memory is left |
 | `sum.c` | checksums of large files: reading ahead, MD5 and SHA-512 |
@@ -43,6 +43,7 @@ The tests compare with GNU coreutils **9.7**. Debian 13 has that version, so the
     python3 test/limits.py ./bcore /usr/bin                  # what is said when the output takes only a part
     python3 test/engines.py ./bcore /usr/bin                 # large sorts, block edges, odd maps, names, old processors (needs qemu-user)
     python3 test/found.py ./bcore /usr/bin -v                # faults that earlier checks found, each as a small example (needs strace and four locales)
+    python3 test/memory.py ./bcore /usr/bin --before OLD     # the most memory of every tool where the beginning of the input misleads. OLD is the last release
     python3 test/speed.py ./bcore /usr/bin [--big]
 
 Run `fuzz.py` with several seeds. For a change to the commands that change files, run `change.py` as an ordinary user and as root, in a virtual machine.

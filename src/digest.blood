@@ -270,10 +270,10 @@ priv fn sum_hex(mut out: std.bytes.Bytes, sum: [u8]) {
 }
 
 /// What a sum is made from, a block at a time. Once a file fills the first block, a second thread reads on and fills one
-/// block while the other is summed. The two lie one after the other in `buf`, in pages of 2 MB if there are any.
+/// block while the other is summed. The two lie one after the other in `buf`. Blocks of 2 MB are no faster than these.
 priv struct SumFeed { fd: i32, ahead: bool = false, turn: u64 = 0, size: u64 = 0 }
 
-priv const SUM_AHEAD: u64 = 2097152
+priv const SUM_AHEAD: u64 = 196608
 
 /// Whether there is another block, which `SumFeed.block` then has.
 priv fn SumFeed.next(mut f: SumFeed, mut buf: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } fails { std.os.Errno } {
