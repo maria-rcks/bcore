@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build a small static Linux binary: Blood emits LLVM IR, clang and lld link it against musl.
-# usage: ./build.sh OUT      Needs blood 0.0.20, clang, lld and musl-dev (musl-tools on Ubuntu).
+# usage: ./build.sh OUT      Needs blood 0.0.22, clang, lld and musl-dev (musl-tools on Ubuntu).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); out=$(realpath -m "$1")
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT

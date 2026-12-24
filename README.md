@@ -19,7 +19,7 @@ Fastest in 63 of 100 tests, tied in 21, behind in 16. It is furthest behind, up 
 ## Build
 
 ```sh
-./build.sh ./bcore                # needs Blood 0.0.20, clang, lld and musl-dev
+./build.sh ./bcore                # needs Blood 0.0.22, clang, lld and musl-dev
 ln -s "$PWD/bcore" ~/bin/sort     # start it through a link with the tool's name
 ```
 
