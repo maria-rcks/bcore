@@ -42,6 +42,7 @@ The tests compare with GNU coreutils **9.7**. Debian 13 has that version, so the
     python3 test/pipes.py ./bcore /usr/bin                   # large pipes, long lines, short writes
     python3 test/limits.py ./bcore /usr/bin                  # what is said when the output takes only a part
     python3 test/engines.py ./bcore /usr/bin                 # large sorts, block edges, odd maps, names, old processors (needs qemu-user)
+    python3 test/found.py ./bcore /usr/bin -v                # faults that earlier checks found, each as a small example (needs strace and four locales)
     python3 test/speed.py ./bcore /usr/bin [--big]
 
 Run `fuzz.py` with several seeds. For a change to the commands that change files, run `change.py` as an ordinary user and as root, in a virtual machine.

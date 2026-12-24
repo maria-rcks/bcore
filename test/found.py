@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Faults that earlier checks found, each as a small example beside the original. A finished build has to pass all of it.
+
+found.py OURS ORIGINALS [--only WORDS] [-v]      Needs strace, bash and room in /dev/shm. Prints what differs, and what couldn't be tried.
+"""
+import argparse, fcntl, os, resource, shutil, signal, subprocess, sys, tempfile, time
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument("ours"); ap.add_argument("originals"); ap.add_argument("--only"); ap.add_argument("-v", action="store_true"); a = ap.parse_args()
+top = tempfile.mkdtemp(prefix="bt-found-", dir="/dev/shm"); os.chdir(top); WHO = {"gnu": os.path.abspath(a.originals), "ours": top + "/bin"}; os.mkdir("bin")
+for t in "cat head tail seq sort uniq expr md5sum sha1sum sha256sum sha384sum sha512sum b2sum true".split(): os.symlink(os.path.abspath(a.ours), "bin/" + t)
+ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}; EXAMPLES = []; LOCALES = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.lower().replace("-", "").split()
+def example(name): return lambda f: EXAMPLES.append((name, f))
+def limits(**k):
+    def set():
+        for n, kb in k.items(): resource.setrlimit(getattr(resource, "RLIMIT_" + n), (kb * 1024, kb * 1024))
+    return set
+def run(who, words, before=None, env=ENV, **k):
+    p = subprocess.run(words, executable=f"{WHO[who]}/{words[0]}", env=env, preexec_fn=before, capture_output=True, timeout=60, **k); return p.returncode, p.stdout, p.stderr
+def write(name, data):
+    with open(name, "wb") as f: f.write(data)
+
+# A file that changes while it is read.
+
+def cut(who, words, name, size, to, wait=.15):
+    """The reader of the output waits, and meanwhile the file is cut."""
+    write(name, size); r, w = os.pipe(); p = subprocess.Popen(words, executable=f"{WHO[who]}/{words[0]}", env=ENV, stdout=w, stderr=subprocess.PIPE); os.close(w); time.sleep(wait); os.truncate(name, to)
+    while os.read(r, 1 << 16): pass
+    os.close(r); e = p.stderr.read(); return p.wait(), e
+@example("head -c -N, head -n -N: the file shrinks while it is printed")
+def _(w): d = b"".join(b"%d\n" % i for i in range(1, 60001))[:300000]; return [cut(w, ["head", o, n, "f"], "f", d, 100000) for o, n in (("-c", "-5"), ("-n", "-1"), ("-n", "-200"))]
+@example("head -n -N, tail -n N: the file is cut between the look at its size and the search")
+def _(w):
+    got = []
+    for words, to in ((["head", "-n", "-100", "f"], 1572864), (["head", "-n", "-100", "f"], 3139000), (["tail", "-n", "100", "f"], 1572864), (["tail", "-n", "100", "f"], 1572870)):
+        write("f", b"".join(b"%023d\n" % i for i in range(1, 131073))); p = subprocess.Popen(["strace", "-qq", "-o", "/dev/null", "-P", "f", "-e", "trace=lseek", "-e", "inject=lseek:delay_enter=700ms:when=1", f"{WHO[w]}/{words[0]}"] + words[1:], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        time.sleep(.35); os.truncate("f", to); out = p.stdout.read(); got.append((p.wait(), len(out), out[:60], out[-60:]))
+    return got
+
+# Memory that isn't given.
+
+@example("sort: a file that says it is empty, 12 MB allowed")
+def _(w): return [run(w, ["sort", "/proc/kallsyms"], limits(AS=12000)), run(w, ["sort"], limits(AS=12000), stdin=open("/proc/kallsyms"))]
+@example("sort: a thousand small files with long names, 6 MB allowed")
+def _(w):
+    d = "n" * 180; os.makedirs(d, exist_ok=True)
+    for i in range(1000): write(f"{d}/{i:04}", b"\n" * (76 if i < 999 else 876))
+    return [run(w, ["sort"] + [f"{d}/{i:04}" for i in range(1000)], limits(DATA=kb)) for kb in (4500, 6000, 7500)]
+@example("sort: 100 MB, less than that allowed, from a file and through a pipe")
+def _(w):
+    if not os.path.exists("large"): write("large", b"".join(b"%d some words to fill the line up\n" % (i * 7919 % 2500000) for i in range(2500000)))
+    return [run(w, ["sort", "large"], limits(AS=100000)), run(w, ["sort", "-k2,2", "-k1,1n"], limits(AS=60000), stdin=subprocess.Popen(["cat", "large"], stdout=subprocess.PIPE).stdout)]
+@example("sort: a file that grows from a few lines to 40 MB once its size is known, 30 MB allowed")
+def _(w):
+    one = b"".join(b"%d\n" % (i * 7919 % 200000) for i in range(200000)); write("g", one[:1000])
+    p = subprocess.Popen(["strace", "-f", "-qq", "-o", "/dev/null", "-P", "g", "-e", "trace=read,mmap", "-e", "inject=read,mmap:delay_enter=900ms:when=1", "sh", "-c", 'ulimit -v 30000; exec "$0" g', f"{WHO[w]}/sort"], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    time.sleep(.5)
+    with open("g", "ab") as f: f.write(one * 31)
+    out, e = p.communicate(); return p.returncode, len(out), hash(out), e
+@example("sums of files over 1 MB with little memory")
+def _(w):
+    write("f", b"\0" * 1048577)
+    return [(t, kind, kb, got) for t in ("md5sum", "sha1sum", "sha256sum", "sha384sum", "sha512sum", "b2sum") for kind, some in (("DATA", (750, 1000, 2000, 3000, 4500)), ("AS", (1500, 2750, 3500, 5250, 5500))) for kb in some for got in [run(w, [t, "f"], limits(**{kind: kb}))] if fair(t, kind, kb)]
+def fair(tool, kind, kb):
+    """Whether the original can start at all."""
+    key = tool, kind, kb
+    if key not in FAIR: FAIR[key] = run("gnu", [tool, "f"], limits(**{kind: kb}))[0] == 0
+    return FAIR[key]
+FAIR = {}
+@example("sums of files over 1 MB with so little memory that the original can't start: the right sum or a plain message")
+def _(w):
+    write("f", b"\0" * 1048577); bad = []
+    for t in ("sha1sum", "sha256sum", "b2sum"):
+        right = run("gnu", [t, "f"])
+        for kb in (1500, 2000, 2750, 3500, 4500, 5250, 5500):
+            got = run(w, [t, "f"], limits(AS=kb))
+            # Where nothing else is possible, the original's own message will do, but never a trap.
+            if w == "ours" and got != right and got != run("gnu", [t, "f"], limits(AS=kb)) and got != (1, b"", f"{t}: memory exhausted\n".encode()): bad.append((t, kb, got))
+    return bad
+@example("expr with a long text, a large pattern or deep brackets, and little memory")
+def _(w):
+    x = "a" * 120000; y = "ab/" * 40000; return [run(w, ["expr"] + e, limits(DATA=kb)) for e in ([x, ":", ".*"], [y, ":", ".*/\\([^/]*\\)b/$"], ["a", ":", "a\\{200\\}" * 40], ["length", x], ["("] * 250 + ["1"] + [")"] * 250) for kb in (700, 1500, 4000, 12000)]
+
+# Pipes.
+
+def drain(who, words, flags, size):
+    r, w = os.pipe2(flags); p = subprocess.Popen(words, executable=f"{WHO[who]}/{words[0]}", env=ENV, stdout=w); os.close(w); n = 0
+    while d := os.read(r, size): n += len(d); time.sleep(.001)
+    os.close(r); return n, p.wait()
+@example("a pipe that keeps packets apart: no byte is lost between two files")
+def _(w): write("a", (b"y" * 99 + b"\n") * 21011 + b"z" * 52); write("b", b"b\n" * 100); return [drain(w, c, os.O_DIRECT, 4096) for c in (["cat", "a", "b"], ["head", "-n", "-1", "a", "b"], ["tail", "-n", "+2", "a", "b"], ["head", "-c", "-5", "a"])]
+@example("a pipe keeps its size: who writes too much is stopped, and the next one finds it as it was")
+def _(w):
+    write("z", b"\0" * 2097152); got = []
+    for words in (["head", "-c", "1048576", "z"], ["cat", "z"], ["tail", "-c", "+2", "z"]):
+        r, o = os.pipe(); size = fcntl.fcntl(r, 1032); p = subprocess.Popen(words, executable=f"{WHO[w]}/{words[0]}", env=ENV, stdout=o); os.close(o); time.sleep(.3); after = fcntl.fcntl(r, 1032); os.read(r, 10); os.close(r); got.append((p.wait(), size == after))
+    return got
+@example("seq into a full pipe that isn't waited for")
+def _(w):
+    got = []
+    for words in (["seq", "100000"], ["seq", "1", "3", "900000"], ["seq", "9000000", "-7", "1"]):
+        r, o = os.pipe(); os.set_blocking(o, False); p = subprocess.run(words, executable=f"{WHO[w]}/{words[0]}", env=ENV, stdout=o, stderr=subprocess.PIPE); os.close(o); n = 0
+        while d := os.read(r, 1 << 16): n += len(d)
+        os.close(r); got.append((n, p.returncode, p.stderr))
+    return got
+
+# The start.
+
+@example("SIGILL blocked, and already waiting when the program starts")
+def _(w):
+    def before(waits):
+        def set():
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGILL})
+            if waits: os.kill(os.getpid(), signal.SIGILL)
+        return set
+    return [run(w, c, before(waits)) for waits in (False, True) for c in (["true"], ["seq", "3"], ["expr", "1", "+", "2"])]
+
+# Locales.
+
+@example("the order of texts, where only a part of the locale is a real one")
+def _(w):
+    envs = [e for e in ({"LC_COLLATE": "en_US.UTF-8"}, {"LC_CTYPE": "C", "LANG": "en_US.UTF-8"}, {"LC_COLLATE": "et_EE.UTF-8"}, {"LC_COLLATE": "tr_TR.UTF-8"}, {"LC_COLLATE": "en_US.iso88591"}) if all(v == "C" or v.lower().replace("-", "") in LOCALES for v in e.values())]
+    write("l", b"b\nB\na\nA\nz\nZ\ni\nI\n"); return [run(w, c, env={"PATH": "/usr/bin:/bin", **e}) for e in envs for c in (["expr", "a", "<", "B"], ["expr", "B", "<=", "a"], ["expr", "z", ">", "T"], ["expr", "a", "=", "A"], ["sort", "l"], ["uniq", "-i", "l"])]
+
+bad = 0; began = time.time()
+missing = [l for l in ("en_US.UTF-8", "et_EE.UTF-8", "tr_TR.UTF-8", "en_US.iso88591") if l.lower().replace("-", "") not in LOCALES]
+if missing: print("not installed, so not tried:", " ".join(missing))
+def short(x): s = repr(x); return s if len(s) < 260 else s[:255] + "..."
+for name, f in EXAMPLES:
+    if a.only and not any(o in name for o in a.only.split(",")): continue
+    got = {}
+    for w in WHO:
+        try: got[w] = f(w)
+        except Exception as e: got[w] = f"{type(e).__name__}: {e}"
+    if got["gnu"] != got["ours"] or isinstance(got["gnu"], str):
+        bad += 1; print(f"DIFFERS: {name}")
+        for g, o in zip(got["gnu"], got["ours"]) if not isinstance(got["gnu"], str) and not isinstance(got["ours"], str) and len(got["gnu"]) == len(got["ours"]) else [(got["gnu"], got["ours"])]:
+            if g != o: print(f"  gnu  {short(g)}\n  ours {short(o)}"); break
+    elif a.v: print("same:", name)
+print(f"{len(EXAMPLES)} examples, {bad} differ, {time.time() - began:.0f} seconds"); os.chdir("/"); shutil.rmtree(top); sys.exit(bad > 0)
