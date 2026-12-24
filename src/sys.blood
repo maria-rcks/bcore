@@ -89,6 +89,16 @@ pub shareable extern service Sys {
     /// Ours, in `pass.c`: passes at most `max` bytes of a file on and answers how many went out.
     @target(os: "linux") fn sys_pass_direct(fd: i32, max: i64) -> i64 = "pass_direct";
     @target(os: "linux") fn sys_pass_pipe(fd: i32, max: i64) -> i64 = "pass_pipe";
+    /// Ours, in `sum.c`: a second thread reads a file into two blocks in turns, while the other one is summed.
+    @target(os: "linux") fn sys_ahead_start(fd: i32, @ptr mut both: [u8], size: u64) -> i32 = "ahead_start";
+    @target(os: "linux") fn sys_ahead_next(@ptr mut both: [u8]) -> i64 = "ahead_next";
+    fn sys_md5_start(@ptr mut m: [u64]) = "md5_start";
+    fn sys_md5_more(@ptr mut m: [u64], data: [u8]) = "md5_more";
+    fn sys_md5_finish(@ptr mut m: [u64], @ptr mut sum: [u8]) = "md5_finish";
+    @target(os: "linux") fn sys_sum_wide() -> i32 = "sum_wide";
+    @target(os: "linux") fn sys_sha512_start(@ptr mut m: [u64], short: i32) = "sha512_start";
+    @target(os: "linux") fn sys_sha512_more(@ptr mut m: [u64], data: [u8]) = "sha512_more";
+    @target(os: "linux") fn sys_sha512_finish(@ptr mut m: [u64], @ptr mut sum: [u8], size: u64) = "sha512_finish";
     /// Ours, in `memory.c`: reads and writes once, for a small file.
     fn sys_pass_small(fd: i32) -> i64 = "pass_small";
     fn sys_ftruncate(fd: i32, size: i64) -> i32 = "ftruncate";

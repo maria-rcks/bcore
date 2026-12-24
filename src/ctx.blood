@@ -318,9 +318,7 @@ pub fn Ctx.copy_rest(mut c: Ctx, fd: i32, max: u64, mut buf: std.bytes.Bytes) ne
     let most: u64 = PIPE_BLOCK
     let first = true
     while left > 0 {
-        // After a file that was small, what comes is its end, and that needs no large buffer.
-        let ask = if first && fd != 0 && buf.cap() == 0 && c.out.len() > 0 { 200 } else { most }
-        let got = fill(mut buf, fd, if left < ask { left } else { ask })?
+        let got = fill(mut buf, fd, if left < most { left } else { most })?
         if got == 0 { return }
         // Asking what the output is pays only for a file that is large.
         let large = first && got == PIPE_BLOCK

@@ -257,7 +257,7 @@ bcore.uniq_key
 bcore.open_read
 bcore.uniq_firsts
 bcore.seq
-std.crypto.md5_compress_blocks
+md5_blocks
 bcore.env_path
 bcore.tee_run
 bcore.ByteMap.new

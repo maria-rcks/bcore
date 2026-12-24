@@ -100,9 +100,17 @@ priv fn tail_file(mut c: Ctx, fd: i32, want: TailWant, name: [u8]) needs { Sys, 
     let buf = std.bytes.Bytes.new()
     if want.start {
         let skip = if want.count > 0 { want.count - 1 } else { 0 }
-        if want.bytes { tail_skip_bytes(mut c, fd, skip, mut buf)? } else { tail_skip_lines(mut c, fd, skip, want.eol, mut buf)? }
+        let small = false
+        if want.bytes { tail_skip_bytes(mut c, fd, skip, mut buf)? } else { small = tail_skip_lines(mut c, fd, skip, want.eol, mut buf)? }
         // Once it prints from the start on, a failed read ends the whole run and not only this file.
-        try { c.copy_rest(fd, std.u64.MAX, mut buf)? } catch { std.os.Errno { code } => c.die(lines_unread(mut c, name), code) }
+        try {
+            // All that can come from a small file is its end, and that needs no large buffer.
+            if small && fd != 0 && file_info(fd) is .Some(i) && i.regular() {
+                if fill(mut buf, fd, 200)? == 0 { return }
+                c.put_block(buf)
+            }
+            c.copy_rest(fd, std.u64.MAX, mut buf)?
+        } catch { std.os.Errno { code } => c.die(lines_unread(mut c, name), code) }
         return
     }
     let .Some(span) = lines_span(fd) else { tail_keep(mut c, fd, want, mut buf)?; return }
@@ -135,18 +143,21 @@ priv fn tail_skip_bytes(mut c: Ctx, fd: i32, skip: u64, mut buf: std.bytes.Bytes
     c.tick(fd)
 }
 
-/// Passes `skip` lines and prints what the last read brought after them.
-priv fn tail_skip_lines(mut c: Ctx, fd: i32, skip: u64, eol: u8, mut buf: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+/// Passes `skip` lines and prints what the last read brought after them. Answers whether that was less than it asked for.
+priv fn tail_skip_lines(mut c: Ctx, fd: i32, skip: u64, eol: u8, mut buf: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } fails { std.os.Errno } {
     let left = skip
     let read: u64 = 0
+    let small = false
     while left > 0 {
         let got = fill(mut buf, fd, 65536)?
         if got == 0 { break }
+        small = got < 65536
         let to = lines_skip(buf, 0, mut left, eol)
         if to < got { c.put_whole(mut buf, to, 8192 - (read + to) % 8192) }
         read += got
     }
     c.tick(fd)
+    small
 }
 
 /// The end of an input whose size nobody knows: reads all of it and forgets what can't be the end.

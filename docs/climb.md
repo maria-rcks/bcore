@@ -46,6 +46,9 @@ Two runs of the same build differ by 1 to 3 in 100, `tee` and `cp` by up to 20, 
 | every small call | | 0.010 to 0.040 less | on a virtual machine a page that is touched costs about 0.0015 to 0.0028, a mapping 0.0026 and a system call 0.0003, so nearly all of it is fewer pages: 6 faults for `cat` instead of 18. The instructions of x86-64-v3 are tried, not asked for, because `cpuid` goes to the host, 0.0016 each time. A trace of small calls says which functions they run, and a search put those into as few stretches of 64 KB as it could, since the system maps that much at once. The variables are set by the start code and not loaded from the file, and the ones in use share a page with the small blocks. `cat` reads a small file into free room behind those. `tail` prints from the buffer it read into, and `md5sum` no longer maps a second one |
 | `env`, `timeout` | 0.72 | 0.62 | the environment is read from memory instead of from `/proc` |
 | `date` | 0.26 | 0.23 | one call to the system for the time. Finding the kernel's own code for it took three page faults |
+| `sha1sum`, `sha256sum`, `b2sum`, large | 138, 142, 253 | 106, 115, 174 | a second thread reads the file into one block of 2 MB while the other is summed. With small blocks or small pages it gains nothing. `b2sum` no longer hands large files to the original |
+| `md5sum`, large | 275, the original's | 255 | the same, and a routine that adds what was worked out last at the end of each step |
+| `sha384sum`, `sha512sum`, large | 288, the original's | 245 | the same, and rounds of which one half runs in the integer units and the other in the vector units. All 22 steps of a round in the four integer units took 7 cycles, now it is under 6. Only with AVX-512, otherwise the original does it |
 
 ## Measuring
 
@@ -56,6 +59,8 @@ What ran before counts as well. A program of 13 MB leaves the caches cold, and `
 ## Tried and undone
 
 - **`splice` for `cat`, `head` and `tail`.** uutils moves a file into a pipe this way in a third of the time. It is ruled out: `splice` hands the reader the file's own pages, so if the file is changed before the reader gets there, the reader sees the change. GNU's `cat` has copied the bytes by then, and bcore promises GNU's answer. These rows stay lost to uutils.
+- **Other ways into a pipe.** For a file of 201 MB, where a plain copy takes 88 ms, new large pages 54 and `splice` 31: a second thread that reads small blocks ahead 116, a file in memory in between 140, writing from a mapping of the file 90, three threads that prepare large pages 40.
+- **MD5 and all of SHA-512 in the vector units.** A sixth slower than in the integer units, on a Zen 4.
 - **32 KB reads for `cat`, `tail` and `wc`.** `wc -l` gained a tenth in one run, the others lost a tenth.
 
 - **Buffers on page boundaries, in pages of 2 MB, or of other sizes** for reading. From 16 KB to 1 MB all took the same time but for noise, and so did mapping the file.

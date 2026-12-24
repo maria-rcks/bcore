@@ -18,9 +18,10 @@ mkdir "$w/o"
 ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'clang -c '"$cflags"' -flto=full "$1" -o "$2/$(basename "$1").o"' _ {} "$w/o"
 # Runs first and hands over to the original on a processor without AVX2.
 clang -c -O2 -march=x86-64 -mno-sse -ffreestanding -fno-stack-protector -fno-pic -fno-jump-tables "$here/src/start.c" -o "$w/o/start.o"
-# Copying and memory, in place of the C library's, and passing files on.
+# Copying and memory, in place of the C library's, passing files on, and checksums.
 clang -c -O2 -march=x86-64-v3 -ffreestanding -fno-stack-protector -fno-pic "$here/src/memory.c" -o "$w/o/memory.o"
 clang -c -O2 -march=x86-64-v3 -ffreestanding -fno-stack-protector -fno-pic "$here/src/pass.c" -o "$w/o/pass.o"
+clang -c -O2 -march=x86-64-v3 -ffreestanding -fno-stack-protector -fno-pic "$here/src/sum.c" -o "$w/o/sum.o"
 # Every page that a call touches costs it a page fault. So what all calls run comes first and each tool's code stays
 # together, as src/order.txt has it. That lists the functions that small calls of every tool run, as
 # `qemu-x86_64 -d in_asm` tells it from a build without `-s`, arranged so that each call needs few stretches of 64 KB. Of the variables, those that

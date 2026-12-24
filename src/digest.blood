@@ -185,15 +185,13 @@ priv fn sum_names(rest: Vec<std.bytes.Bytes>) -> Vec<std.bytes.Bytes> {
     names
 }
 
-/// Whether we are the ones to read this input: not where the original is faster, and for MD5, which
-/// wants all of the data at once, only where the size is known.
+/// Whether we are the ones to read this input, and not the original where that is faster.
 priv fn sum_ours(kind: Sum, name: [u8]) -> bool needs { Sys, std.os.Libc } {
-    if kind == .Sha1 || kind == .Sha256 { return true }
+    if kind != .Sha384 && kind != .Sha512 { return true }
     let found = if std.bytes.eq(name, b"-") { file_info(0) } else { path_info(name) }
     // What can't be opened gets its message later.
     let .Some(i) = found else { return true }
-    if i.regular() { return i.size <= SUM_SMALL }
-    kind != .Md5 || i.mode & 0xf000 == 0x4000
+    !i.regular() || i.size <= SUM_SMALL || sum_fast()
 }
 
 /// Opens an operand. A first one that fails is reported here as well, unless its name may need quotes.
@@ -271,39 +269,94 @@ priv fn sum_hex(mut out: std.bytes.Bytes, sum: [u8]) {
     }
 }
 
+/// What a sum is made from, a block at a time. Once a file fills the first block, a second thread reads on and fills one
+/// block while the other is summed. The two lie one after the other in `buf`, in pages of 2 MB if there are any.
+priv struct SumFeed { fd: i32, ahead: bool = false, turn: u64 = 0, size: u64 = 0 }
+
+priv const SUM_AHEAD: u64 = 2097152
+
+/// Whether there is another block, which `SumFeed.block` then has.
+priv fn SumFeed.next(mut f: SumFeed, mut buf: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    if std.os.linux() && f.turn == 0 && f.size == SUM_CHUNK && file_info(f.fd) is .Some(i) && i.regular() && i.size > SUM_SMALL {
+        buf = std.bytes.Bytes.zeroed(SUM_AHEAD * 2)
+        f.ahead = Sys.sys_ahead_start(f.fd, mut buf.slice_mut(0, SUM_AHEAD * 2), SUM_AHEAD) != 0
+    }
+    if !f.ahead {
+        if f.size > 0 { f.turn = 2 }
+        f.size = fill(mut buf, f.fd, SUM_CHUNK)?
+        return f.size > 0
+    }
+    f.turn += 1
+    let n = Sys.sys_ahead_next(mut buf.slice_mut(0, SUM_AHEAD * 2))
+    if n < 0 { fail std.os.Errno { code: (-n).to_i32() } }
+    f.size = n.to_u64()
+    n > 0
+}
+
+priv fn SumFeed.block(f: SumFeed, buf: std.bytes.Bytes) -> [u8] {
+    let from = if f.ahead && f.turn % 2 == 0 { SUM_AHEAD } else { 0 }
+    buf.view_range(from, from + f.size)
+}
+
 /// Appends the sum of everything `fd` still has to `sum`.
 priv fn sum_of(kind: Sum, fd: i32, mut buf: std.bytes.Bytes, mut sum: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let f = SumFeed { fd }
     match kind {
         .Md5 => {
-            sum_slurp(fd, mut buf)?
-            sum.push_bytes(std.crypto.md5(buf))
+            let m: [u64; 11] = [0; 11]
+            Sys.sys_md5_start(mut m)
+            while f.next(mut buf)? { Sys.sys_md5_more(mut m, f.block(buf)) }
+            let end = std.bytes.Bytes.zeroed(16)
+            Sys.sys_md5_finish(mut m, mut end.slice_mut(0, 16))
+            sum.push_bytes(end)
         }
         .Sha1 => {
             let h = std.crypto.Sha1.new()
-            while fill(mut buf, fd, SUM_CHUNK)? > 0 { h.update(buf) }
+            while f.next(mut buf)? { h.update(f.block(buf)) }
             sum.push_bytes(h.finish())
         }
         .Sha256 => {
             let h = std.crypto.Sha256.new()
-            while fill(mut buf, fd, SUM_CHUNK)? > 0 { h.update(buf) }
+            while f.next(mut buf)? { h.update(f.block(buf)) }
             sum.push_bytes(h.finish())
         }
         .Sha384 => {
+            let more = f.next(mut buf)?
+            if f.size == SUM_CHUNK && sum_fast() { sum_512(mut f, 1, 48, mut buf, mut sum)?; return }
             let h = std.crypto.Sha384.new()
-            while fill(mut buf, fd, SUM_CHUNK)? > 0 { h.update(buf) }
+            while more { h.update(f.block(buf)); more = f.next(mut buf)? }
             sum.push_bytes(h.finish())
         }
         .Sha512 => {
+            let more = f.next(mut buf)?
+            if f.size == SUM_CHUNK && sum_fast() { sum_512(mut f, 0, 64, mut buf, mut sum)?; return }
             let h = std.crypto.Sha512.new()
-            while fill(mut buf, fd, SUM_CHUNK)? > 0 { h.update(buf) }
+            while more { h.update(f.block(buf)); more = f.next(mut buf)? }
             sum.push_bytes(h.finish())
         }
         .Blake2 => {
             let h = std.crypto.Blake2b.new()
-            while fill(mut buf, fd, SUM_CHUNK)? > 0 { h.update(buf) }
+            while f.next(mut buf)? { h.update(f.block(buf)) }
             sum.push_bytes(h.finish())
         }
     }
+}
+
+/// Whether SHA-512 is faster here than in the original. That takes AVX-512.
+priv fn sum_fast() -> bool needs { Sys, std.os.Libc } { std.os.linux() && Sys.sys_sum_wide() != 0 }
+
+/// SHA-512, or with `short` SHA-384, of the block that `f` has and all that follow.
+priv fn sum_512(mut f: SumFeed, short: i32, size: u64, mut buf: std.bytes.Bytes, mut sum: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let m: [u64; 25] = [0; 25]
+    Sys.sys_sha512_start(mut m, short)
+    loop {
+        Sys.sys_sha512_more(mut m, f.block(buf))
+        if !f.next(mut buf)? { break }
+        continue()
+    }
+    let end = std.bytes.Bytes.zeroed(size)
+    Sys.sys_sha512_finish(mut m, mut end.slice_mut(0, size), size)
+    sum.push_bytes(end)
 }
 
 /// Replaces what `buf` holds with everything `fd` still has.
