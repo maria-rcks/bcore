@@ -59,7 +59,9 @@ def give_back(name, args, data, d, **kw):
     if g[0] != o[0]: bad.append(f"gnu  {g[0]}\n  ours {o[0]}")
     if not o[1]: bad.append("not handed over, so this tests nothing")
     pipe = kw.get("file_at") is None
-    if pipe != ("dup2(" in o[2].split("execve(\"/usr/bin/" + args[0])[0]): bad.append("standard input wasn't replaced as expected")
+    # `sort` gets what was read as a file, and after it the pipe itself. The others get one file in place of the pipe.
+    before, _, after = o[2].partition("execve(\"/usr/bin/" + args[0]); parts = re.search(r'"/dev/fd/\d+", "-"\]', after.split("\n")[0]) is not None
+    if (pipe and args[0] != "sort") != ("dup2(" in before) or (pipe and args[0] == "sort") != parts: bad.append("standard input wasn't given back as expected")
     if args[0] != "sort" and o[3]: bad.append(f"a name on the disk: {o[3]}")
     if args[0] == "sort" and [x for x in o[3] if x.startswith("bcore")]: bad.append(f"a name on the disk: {o[3]}")
     if kw.get("inject") and "O_CREAT" not in o[2]: bad.append("the file with a name was never tried")
