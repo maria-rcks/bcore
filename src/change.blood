@@ -343,7 +343,7 @@ priv fn tee_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             outs[k] = -1
             live -= 1
         }
-        max = 65536
+        max = if got < 65536 { 65536 } else { 262144 }
     }
     for k in 1..outs.len() {
         if outs[k] < 0 { continue }

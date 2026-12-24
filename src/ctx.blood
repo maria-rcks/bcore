@@ -303,6 +303,7 @@ pub fn Ctx.pass_file(mut c: Ctx, fd: i32, out: Option<Info>, max: u64) -> u64 ne
     // Where standard input ends up after an error shows, so it is read as the original reads it.
     if !std.os.linux() || fd == 0 || c.out.len() > 0 { return 0 }
     let .Some(o) = out else { return 0 }
+    if o.regular() { return ctx_pass_range(mut c, fd, max) }
     if !o.memory && !o.pipe() { return 0 }
     let .Some(i) = file_info(fd) else { return 0 }
     if !i.regular() || o.pipe() && i.size < PASS_LEAST { return 0 }
@@ -310,6 +311,19 @@ pub fn Ctx.pass_file(mut c: Ctx, fd: i32, out: Option<Info>, max: u64) -> u64 ne
     let n = (if o.memory { Sys.sys_pass_direct(fd, most) } else { Sys.sys_pass_pipe(fd, most) }).to_u64()
     if n > 0 { c.wrote = true; c.given += n }
     n
+}
+
+/// `pass_file` from file to file. Where the kernel can't do that, the caller goes on, and meets any error itself.
+priv fn ctx_pass_range(mut c: Ctx, fd: i32, max: u64) -> u64 needs { Sys, std.os.Libc } {
+    let all: u64 = 0
+    while std.os.target() is .Linux && all < max {
+        let left = max - all
+        let n: i64 = try { Sys.sys_copy_range(fd, 0, 1, 0, if left < 1 << 30 { left } else { 1 << 30 }, 0)? } catch { std.os.Errno { .. } => 0 }
+        if n <= 0 { break }
+        all += n.to_u64()
+    }
+    if all > 0 { c.wrote = true; c.given += all }
+    all
 }
 
 /// Prints what is left in `fd`, at most `max` bytes, as it comes in. It never reads more than that.
