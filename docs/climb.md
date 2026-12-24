@@ -67,10 +67,11 @@ What ran before counts as well. A program of 13 MB leaves the caches cold, and `
 
 ## What comes next
 
-The rows that aren't won are in [all numbers](numbers.md). Three reasons are left:
+The rows that aren't won are in [all numbers](numbers.md). Four reasons are left:
 
 - **`cat` and `tail` of a large file into a pipe** stay behind uutils, see `splice` above. Three threads that prepare large pages come closest without it, and would only catch up with a reader that is itself the limit.
 - **`timeout true` and `nice true`** stay behind toybox, which starts no program.
+- **`sort t`, large,** loses to uutils only after a pause, see the note in all numbers. It would take less memory: the text and two records for each line are all in there at once.
 - **A new large file** from `cp`, `tee` or `>` takes the kernel the same time for everyone.
 
 ## What limits the rest

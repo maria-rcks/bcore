@@ -11,10 +11,10 @@ It is young, and it includes commands that delete and overwrite files. What it c
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
-  <img src="docs/numbers-light.svg" alt="Count the words in 201 MB: bcore 31 ms, GNU 210 ms, uutils 234 ms, toybox 239 ms, FreeBSD 353 ms, BusyBox 406 ms, sbase 3.3 s. Sort 201 MB: bcore 174 ms, uutils 188 ms, GNU 289 ms, sbase 625 ms, toybox 774 ms, BusyBox 1.2 s, FreeBSD 4.0 s. Sort by the second column: bcore 490 ms, GNU 783 ms, uutils 2.0 s, FreeBSD 11 s, sbase 23 s, toybox 31 s, BusyBox 31 s. Count repeated lines: bcore 77 ms, GNU 223 ms, uutils 229 ms, FreeBSD 454 ms, toybox 510 ms, sbase 564 ms, BusyBox 1.4 s. Print a small file: sbase 106 µs, BusyBox 108 µs, bcore 114 µs, toybox 130 µs, FreeBSD 281 µs, GNU 363 µs, uutils 551 µs. Pass a large file through a pipe: uutils 22 ms, FreeBSD 31 ms, BusyBox 36 ms, bcore 45 ms, GNU 56 ms, toybox 58 ms, sbase 155 ms." width="760">
+  <img src="docs/numbers-light.svg" alt="Count the words in 201 MB: bcore 59 ms, GNU 480 ms, uutils 646 ms, toybox 668 ms, FreeBSD 826 ms, BusyBox 826 ms, sbase 5.7 s. Sort 201 MB: uutils 436 ms, bcore 502 ms, GNU 672 ms, sbase 1.5 s, BusyBox 2.6 s, toybox 3.1 s, FreeBSD 8.9 s. Sort by the second column: bcore 1.1 s, GNU 2.1 s, uutils 2.2 s, FreeBSD 17 s, sbase 38 s, toybox 60 s, BusyBox 67 s. Count repeated lines: bcore 190 ms, uutils 424 ms, GNU 609 ms, toybox 909 ms, sbase 1.1 s, FreeBSD 1.1 s, BusyBox 2.7 s. Print a small file: bcore 250 µs, sbase 277 µs, BusyBox 290 µs, toybox 354 µs, FreeBSD 747 µs, GNU 1.0 ms, uutils 1.6 ms. Pass a large file through a pipe: uutils 50 ms, FreeBSD 67 ms, BusyBox 73 ms, bcore 106 ms, GNU 145 ms, toybox 236 ms, sbase 531 ms." width="760">
 </picture>
 
-Fastest in 63 of 100 tests, tied in 21, behind in 16. It is furthest behind, up to 2.4 times, where `cat`, `head` and `tail` only pass on a large file. [All numbers](docs/numbers.md)
+Fastest in 89 of 100 tests, tied in 6, behind in 5. It is furthest behind, up to 2.1 times, where `cat` and `tail` pass a large file on through a pipe. [All numbers](docs/numbers.md)
 
 ## Build
 

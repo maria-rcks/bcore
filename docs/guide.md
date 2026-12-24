@@ -4,7 +4,7 @@
 
 ## How much faster
 
-Fastest in 63 of 100 tests, tied in 21, behind in 16. It is furthest behind, up to 2.4 times in these tests and about 3 in a check on another machine, where `cat`, `head` and `tail` only pass on a large file: uutils lets the reader see changes made after `cat` has finished, and bcore doesn't. All files were in memory, so a disk adds its own time to every program.
+Fastest in 89 of 100 tests, tied in 6, behind in 5. It is furthest behind, up to 2.1 times, where `cat` and `tail` pass a large file on through a pipe. uutils is faster there because it lends the file's own pages, so that a reader sees changes made after `cat` has finished. With bcore it doesn't. All files were in memory, so a disk adds its own time to every program.
 
 [All tests](numbers.md)
 
