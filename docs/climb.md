@@ -48,7 +48,9 @@ Two runs of the same build differ by 1 to 3 in 100, `tee` and `cp` by up to 20, 
 | `date` | 0.26 | 0.23 | one call to the system for the time. Finding the kernel's own code for it took three page faults |
 | `sha1sum`, `sha256sum`, `b2sum`, large | 138, 142, 253 | 106, 115, 174 | a second thread reads the file into one block of 2 MB while the other is summed. With small blocks or small pages it gains nothing. `b2sum` no longer hands large files to the original |
 | `md5sum`, large | 275, the original's | 255 | the same, and a routine that adds what was worked out last at the end of each step |
-| `sha384sum`, `sha512sum`, large | 288, the original's | 245 | the same, and rounds of which one half runs in the integer units and the other in the vector units. All 22 steps of a round in the four integer units took 7 cycles, now it is under 6. Only with AVX-512, otherwise the original does it |
+| `sha384sum`, `sha512sum`, large, on a Zen 4 | 380, the original's | 351 | the same, and the schedule of the next two blocks is worked out beside the rounds of these. The half of each round that makes `a` runs in the vector units, because 22 steps are too many for four integer units |
+| the same on a Zen 5 | 179, the original's | 165 | with six integer units everything is faster there. A short trial on the first block decides, as the first version of this was 40 in 100 slower than the original on a Zen 5 |
+| `b2sum`, large, on a Zen 4 and a Zen 5 | 373, 156, the original's | 225, 132 | a second thread reads, and the same kind of trial chooses between Blood's routine in the vector units and one without them |
 | `sort t`, `sort` of the same lines mixed, large | 102, 353 | 82, 335 | four threads read the file into new memory and count its lines, and three of them fetch the memory for the records while the first one already fills it. After a pause, 111 before and 73 now. On a machine that then has to ask its host for the memory, that part alone took 160 with one thread and 57 with four |
 
 ## Measuring
@@ -62,6 +64,7 @@ What ran before counts as well. A program of 13 MB leaves the caches cold, and `
 - **`splice` for `cat`, `head` and `tail`.** uutils moves a file into a pipe this way in a third of the time. It is ruled out: `splice` hands the reader the file's own pages, so if the file is changed before the reader gets there, the reader sees the change. GNU's `cat` has copied the bytes by then, and bcore promises GNU's answer. These rows stay lost to uutils.
 - **Other ways into a pipe.** For a file of 201 MB, where a plain copy takes 88 ms, new large pages 54 and `splice` 31: a second thread that reads small blocks ahead 116, a file in memory in between 140, writing from a mapping of the file 90, three threads that prepare large pages 40.
 - **MD5 and all of SHA-512 in the vector units.** A sixth slower than in the integer units, on a Zen 4.
+- **Measuring on one kind of processor.** What gained 25 in 100 on a Zen 4 lost 40 on a Zen 5. Two kinds are the least.
 - **32 KB reads for `cat`, `tail` and `wc`.** `wc -l` gained a tenth in one run, the others lost a tenth.
 
 - **Buffers on page boundaries, in pages of 2 MB, or of other sizes** for reading. From 16 KB to 1 MB all took the same time but for noise, and so did mapping the file.

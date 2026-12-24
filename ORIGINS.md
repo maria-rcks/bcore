@@ -65,6 +65,8 @@ It knew the papers, Knuth, the psABI and the processor manuals from before and d
 
 **`expr`** is by the same agent. It worked out every rule by running Debian's `expr`, and read the manual besides. It looked at none of the other programs' source, nor at the pattern code of this owner's other projects. That the longest match can be found with a table of steps and places is common knowledge.
 
+BLAKE2b in `sum.c` follows RFC 7693 and is by the same agent.
+
 ## Not part of the program
 
 None of these files puts code of its own into the program.

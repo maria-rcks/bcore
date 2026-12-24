@@ -335,8 +335,18 @@ priv fn sum_of(kind: Sum, fd: i32, mut buf: std.bytes.Bytes, mut sum: std.bytes.
             sum.push_bytes(h.finish())
         }
         .Blake2 => {
+            let more = f.next(mut buf)?
+            if f.size == SUM_CHUNK && sum_plainer(f.block(buf)) {
+                let b: [u64; 25] = [0; 25]
+                Sys.sys_blake_start(mut b)
+                while more { Sys.sys_blake_more(mut b, f.block(buf)); more = f.next(mut buf)? }
+                let end = std.bytes.Bytes.zeroed(64)
+                Sys.sys_blake_finish(mut b, mut end.slice_mut(0, 64))
+                sum.push_bytes(end)
+                return
+            }
             let h = std.crypto.Blake2b.new()
-            while f.next(mut buf)? { h.update(f.block(buf)) }
+            while more { h.update(f.block(buf)); more = f.next(mut buf)? }
             sum.push_bytes(h.finish())
         }
     }
@@ -344,6 +354,29 @@ priv fn sum_of(kind: Sum, fd: i32, mut buf: std.bytes.Bytes, mut sum: std.bytes.
 
 /// Whether SHA-512 is faster here than in the original. That takes AVX-512.
 priv fn sum_fast() -> bool needs { Sys, std.os.Libc } { std.os.linux() && Sys.sys_sum_wide() != 0 }
+
+/// Whether BLAKE2b is faster without the vector units on this processor: a short trial of both ways.
+priv fn sum_plainer(d: [u8]) -> bool needs { Sys, std.os.Libc } {
+    if !std.os.linux() { return false }
+    let part = d[..16384]
+    let ours = std.u64.MAX
+    let theirs = std.u64.MAX
+    for _k in 0..3 {
+        let b: [u64; 25] = [0; 25]
+        Sys.sys_blake_start(mut b)
+        let from = Sys.sys_sum_clock()
+        Sys.sys_blake_more(mut b, part)
+        let middle = Sys.sys_sum_clock()
+        let h = std.crypto.Blake2b.new()
+        h.update(part)
+        let to = Sys.sys_sum_clock()
+        // Used, so that nobody leaves the work out.
+        if h.finish()[0] == 0 && theirs == 0 { return false }
+        if middle.wrapping_sub(from) < ours { ours = middle.wrapping_sub(from) }
+        if to.wrapping_sub(middle) < theirs { theirs = to.wrapping_sub(middle) }
+    }
+    ours < theirs
+}
 
 /// SHA-512, or with `short` SHA-384, of the block that `f` has and all that follow.
 priv fn sum_512(mut f: SumFeed, short: i32, size: u64, mut buf: std.bytes.Bytes, mut sum: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {

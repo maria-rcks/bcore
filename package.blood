@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "read", "write", "open", "close", "lseek", "fstat", "fcntl", "stat", "execv", "memmove", "_exit",
-            "__errno_location", "__error", "getenv", "getauxval", "start_barred", "pass_direct", "pass_pipe", "pass_small", "start_entry", "many_next", "many_counted", "memory_left", "memory_ahead", "ahead_start", "ahead_next", "md5_start", "md5_more", "md5_finish", "sum_wide", "sha512_start", "sha512_more", "sha512_finish", "ftruncate", "strlen", "access", "faccessat", "readlink", "getcwd", "nanosleep",
+            "__errno_location", "__error", "getenv", "getauxval", "start_barred", "pass_direct", "pass_pipe", "pass_small", "start_entry", "many_next", "many_counted", "memory_left", "memory_ahead", "ahead_start", "ahead_next", "md5_start", "md5_more", "md5_finish", "sum_wide", "sum_clock", "blake_start", "blake_more", "blake_finish", "sha512_start", "sha512_more", "sha512_finish", "ftruncate", "strlen", "access", "faccessat", "readlink", "getcwd", "nanosleep",
             "execve", "chdir", "nice", "setpgid", "signal", "sigprocmask", "sigtimedwait", "prctl", "raise", "kill",
             "waitpid", "putenv", "unlink", "fstatat", "umask", "mkdir", "rmdir", "utimensat", "getrandom", "symlink", "linkat", "chmod", "ioctl",
             "copy_file_range", "syscall", "rename", "unlinkat", "openat", "getdents", "isatty", "poll", "dup2", "localtime_r", "clock_gettime", "posix_spawn", "posix_spawnattr_*",

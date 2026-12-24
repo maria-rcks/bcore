@@ -136,6 +136,7 @@ static void md5_blocks(half *h, const byte *p, word n) {
 struct md5 { half h[4]; word size; byte rest[64]; };
 
 void *memcpy(void *restrict to, const void *restrict from, word n);
+void *memset(void *to, int value, word n);
 
 void md5_start(struct md5 *m) {
     *m = (struct md5){{0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476}, 0, {0}};
@@ -171,7 +172,7 @@ void md5_finish(struct md5 *m, byte *sum) {
 #define ROR(x, n) ((x) >> (n) | (x) << (64 - (n)))
 
 /* The bits after the point in the cube roots of the first 80 primes. */
-static const word sha_keys[80] = {
+static const word sha_keys[80] __attribute__((aligned(16))) = {
     0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc, 0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
     0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2, 0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
     0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65, 0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
@@ -201,49 +202,129 @@ WIDE static inline __attribute__((always_inline)) __m256i sha_next(const __m256i
     return _mm256_add_epi64(_mm256_add_epi64(w0, y), _mm256_add_epi64(s0, s1));
 }
 
-/* The schedules of two blocks with the keys added, two words of one block and two of the other in turns. */
-WIDE static void sha_plan(const byte *p, const byte *q, word *x) {
-    const __m256i swap = _mm256_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
+/* One step of the schedules of the two blocks at `p`, with the keys added: two words of one block, two of the other. */
+#define PLAN(k) { \
+    const __m256i swap = _mm256_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8); \
+    __m256i v; \
+    if ((k) < 8) v = _mm256_shuffle_epi8(_mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(p + (k) % 8 * 16))), _mm_loadu_si128((const __m128i *)(p + 128 + (k) % 8 * 16)), 1), swap); \
+    else v = sha_next(w, k); \
+    w[(k) & 7] = v; \
+    _mm256_store_si256((__m256i *)(to + 4 * (k)), _mm256_add_epi64(v, _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i *)(sha_keys + 2 * (k)))))); }
+
+WIDE static __attribute__((noinline)) void sha_plan(const byte *p, word *to) {
     __m256i w[8];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 40; k++) {
-        __m256i v = k < 8 ? _mm256_shuffle_epi8(_mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(p + k * 16))), _mm_loadu_si128((const __m128i *)(q + k * 16)), 1), swap) : sha_next(w, k);
-        w[k & 7] = v;
-        _mm256_store_si256((__m256i *)(x + 4 * k), _mm256_add_epi64(v, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(sha_keys + 2 * k)))));
-    }
+    for (int k = 0; k < 40; k++) PLAN(k)
 }
 
-/* A round has 22 steps for the integer units, of which many processors have only four. So only the half that makes the
- * new `e` runs there, and the half that makes the new `a` runs in the vector units. They need each other's values only
- * four rounds later. `h` becomes the new `e`, and `d` the new `a`, which is e - d + the majority + the turned a. */
+/* Eight rounds from `x`, and beside them two steps of the plan for the next two blocks, which the processor does at the
+ * same time. */
+#define EIGHT(ROUND, i, x) \
+    PLAN(2 * (i)) \
+    ROUND(a, b, c, d, e, f, g, h, (x)) ROUND(h, a, b, c, d, e, f, g, (x) + 1) ROUND(g, h, a, b, c, d, e, f, (x) + 4) ROUND(f, g, h, a, b, c, d, e, (x) + 5) \
+    PLAN(2 * (i) + 1) \
+    ROUND(e, f, g, h, a, b, c, d, (x) + 8) ROUND(d, e, f, g, h, a, b, c, (x) + 9) ROUND(c, d, e, f, g, h, a, b, (x) + 12) ROUND(b, c, d, e, f, g, h, a, (x) + 13)
+#define EIGHTY(ROUND, i, x) \
+    EIGHT(ROUND, i, x) EIGHT(ROUND, i + 1, x + 16) EIGHT(ROUND, i + 2, x + 32) EIGHT(ROUND, i + 3, x + 48) EIGHT(ROUND, i + 4, x + 64) \
+    EIGHT(ROUND, i + 5, x + 80) EIGHT(ROUND, i + 6, x + 96) EIGHT(ROUND, i + 7, x + 112) EIGHT(ROUND, i + 8, x + 128) EIGHT(ROUND, i + 9, x + 144)
+
+/* The first way: everything in the integer units. `m` is b ^ c, which the round before has worked out as a ^ b. */
+#define WHOLE(a, b, c, d, e, f, g, h, at) { \
+    word t, u, v; \
+    __asm__("addq %[_x], %[_h]\n rorxq $14, %[_e], %[u]\n rorxq $18, %[_e], %[t]\n andnq %[_g], %[_e], %[v]\n xorq %[t], %[u]\n addq %[v], %[_h]\n" \
+            "rorxq $41, %[_e], %[t]\n movq %[_e], %[v]\n xorq %[t], %[u]\n andq %[_f], %[v]\n addq %[v], %[_h]\n rorxq $28, %[_a], %[v]\n addq %[u], %[_h]\n" \
+            "rorxq $34, %[_a], %[u]\n movq %[_a], %[t]\n xorq %[u], %[v]\n xorq %[_b], %[t]\n addq %[_h], %[_d]\n rorxq $39, %[_a], %[u]\n andq %[t], %[m]\n" \
+            "xorq %[u], %[v]\n xorq %[_b], %[m]\n addq %[m], %[_h]\n movq %[t], %[m]\n addq %[v], %[_h]\n" \
+            : [_d] "+r"(d), [_h] "+r"(h), [m] "+r"(m), [t] "=&r"(t), [u] "=&r"(u), [v] "=&r"(v) \
+            : [_a] "r"(a), [_b] "r"(b), [_e] "r"(e), [_f] "r"(f), [_g] "r"(g), [_x] "m"(*(at)) : "cc"); }
+
+/* The second: a round has 22 steps for the integer units, and a processor with only four of them is faster if the half
+ * that makes the new `a` runs in the vector units. The halves need each other's values only four rounds later. `h`
+ * becomes the new `e`, and `d` the new `a`, which is e - d + the majority + the turned a. */
 #define SPLIT(a, b, c, d, e, f, g, h, at) { \
     h += (word)_mm_cvtsi128_si64(_mm_add_epi64(d, _mm_loadu_si128((const __m128i *)(at)))); STAY(h); h += ~e & g; STAY(h); h += e & f; STAY(h); \
     word u = ROR(e, 14) ^ ROR(e, 18); STAY(u); h += u ^ ROR(e, 41); STAY(h); \
     d = _mm_sub_epi64(_mm_cvtsi64_si128((long long)h), d); STAYV(d); d = _mm_add_epi64(d, _mm_ternarylogic_epi64(a, b, c, 0xe8)); STAYV(d); \
     d = _mm_add_epi64(d, _mm_ternarylogic_epi64(_mm_ror_epi64(a, 28), _mm_ror_epi64(a, 34), _mm_ror_epi64(a, 39), 0x96)); STAYV(d); }
-
-WIDE static __attribute__((noinline)) void sha_rounds(word *s, const word *x) {
-    __m128i a = _mm_cvtsi64_si128((long long)s[0]), b = _mm_cvtsi64_si128((long long)s[1]), c = _mm_cvtsi64_si128((long long)s[2]), d = _mm_cvtsi64_si128((long long)s[3]);
-    word e = s[4], f = s[5], g = s[6], h = s[7];
-    for (const word *end = x + 160; x != end; x += 16) {
-        SPLIT(a, b, c, d, e, f, g, h, x) SPLIT(d, a, b, c, h, e, f, g, x + 1)
-        SPLIT(c, d, a, b, g, h, e, f, x + 4) SPLIT(b, c, d, a, f, g, h, e, x + 5)
-        SPLIT(a, b, c, d, e, f, g, h, x + 8) SPLIT(d, a, b, c, h, e, f, g, x + 9)
-        SPLIT(c, d, a, b, g, h, e, f, x + 12) SPLIT(b, c, d, a, f, g, h, e, x + 13)
+/* Both blocks at `x`, and meanwhile the plan of the two at `p`. */
+WIDE static __attribute__((noinline)) void sha_whole(word *s, const word *x, const byte *p, word *to) {
+    __m256i w[8];
+    {
+        word a = s[0], b = s[1], c = s[2], d = s[3], e = s[4], f = s[5], g = s[6], h = s[7], m = b ^ c;
+        EIGHTY(WHOLE, 0, x)
+        s[0] += a; s[1] += b; s[2] += c; s[3] += d; s[4] += e; s[5] += f; s[6] += g; s[7] += h;
     }
-    s[0] += (word)_mm_cvtsi128_si64(a); s[1] += (word)_mm_cvtsi128_si64(b); s[2] += (word)_mm_cvtsi128_si64(c); s[3] += (word)_mm_cvtsi128_si64(d);
-    s[4] += e; s[5] += f; s[6] += g; s[7] += h;
+    {
+        word a = s[0], b = s[1], c = s[2], d = s[3], e = s[4], f = s[5], g = s[6], h = s[7], m = b ^ c;
+        EIGHTY(WHOLE, 10, x + 2)
+        s[0] += a; s[1] += b; s[2] += c; s[3] += d; s[4] += e; s[5] += f; s[6] += g; s[7] += h;
+    }
 }
 
-WIDE static void sha_blocks(word *s, const byte *p, word n) {
-    /* The last word is read together with the one behind it. */
-    word x[164] __attribute__((aligned(32)));
-    for (; n; n -= 2, p += 256) {
-        sha_plan(p, n > 1 ? p + 128 : p, x);
-        sha_rounds(s, x);
-        if (n == 1) return;
-        sha_rounds(s, x + 2);
+WIDE static __attribute__((noinline)) void sha_split(word *s, const word *x, const byte *p, word *to) {
+    __m256i w[8];
+    for (int block = 0; block < 2; block++, x += 2) {
+        __m128i a = _mm_cvtsi64_si128((long long)s[0]), b = _mm_cvtsi64_si128((long long)s[1]), c = _mm_cvtsi64_si128((long long)s[2]), d = _mm_cvtsi64_si128((long long)s[3]);
+        word e = s[4], f = s[5], g = s[6], h = s[7];
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 20; i++) {
+            const word *at = x + 8 * i;
+            if (block) PLAN(20 + i) else PLAN(i)
+            SPLIT(a, b, c, d, e, f, g, h, at) SPLIT(d, a, b, c, h, e, f, g, at + 1) SPLIT(c, d, a, b, g, h, e, f, at + 4) SPLIT(b, c, d, a, f, g, h, e, at + 5)
+        }
+        s[0] += (word)_mm_cvtsi128_si64(a); s[1] += (word)_mm_cvtsi128_si64(b); s[2] += (word)_mm_cvtsi128_si64(c); s[3] += (word)_mm_cvtsi128_si64(d);
+        s[4] += e; s[5] += f; s[6] += g; s[7] += h;
     }
+}
+
+/* A single block, without a plan beside it. */
+static void sha_one(word *s, const word *x) {
+    word a = s[0], b = s[1], c = s[2], d = s[3], e = s[4], f = s[5], g = s[6], h = s[7], m = b ^ c;
+    for (int i = 0; i < 10; i++, x += 16) {
+        WHOLE(a, b, c, d, e, f, g, h, x) WHOLE(h, a, b, c, d, e, f, g, x + 1) WHOLE(g, h, a, b, c, d, e, f, x + 4) WHOLE(f, g, h, a, b, c, d, e, x + 5)
+        WHOLE(e, f, g, h, a, b, c, d, x + 8) WHOLE(d, e, f, g, h, a, b, c, x + 9) WHOLE(c, d, e, f, g, h, a, b, x + 12) WHOLE(b, c, d, e, f, g, h, a, x + 13)
+    }
+    s[0] += a; s[1] += b; s[2] += c; s[3] += d; s[4] += e; s[5] += f; s[6] += g; s[7] += h;
+}
+
+typedef void sha_way(word *s, const word *x, const byte *p, word *to);
+
+static void sha_run(word *s, const byte *p, word n, sha_way *way) {
+    /* The last word is read together with the one behind it. */
+    word plan[2][164] __attribute__((aligned(32)));
+    int now = 0;
+    if (n >= 2) sha_plan(p, plan[0]);
+    for (; n >= 2; n -= 2, p += 256, now ^= 1) way(s, plan[now], n >= 4 ? p + 256 : p, plan[now ^ 1]);
+    if (n) {
+        /* A single one goes beside an empty one. */
+        byte two[256];
+        memcpy(two, p, 128);
+        memset(two + 128, 0, 128);
+        sha_plan(two, plan[0]);
+        sha_one(s, plan[0]);
+    }
+}
+
+/* Which way is faster here. Processors differ, and so may the next ones, so both get a short trial. */
+word sum_clock(void) {
+    half low, high;
+    __asm__ volatile("lfence\n rdtsc" : "=a"(low), "=d"(high));
+    return (word)high << 32 | low;
+}
+
+static void sha_blocks(word *s, const byte *p, word n) {
+    static sha_way *best;
+    if (!best && n >= 64) {
+        word took[2] = {~0ul, ~0ul}, t[8] = {0};
+        for (int k = 0; k < 6; k++) {
+            word at = sum_clock();
+            sha_run(t, p, 64, k % 2 ? sha_split : sha_whole);
+            at = sum_clock() - at;
+            if (at < took[k % 2]) took[k % 2] = at;
+        }
+        best = took[1] < took[0] ? sha_split : sha_whole;
+    }
+    sha_run(s, p, n, best ? best : sha_whole);
 }
 
 /* A sum in progress. Blood keeps it as 25 words. */
@@ -280,4 +361,66 @@ void sha512_finish(struct sha *m, byte *sum, word n) {
     sha512_more(m, (const byte *)bits, 16);
     for (int i = 0; i < 8; i++) m->h[i] = __builtin_bswap64(m->h[i]);
     memcpy(sum, m->h, n);
+}
+
+/* BLAKE2b in the integer units, from RFC 7693. Blood's own works in the vector units, which is faster on some processors
+ * and slower on others. */
+struct blake { word h[8], size; byte rest[128]; };
+
+#define MIX(a, b, c, d, x, y) a += b + m[x]; d = ROR(d ^ a, 32); c += d; b = ROR(b ^ c, 24); a += b + m[y]; d = ROR(d ^ a, 16); c += d; b = ROR(b ^ c, 63);
+#define TWELFTH(s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, sa, sb, sc, sd, se, sf) \
+    MIX(v0, v4, v8, vc, s0, s1) MIX(v1, v5, v9, vd, s2, s3) MIX(v2, v6, va, ve, s4, s5) MIX(v3, v7, vb, vf, s6, s7) \
+    MIX(v0, v5, va, vf, s8, s9) MIX(v1, v6, vb, vc, sa, sb) MIX(v2, v7, v8, vd, sc, sd) MIX(v3, v4, v9, ve, se, sf)
+
+static const word blake_first[8] = {0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1, 0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179};
+
+/* `size` counts the bytes before these blocks, and `last` is all ones for the one at the end. */
+static void blake_blocks(word *h, const byte *p, word n, word size, word step, word last) {
+    const word *iv = blake_first;
+    word m[16];
+    for (; n; n--, p += 128) {
+        size += step;
+        memcpy(m, p, 128);
+        word v0 = h[0], v1 = h[1], v2 = h[2], v3 = h[3], v4 = h[4], v5 = h[5], v6 = h[6], v7 = h[7];
+        word v8 = iv[0], v9 = iv[1], va = iv[2], vb = iv[3], vc = iv[4] ^ size, vd = iv[5], ve = iv[6] ^ last, vf = iv[7];
+        TWELFTH(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15) TWELFTH(14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3)
+        TWELFTH(11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4) TWELFTH(7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8)
+        TWELFTH(9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13) TWELFTH(2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9)
+        TWELFTH(12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11) TWELFTH(13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10)
+        TWELFTH(6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5) TWELFTH(10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0)
+        TWELFTH(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15) TWELFTH(14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3)
+        h[0] ^= v0 ^ v8; h[1] ^= v1 ^ v9; h[2] ^= v2 ^ va; h[3] ^= v3 ^ vb; h[4] ^= v4 ^ vc; h[5] ^= v5 ^ vd; h[6] ^= v6 ^ ve; h[7] ^= v7 ^ vf;
+    }
+}
+
+void blake_start(struct blake *b) {
+    memcpy(b->h, blake_first, 64);
+    b->h[0] ^= 0x01010040; /* 64 bytes of sum, no key, one leaf */
+    b->size = 0;
+}
+
+/* The last block has a mark of its own, so a full one waits until more comes. */
+void blake_more(struct blake *b, const byte *p, word n) {
+    if (!n) return;
+    word had = b->size ? (b->size - 1) % 128 + 1 : 0;
+    if (had) {
+        word take = n < 128 - had ? n : 128 - had;
+        memcpy(b->rest + had, p, take);
+        b->size += take;
+        p += take;
+        n -= take;
+        if (!n) return;
+        blake_blocks(b->h, b->rest, 1, b->size - 128, 128, 0);
+    }
+    word whole = (n - 1) / 128;
+    blake_blocks(b->h, p, whole, b->size, 128, 0);
+    memcpy(b->rest, p + whole * 128, n - whole * 128);
+    b->size += n;
+}
+
+void blake_finish(struct blake *b, byte *sum) {
+    word had = b->size ? (b->size - 1) % 128 + 1 : 0;
+    memset(b->rest + had, 0, 128 - had);
+    blake_blocks(b->h, b->rest, 1, b->size, 0, ~0ul);
+    memcpy(sum, b->h, 64);
 }
