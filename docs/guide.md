@@ -1,10 +1,10 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 36 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One static file of 0.7 MB answers to all of the names, and gives the same answers as GNU coreutils 9.7 in everything compared so far.
+`cat`, `sort`, `cp` and 36 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One static file of 0.8 MB answers to all of the names, and gives the same answers as GNU coreutils 9.7 in everything compared so far.
 
 ## How much faster
 
-Fastest in 89 of 100 tests, tied in 6, behind in 5. It is furthest behind, up to 2.1 times, where `cat` and `tail` pass a large file on through a pipe. uutils is faster there because it lends the file's own pages, so that a reader sees changes made after `cat` has finished. With bcore it doesn't. All files were in memory, so a disk adds its own time to every program.
+Fastest in 89 of 102 tests, tied in 9, behind in 4. It is furthest behind, up to 2.5 times, where `cat` and `tail` pass a large file on through a pipe. uutils is faster there because it lends the file's own pages, so that a reader sees changes made after `cat` has finished. With bcore it doesn't. All files were in memory, so a disk adds its own time to every program.
 
 [All tests](numbers.md)
 
