@@ -88,7 +88,6 @@ pub shareable extern service Sys {
     @target(os: "linux") fn sys_start_entry(i: u64) -> u64 = "start_entry";
     /// Ours, in `pass.c`: passes at most `max` bytes of a file on and answers how many went out.
     @target(os: "linux") fn sys_pass_direct(fd: i32, max: i64) -> i64 = "pass_direct";
-    @target(os: "linux") fn sys_pass_pipe(fd: i32, max: i64) -> i64 = "pass_pipe";
     /// Ours, in `sum.c`: a second thread reads a file into two blocks in turns, while the other one is summed.
     @target(os: "linux") fn sys_ahead_start(fd: i32, @ptr mut both: [u8], size: u64) -> i32 = "ahead_start";
     @target(os: "linux") fn sys_ahead_next(@ptr mut both: [u8]) -> i64 = "ahead_next";
