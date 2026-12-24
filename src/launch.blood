@@ -159,22 +159,16 @@ priv fn launch_exec(file: [u8], args: CWords, vars: Option<CWords>) -> i32 needs
 
 /// Every entry this process was started with, in order, even those without a name.
 priv fn env_entries() -> Option<Vec<std.bytes.Bytes>> needs { Sys, std.os.Libc } {
-    let all = std.bytes.Bytes.with_capacity(16384)
-    let ok = try {
-        let fd = open_read(b"/proc/self/environ")?
-        defer { let _ = Sys.sys_close(fd) }
-        while fill_more(mut all, fd, 8192)? > 0 {}
-        true
-    } catch { std.os.Errno { .. } => false }
-    if !ok { return .None }
+    if !std.os.linux() { return .None }
     let list: Vec<std.bytes.Bytes> = []
-    let at: u64 = 0
-    while at < all.len() {
-        let end = std.bytes.find_byte(all.view_of(), at, all.len(), 0)
-        list.push(own(all.view_of()[at..end]))
-        at = end + 1
+    let i: u64 = 0
+    loop {
+        let at = Sys.sys_start_entry(i)
+        if at == 0 { return .Some(list) }
+        list.push(text_at(at))
+        i += 1
+        continue()
     }
-    .Some(list)
 }
 
 /// Whether `entry` sets the variable that `key` names, `key` ending in its `=`.
@@ -375,7 +369,7 @@ priv fn time_spec(ns: u64) -> std.os.Timespec { std.os.Timespec { sec: (ns / SEC
 /// A clock that nobody can set.
 priv fn time_now() -> u64 needs { Sys, std.os.Libc } {
     let t = time_spec(0)
-    let _ = Sys.sys_clock(1, mut t)
+    let _ = clock_now(1, mut t)
     t.sec.to_u64() * SECOND + t.nsec.to_u64()
 }
 

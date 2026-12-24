@@ -23,16 +23,30 @@ clang -c -O2 -march=x86-64-v3 -ffreestanding -fno-stack-protector -fno-pic "$her
 clang -c -O2 -march=x86-64-v3 -ffreestanding -fno-stack-protector -fno-pic "$here/src/pass.c" -o "$w/o/pass.o"
 # Every page that a call touches costs it a page fault. So what all calls run comes first and each tool's code stays
 # together, as src/order.txt has it. That lists the functions that small calls of every tool run, as
-# `qemu-x86_64 -d in_asm` tells it from a build without `-s`, arranged so that each call needs few stretches of 64 KB. Of the variables, the room for blocks comes
-# first and what every call uses right behind it: large blocks are cut from the end of the room, and the last bytes of
-# one then share a page with those. In the compiled code a hash follows each name, and for some a second one.
+# `qemu-x86_64 -d in_asm` tells it from a build without `-s`, arranged so that each call needs few stretches of 64 KB. Of the variables, those that
+# every call writes to come first and the room for blocks right behind, so that a small call needs a single page. In the compiled code a hash follows each name, and for some a second one.
 grep -h '^define ' "$w"/ir/*.ll | grep -o '@"\{0,1\}[^"(]*' | tr -d '@"' |
   sed -E 'h; s/\$[0-9a-f]{16,}$//; /^__blood_drop/!s/_[0-9a-f]{16,}$//; s/^blood\$bcore_bcore\./bcore./; s/^blood\$//; G; s/\n/ /' > "$w/names"
 awk 'NR == FNR { all[$1] = all[$1] $2 "\n"; next } $1 in all { printf "%s", all[$1]; next } { print $1 }' "$w/names" "$here/src/order.txt" > "$w/order"
 echo 'unsigned char room[512 << 10] __attribute__((aligned(64)));' | clang -c -O2 -fno-pic -flto=full --target=x86_64-unknown-linux-gnu -x c - -o "$w/room.o"
+# What a crash prints is never needed at the start, so it goes behind the code instead of in front of it.
+echo 'SECTIONS { .blood_blame : { *(.blood_blame) } } INSERT AFTER .text;' > "$w/layout.ld"
 m=${MUSL:-/usr/lib/x86_64-linux-musl}
 clang -O2 -march=x86-64-v3 -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections -Wl,-O2 -Wl,-s -Wl,--build-id=none \
-  -Wl,-z,norelro -Wl,-z,noseparate-code -Wl,--no-rosegment -Wl,-e,core_start \
+  -Wl,-z,norelro -Wl,-z,noseparate-code -Wl,--no-rosegment -Wl,-e,core_start -Wl,-T,"$w/layout.ld" \
   -Wl,--symbol-ordering-file="$w/order" -Wl,--no-warn-symbol-ordering "$m/crt1.o" "$w"/o/*.o "$m/libc.a" "$(clang --print-libgcc-file-name)" "$w/room.o" -o "$out"
+# The first values of the variables move into start_image in start.c, see there.
+number() { od -An -v -t "u$3" -j "$2" -N "$3" "$1" | tr -d ' '; }
+bytes() { local v=$1 i; for i in 1 2 3 4 5 6 7 8; do printf "\\x$(printf %02x $((v & 255)))"; v=$((v >> 8)); done; }
+put() { dd of="$out" bs=1 seek="$1" conv=notrunc status=none; }
+image=$(grep -abo 'bcore variables go here' "$out" | head -n 1 | cut -d: -f1); moved=
+for ((i = 0, p = 64; i < $(number "$out" 56 2); i++, p += 56)); do
+  [ "$(number "$out" $p 4)$(number "$out" $((p + 4)) 4)" = 16 ] || continue  # PT_LOAD, to be read and written
+  from=$(number "$out" $((p + 8)) 8); at=$(number "$out" $((p + 16)) 8); size=$(number "$out" $((p + 32)) 8); words=$(((size + 7) / 8))
+  [ $words -le 128 ] && [ $((at % 4096)) = 0 ] || break
+  tail -c +$((from + 1)) "$out" | head -c "$size" > "$w/values"
+  put $((image + 40)) < "$w/values"; bytes "$at" | put $((image + 24)); bytes $words | put $((image + 32)); bytes 0 | put $((p + 32)); moved=1
+done
+[ -n "$image" ] && [ -n "$moved" ] || { echo "the variables didn't fit into start_image; check build.sh" >&2; rm "$out"; exit 1; }
 # bcore knows itself by the mark in start.c. Without it, two copies could start each other for ever.
 head -c 1024 "$out" | grep -aq blood-tool || { echo "the mark isn't at the start of the file; check build.sh" >&2; rm "$out"; exit 1; }

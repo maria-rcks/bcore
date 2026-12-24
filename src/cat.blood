@@ -66,6 +66,17 @@ pub fn cat(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
                                 if c.pass_file(fd, out_is, std.u64.MAX) > 0 { c.close(fd); continue }
                             }
                             while true {
+                                if most == 65536 {
+                                    let n = c.pass_small(fd)?
+                                    if n is .Some(got) {
+                                        if got == 0 { break }
+                                        if got == most {
+                                            most = block
+                                            if !tried { tried = true; let _ = c.pass_file(fd, out_is, std.u64.MAX) }
+                                        }
+                                        continue()
+                                    }
+                                }
                                 // A small file is done with a small buffer.
                                 let got = fill(mut buf, fd, most)?
                                 if got == 0 { break }

@@ -143,7 +143,7 @@ priv fn tail_skip_lines(mut c: Ctx, fd: i32, skip: u64, eol: u8, mut buf: std.by
         let got = fill(mut buf, fd, 65536)?
         if got == 0 { break }
         let to = lines_skip(buf, 0, mut left, eol)
-        if to < got { tail_put(mut c, buf.view_range(to, got), read + to) }
+        if to < got { c.put_whole(mut buf, to, 8192 - (read + to) % 8192) }
         read += got
     }
     c.tick(fd)

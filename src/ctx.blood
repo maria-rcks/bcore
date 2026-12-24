@@ -168,6 +168,23 @@ pub fn Ctx.put_block(mut c: Ctx, data: [u8]) needs { Sys, std.os.Libc } {
     c.pass()
 }
 
+/// `put_block` for `buf[from..]`, as a block of `first` bytes and one with the rest. Where nothing else is waiting, `buf`
+/// itself becomes what waits, and is new and empty afterwards: a copy would need as many pages again.
+pub fn Ctx.put_whole(mut c: Ctx, mut buf: std.bytes.Bytes, from: u64, first: u64) needs { Sys, std.os.Libc } {
+    let len = buf.len()
+    let split = if first < len - from { from + first } else { len }
+    if c.out.len() > 0 || len - from >= LARGE {
+        c.put_block(buf.view_range(from, split))
+        if split < len { c.put_block(buf.view_range(split, len)) }
+        return
+    }
+    if from == len { return }
+    ctx_hold(mut c, split - from)
+    if split < len { ctx_hold(mut c, len - split) }
+    buf.consume(from)
+    c.out = std.mem.take(mut buf)
+}
+
 /// `put_block` for a line that `head` and `tail` print without looking whether that works. If it doesn't, what
 /// was held is gone, and only the end reports it.
 pub fn Ctx.put_blind(mut c: Ctx, data: [u8]) needs { Sys, std.os.Libc } {
@@ -265,6 +282,21 @@ pub fn Ctx.put_now(mut c: Ctx, data: [u8]) needs { Sys, std.os.Libc } {
     if code != 0 { ctx_lose(mut c, code) }
 }
 
+/// Reads once and prints that at once, for a tool with nothing waiting that notices a failure at once. Answers how much
+/// it was, or `None` if there is no room for it.
+pub fn Ctx.pass_small(mut c: Ctx, fd: i32) -> Option<u64> needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let n = Sys.sys_pass_small(fd)
+    if n == -8192 { return .None }
+    if n < -4096 {
+        c.wrote = true
+        c.last_code = (-4096 - n).to_i32()
+        ctx_lose(mut c, (-4096 - n).to_i32())
+    }
+    if n < 0 { fail std.os.Errno { code: (-n).to_i32() } }
+    if n > 0 { c.wrote = true; c.given += n.to_u64() }
+    .Some(n.to_u64())
+}
+
 /// Lets the kernel pass on as much of the file `fd` as it can, at most `max` bytes, where the output `out` allows it.
 /// Answers how much that was. What is left, and any error, is for the caller to meet by reading and writing.
 pub fn Ctx.pass_file(mut c: Ctx, fd: i32, out: Option<Info>, max: u64) -> u64 needs { Sys, std.os.Libc } {
@@ -286,7 +318,9 @@ pub fn Ctx.copy_rest(mut c: Ctx, fd: i32, max: u64, mut buf: std.bytes.Bytes) ne
     let most: u64 = PIPE_BLOCK
     let first = true
     while left > 0 {
-        let got = fill(mut buf, fd, if left < most { left } else { most })?
+        // After a file that was small, what comes is its end, and that needs no large buffer.
+        let ask = if first && fd != 0 && buf.cap() == 0 && c.out.len() > 0 { 200 } else { most }
+        let got = fill(mut buf, fd, if left < ask { left } else { ask })?
         if got == 0 { return }
         // Asking what the output is pays only for a file that is large.
         let large = first && got == PIPE_BLOCK
@@ -479,7 +513,7 @@ priv fn ctx_scratch_in(dir: [u8]) -> i32 needs { Sys, std.os.Libc } fails { std.
     let _ = Sys.sys_sigprocmask(if std.os.linux() { 0 } else { 1 }, SigSet { bits: [std.u64.MAX; 16] }, mut old)
     defer { let _ = Sys.sys_sigprocmask(if std.os.linux() { 2 } else { 3 }, old, mut unused) }
     let now = std.os.Timespec { sec: 0, nsec: 0 }
-    let _ = Sys.sys_clock(0, mut now)
+    let _ = clock_now(0, mut now)
     let n = now.sec.to_u64().wrapping_mul(1_000_000_000).wrapping_add(now.nsec.to_u64())
     let tries: u64 = 0
     loop {

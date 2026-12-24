@@ -45,7 +45,8 @@ pub shareable extern service Sys {
     fn sys_raise(sig: i32) -> i32 = "raise";
     fn sys_kill(pid: i32, sig: i32) -> i32 = "kill";
     fn sys_waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
-    fn sys_clock(id: i32, mut t: std.os.Timespec) -> i32 = "clock_gettime";
+    fn sys_clock_gettime(id: i32, mut t: std.os.Timespec) -> i32 = "clock_gettime";
+    @target(os: "linux") fn sys_clock_call(nr: i64, ...id: i64, mut t: std.os.Timespec) -> i64 = "syscall";
     fn sys_statat(dir: i32, @ptr path: [u8], mut st: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
     fn sys_umask(mask: u32) -> u32 = "umask";
     fn sys_mkdir(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdir";
@@ -83,13 +84,23 @@ pub shareable extern service Sys {
     fn sys_strlen(at: u64) -> u64 = "strlen";
     /// Ours, in `start.c`: why a file must not be started as the original, or 0.
     fn sys_barred(@ptr path: [u8]) -> i32 = "start_barred";
+    /// Ours, in `memory.c`: where an entry of the environment is, or 0 after the last.
+    @target(os: "linux") fn sys_start_entry(i: u64) -> u64 = "start_entry";
     /// Ours, in `pass.c`: passes at most `max` bytes of a file on and answers how many went out.
     @target(os: "linux") fn sys_pass_direct(fd: i32, max: i64) -> i64 = "pass_direct";
     @target(os: "linux") fn sys_pass_pipe(fd: i32, max: i64) -> i64 = "pass_pipe";
+    /// Ours, in `memory.c`: reads and writes once, for a small file.
+    fn sys_pass_small(fd: i32) -> i64 = "pass_small";
     fn sys_ftruncate(fd: i32, size: i64) -> i32 = "ftruncate";
     fn sys_getenv(@ptr name: [u8]) -> u64 = "getenv";
     fn sys_poll_back(@ptr mut fds: [u64], n: u64, wait: i32) -> i32 = "poll";
     @target(os: "linux") fn sys_auxval(kind: u64) -> u64 = "getauxval";
+}
+
+/// The time of a clock. Answers 0 if that worked. The C library would first look for the kernel's own code for that, which only pays off for a
+/// program that asks often.
+pub fn clock_now(id: i32, mut t: std.os.Timespec) -> i32 needs { Sys, std.os.Libc } {
+    if std.os.linux() { Sys.sys_clock_call(228, id.to_i64(), mut t).to_i32() } else { Sys.sys_clock_gettime(id, mut t) }
 }
 
 /// Writes all of `data`, however many calls that takes.

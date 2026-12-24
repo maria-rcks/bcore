@@ -118,6 +118,8 @@ void *memset(void *to, int value, word n);
 extern byte room[ROOM];
 byte *room_at __attribute__((aligned(4096))) = room;
 static byte *room_end = room + ROOM;
+/* Below this the free part of the room may hold something other than zeros. */
+static byte *room_used = room;
 static struct idle *idle[80];
 
 /* Sizes go up in steps of 16 bytes to 512, and from there in quarters of a power of two. */
@@ -167,8 +169,37 @@ static void *take(word n, int *fresh) {
     /* Buffers from the far end, so that the small blocks stay together. */
     if (size < 4096) room_at += size + 16;
     else h = (struct head *)(room_end -= size + 16);
+    if ((byte *)h < room_used) *fresh = 0;
     h->size = size;
     return h + 1;
+}
+
+extern char **environ;
+
+/* An entry of the environment that this process was started with, as long as nothing has changed it. */
+word start_entry(word i) { return (word)environ[i]; }
+
+long read(int fd, void *to, word n);
+long write(int fd, const void *from, word n);
+int *__errno_location(void);
+
+/* Reads once, at most 64 KB, and writes that to standard output. The bytes lie in the free part of the room for as
+ * long: right behind the small blocks, so a small file needs a page or two less than with a block of its own. Answers how
+ * many bytes there were, or the error's number below 0: for writing it is less by 4096. */
+long pass_small(int fd) {
+    if (room_end - room_at < 65536) return -8192;
+    byte *at = room_at;
+    long got;
+    do got = read(fd, at, 65536); while (got < 0 && *__errno_location() == 4); /* EINTR */
+    if (got < 0) return -*__errno_location();
+    if (at + got > room_used) room_used = at + got;
+    for (long done = 0; done < got;) {
+        long n = write(1, at + done, got - done);
+        if (n > 0) done += n;
+        else if (!n) return -4096 - 28; /* ENOSPC, as in sys.blood */
+        else if (*__errno_location() != 4) return -4096 - *__errno_location();
+    }
+    return got;
 }
 
 void *malloc(word n) {

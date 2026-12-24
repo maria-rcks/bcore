@@ -67,7 +67,7 @@ pub fn date(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             return true
         }
         when = std.sys.stat_mtime(st)
-    } else if Sys.sys_clock(0, mut when) != 0 { return false }
+    } else if clock_now(0, mut when) != 0 { return false }
     // Far enough inside the years of four digits that no zone and no ISO week leaves them.
     if when.sec < -30_578_000_000 || when.sec > 253_370_000_000 { return false }
     let .Some(zone) = date_zone(utc) else { return false }
