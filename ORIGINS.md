@@ -2,7 +2,7 @@
 
 bcore does the work of GNU coreutils, whose source is under the GPL. bcore is under MIT. That is only right if none of GNU's code went into it, so this page says who wrote what and what they had read.
 
-All of the code was written by coding agents, every one of them the model Claude Opus 5.6. The statements below are their own.
+Coding agents wrote the code. The original agents used Claude Opus 5.6. The statements below are their own.
 
 ## How it was done
 
@@ -18,6 +18,8 @@ Four limits hold for all of it:
 - **Joining.** The agent that joined the parts, called **the joiner** here, had read the first versions as well. It has read no GNU source.
 
 ## The tools
+
+The agents who added `file` worked from the behavior and help of file 5.45, observations with `strace` and `readelf`, the file formats, bcore and Blood's standard library. They used no source, tests or magic rules from the programs compared.
 
 | Files in `src/` | What its author read besides the pages, the manual, Blood's documentation and the running programs |
 |---|---|

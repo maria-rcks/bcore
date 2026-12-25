@@ -1,0 +1,467 @@
+/// A small part of file(1). Keep the whole answer here until every operand is known.
+/// A pipe on standard input, a magic database or an unfamiliar format needs the original.
+namespace bcore
+
+@derive(Copy)
+priv struct FileMode { mime: bool = false, encoding: bool = false, follow: bool = false }
+
+pub fn file(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if env_get("MAGIC\0") is .Some(_) { return false }
+    if env_get("HOME\0") is .Some(home) {
+        for suffix in ["/.magic", "/.magic.mgc"] {
+            let path = own(home)
+            path.push_str(suffix)
+            if path_info(path) is .Some(_) { return false }
+        }
+    }
+    // None of these options takes an argument. Keep indexes into argv so that even
+    // options after a name apply to every operand, without copying the path strings.
+    let m = FileMode {}
+    let brief = false
+    let pad = true
+    let zeros: u64 = 0
+    let ended = false
+    let width: u64 = 0
+    let names: Vec<u64> = []
+    for i in 1..c.words.len() {
+        let w: [u8] = c.words[i]
+        if ended || w.len() == 0 || w[0] != '-' {
+            if std.bytes.eq(w, b"-") || !file_printable(w) { return false }
+            names.push(i)
+            if w.len() > width { width = w.len() }
+            continue
+        }
+        if w.len() == 1 { return false }
+        if std.bytes.eq(w, b"--") { ended = true; continue }
+        // Shortened long options could refer to a different option of file.
+        let flags: [u8] = if w[1] == '-' {
+            match c.words[i].to_str() ?? "" {
+                "--brief" => b"b"
+                "--no-pad" => b"N"
+                "--dereference" => b"L"
+                "--no-dereference" => b"h"
+                "--mime" => b"i"
+                "--mime-type" => { m.mime = true; continue }
+                "--mime-encoding" => { m.encoding = true; continue }
+                "--print0" => b"0"
+                _ => return false
+            }
+        } else { w[1..] }
+        for flag in flags {
+            match flag {
+                'b' => { if brief { return false }; brief = true }
+                'N' => { pad = false }
+                'L' => { m.follow = true }
+                'h' => { m.follow = false }
+                'i' => { m.mime = true; m.encoding = true }
+                '0' => { zeros += 1; if zeros > 2 { return false } }
+                _ => return false
+            }
+        }
+    }
+    if names.len() == 0 { return false }
+    let out = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.new()
+    for i in names {
+        let name: [u8] = c.words[i]
+        if !brief {
+            out.push_bytes(name)
+            if zeros > 0 { out.push_byte(0) }
+            if zeros < 2 {
+                out.push_str(": ")
+                if pad { for _i in name.len()..width { out.push_byte(' ') } }
+            }
+        }
+        if !file_one(mut out, m, name, mut buf) { return false }
+        out.push_byte(if zeros == 2 { 0 } else { '\n' })
+        if out.len() > 1048576 { return false }
+    }
+    // file exits with status 1 and no diagnostic on a failed flush.
+    if try { write_all(1, out)?; false } catch { std.os.Errno { .. } => true } { c.status = 1 }
+    true
+}
+
+priv fn file_printable(d: [u8]) -> bool {
+    for b in d { if b < 32 || b > 126 { return false } }
+    true
+}
+
+priv fn FileMode.say(m: FileMode, mut out: std.bytes.Bytes, what: str, media: str, charset: str) -> bool {
+    if !m.mime && !m.encoding { out.push_str(what); return true }
+    if m.mime { out.push_str(media) }
+    if m.encoding {
+        if m.mime { out.push_str("; charset=") }
+        out.push_str(charset)
+    }
+    true
+}
+
+priv fn file_one(mut out: std.bytes.Bytes, m: FileMode, name: [u8], mut buf: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    let st = std.sys.zero_stat()
+    let path = cpath(name)
+    let code: i32 = try {
+        let _ = Sys.sys_statat(std.os.AT_FDCWD, path.view_of(), mut st, if m.follow { 0 } else { 0x100 })?
+        0
+    } catch { std.os.Errno { code } => code }
+    if code != 0 {
+        if code != ENOENT && code != ENOTDIR { return false }
+        out.push_str("cannot open `")
+        out.push_bytes(name)
+        out.push_str("' (")
+        out.push_str(reason(code))
+        out.push_byte(')')
+        return true
+    }
+    let info = info_of(st)
+    let describe = !m.mime && !m.encoding
+    if describe && info.mode & 0xe00 != 0 {
+        if info.mode & 0xe00 == 0x200 { out.push_str("sticky") }
+        else if info.mode & 0xe00 == 0x400 { out.push_str("setgid") }
+        else if info.mode & 0xe00 == 0x800 { out.push_str("setuid") }
+        else { return false }
+        out.push_str(if info.regular() && info.size != 0 { " " } else { ", " })
+    }
+    match info.mode & 0xf000 {
+        0x4000 => return m.say(mut out, "directory", "inode/directory", "binary")
+        0xc000 => return m.say(mut out, "socket", "inode/socket", "binary")
+        0x1000 => return m.say(mut out, "fifo (named pipe)", "inode/fifo", "binary")
+        0x2000 | 0x6000 => {
+            let ch = info.mode & 0xf000 == 0x2000
+            if !describe { return m.say(mut out, "", if ch { "inode/chardevice" } else { "inode/blockdevice" }, "binary") }
+            let dev = st.words[5].to_u64()
+            if dev >> 32 != 0 { return false }
+            out.push_str(if ch { "character special (" } else { "block special (" })
+            out.push_u64(dev >> 8 & 0xfff)
+            out.push_byte('/')
+            out.push_u64(dev & 255 | dev >> 12 & 0xfff00)
+            out.push_byte(')')
+            return true
+        }
+        0xa000 => {
+            let link = std.bytes.Bytes.zeroed(4096)
+            let n: i64 = try { Sys.sys_readlink(path.view_of(), mut link.slice_mut(0, 4096))? } catch { std.os.Errno { .. } => -1 }
+            if n <= 0 || n >= 4096 || path_info(name) is .None { return false }
+            if !describe { return m.say(mut out, "", "inode/symlink", "binary") }
+            let dest = link.view_range(0, n.to_u64())
+            if !file_printable(dest) { return false }
+            out.push_str("symbolic link to ")
+            out.push_bytes(dest)
+            return true
+        }
+        0x8000 => {}
+        _ => return false
+    }
+    if info.size == 0 { return m.say(mut out, "empty", "inode/x-empty", "binary") }
+    // O_NONBLOCK | O_NOCTTY | O_CLOEXEC. Check the open file again before reading.
+    let flags: i32 = 0x80900 | (if m.follow { 0 } else { 0x20000 })
+    let fd: i32 = try { Sys.sys_openat(std.os.AT_FDCWD, path.view_of(), flags, 0)? } catch { std.os.Errno { .. } => -1 }
+    if fd < 0 { return false }
+    defer { let _ = Sys.sys_close(fd) }
+    let .Some(now) = file_info(fd) else { return false }
+    if now.mode != info.mode || now.dev != info.dev || now.ino != info.ino || now.size != info.size { return false }
+    let size = info.size
+    buf.clear()
+    if !file_read(mut buf, fd, if size < 4096 { size } else { 4096 }) { return false }
+    if size == 1 { return m.say(mut out, "very short file (no magic)", "application/octet-stream", "binary") }
+    if std.bytes.starts_with(buf, b"\x7fELF") { return file_elf(mut out, m, fd, buf, size) }
+    if std.bytes.starts_with(buf, b"\x89PNG\r\n\x1a\n") {
+        return file_png(mut out, m, buf)
+    }
+    if size >= 20 && std.bytes.starts_with(buf, b"\x1f\x8b\x08") {
+        return file_gzip(mut out, m, fd, buf, size)
+    }
+    if size >= 1536 && size % 512 == 0 && std.bytes.eq(buf.view_range(257, 262), b"ustar") {
+        return file_tar(mut out, m, buf.view_range(0, 512), size)
+    }
+    if size > 65535 { return false }
+    if size > buf.len() {
+        // Only scripts, JSON and account records can use more than the first page.
+        let head = std.bytes.trim_ascii(buf)
+        if head.len() != 0 && head[0] != '{' && head[0] != '[' && !std.bytes.starts_with(buf, b"#!") && !std.bytes.starts_with(buf, b"root:x:0:") { return false }
+        if !file_read(mut buf, fd, size) { return false }
+    }
+    file_text(mut out, m, buf)
+}
+
+priv fn file_read(mut buf: std.bytes.Bytes, fd: i32, size: u64) -> bool needs { Sys, std.os.Libc } {
+    while buf.len() < size {
+        let n = try { fill_more(mut buf, fd, size - buf.len())? } catch { std.os.Errno { .. } => 0 }
+        if n == 0 { return false }
+    }
+    true
+}
+
+/// The dimensions, pixel format and interlacing are all in IHDR. Check that
+/// chunk's CRC without reading the compressed pixels or allocating by image size.
+priv fn file_png(mut out: std.bytes.Bytes, m: FileMode, d: [u8]) -> bool {
+    if d.len() < 57 || std.bytes.load_u32_be(d, 8) != 13 || !std.bytes.eq(d[12..16], b"IHDR") { return false }
+    let w = std.bytes.load_u32_be(d, 16)
+    let h = std.bytes.load_u32_be(d, 20)
+    if w == 0 || h == 0 || w > 0x7fffffff || h > 0x7fffffff { return false }
+    if d[26] != 0 || d[27] != 0 || d[28] > 1 { return false }
+    let depth = d[24]
+    if depth != 8 && depth != 16 && !((d[25] == 0 || d[25] == 3) && (depth == 1 || depth == 2 || depth == 4)) { return false }
+    let format = match d[25] {
+        0 => "-bit grayscale"
+        2 => "-bit/color RGB"
+        3 => { if depth > 8 { return false }; "-bit colormap" }
+        4 => "-bit gray+alpha"
+        6 => "-bit/color RGBA"
+        _ => return false
+    }
+    let crc: u32 = 0xffffffff
+    for b in d[12..29] {
+        crc ^= b.to_u32()
+        for _bit in 0..8 { crc = (crc >> 1) ^ (if crc & 1 == 0 { 0 } else { 0xedb88320 }) }
+    }
+    if crc ^ 0xffffffff != std.bytes.load_u32_be(d, 29) { return false }
+    if m.mime || m.encoding { return m.say(mut out, "", "image/png", "binary") }
+    out.push_str("PNG image data, ")
+    out.push_u64(w.to_u64())
+    out.push_str(" x ")
+    out.push_u64(h.to_u64())
+    out.push_str(", ")
+    out.push_u64(depth.to_u64())
+    out.push_str(format)
+    out.push_str(if d[28] == 0 { ", non-interlaced" } else { ", interlaced" })
+    true
+}
+
+/// Unix gzip without optional fields or a timestamp. The last four bytes hold
+/// the uncompressed size modulo 2^32. No decompression is needed for file -i.
+priv fn file_gzip(mut out: std.bytes.Bytes, m: FileMode, fd: i32, d: [u8], size: u64) -> bool needs { Sys, std.os.Libc } {
+    if d[3] != 0 || std.bytes.load_u32_le(d, 4) != 0 || (d[8] != 2 && d[8] != 0) || d[9] != 3 { return false }
+    if m.mime || m.encoding { return m.say(mut out, "", "application/gzip", "binary") }
+    let tail = std.bytes.Bytes.new()
+    let length = if size == d.len() {
+        std.bytes.load_u32_le(d, size - 4)
+    } else {
+        if seek(fd, -4, 2) is .None || !file_read(mut tail, fd, 4) { return false }
+        std.bytes.load_u32_le(tail, 0)
+    }
+    out.push_str("gzip compressed data")
+    if d[8] == 2 { out.push_str(", max compression") }
+    out.push_str(", from Unix, original size modulo 2^32 ")
+    out.push_u64(length.to_u64())
+    true
+}
+
+/// POSIX ustar or the GNU variant. The checksum includes eight spaces in its own place.
+priv fn file_tar(mut out: std.bytes.Bytes, m: FileMode, d: [u8], size: u64) -> bool {
+    let gnu = std.bytes.eq(d[262..265], b"  \0")
+    if !gnu && !std.bytes.eq(d[262..265], b"\x0000") { return false }
+    if d[0] == 0 || d[154] != 0 || d[155] != ' ' || d[135] != 0 { return false }
+    let length: u64 = 0
+    for b in d[124..135] {
+        if b < '0' || b > '7' { return false }
+        length = length * 8 + (b - '0').to_u64()
+    }
+    if length > size - 1536 { return false }
+    let check: u64 = 0
+    for b in d[148..154] {
+        if b < '0' || b > '7' { return false }
+        check = check * 8 + (b - '0').to_u64()
+    }
+    let sum: u64 = 8 * 32
+    for b in d[..148] { sum += b.to_u64() }
+    for b in d[156..] { sum += b.to_u64() }
+    if sum != check { return false }
+    m.say(mut out, if gnu { "POSIX tar archive (GNU)" } else { "POSIX tar archive" }, "application/x-tar", "binary")
+}
+
+/// A short run of words, or the usual colon-separated Unix account records.
+priv fn file_plain(d: [u8], body: [u8]) -> bool {
+    if std.bytes.starts_with(d, b"root:x:0:") {
+        let at: u64 = 0
+        while at < d.len() {
+            let end = std.bytes.find_byte(d, at, d.len(), '\n')
+            if end == d.len() || end - at > 256 || !file_printable(d[at..end]) { return false }
+            let fields: u64 = 1
+            for b in d[at..end] { if b == ':' { fields += 1 } }
+            if fields != 4 && fields != 7 { return false }
+            at = end + 1
+        }
+        return true
+    }
+    if d.len() > 256 || !std.bytes.is_valid_utf8(d) || std.bytes.starts_with(d, b"\xef\xbb\xbf") { return false }
+    if std.bytes.find(d, 0, d.len(), b"\xc2\x85") < d.len() { return false }
+    for prefix in ["diff ", "begin ", "From ", "import ", "package ", "class ", "export ", "module ", "define ", "declare "] {
+        if std.bytes.starts_with(body, prefix) { return false }
+    }
+    // Accept a capital at the beginning of a word. Leave magic words like GIF89a alone.
+    for i in 0..body.len() {
+        let b = body[i]
+        if b >= 'a' && b <= 'z' { continue }
+        if b >= 'A' && b <= 'Z' && (i == 0 || body[i - 1] == ' ' || body[i - 1] == '\n') { continue }
+        if b >= 128 || (b >= '0' && b <= '9') { continue }
+        let marks: [u8] = b" .!?-_\n"
+        if std.bytes.find_byte(marks, 0, marks.len(), b) == marks.len() { return false }
+    }
+    true
+}
+
+/// Plain short lines, JSON containers and common interpreter lines. Don't guess that
+/// the absence of a known binary signature means text, or that other bytes are 'data'.
+priv fn file_text(mut out: std.bytes.Bytes, m: FileMode, d: [u8]) -> bool {
+    let body = std.bytes.trim_ascii(d)
+    if body.len() == 0 { return false }
+    let ascii = std.bytes.is_ascii(d)
+    let charset = if ascii { "us-ascii" } else { "utf-8" }
+    if body[0] == '{' || body[0] == '[' {
+        let valid = try { std.json.Cursor.new(body).raw()?.len() == body.len() } catch { std.json.Bad { .. } => false }
+        if !valid { return false }
+        return m.say(mut out, "JSON text data", "application/json", charset)
+    }
+    let first = std.bytes.find_byte(d, 0, d.len(), '\n')
+    let line = d[..first]
+    let script = std.bytes.starts_with(line, b"#!")
+    let media = "text/plain"
+    let prefix = ""
+    if script {
+        if std.bytes.eq(line, b"#!/bin/bash") || std.bytes.eq(line, b"#!/usr/bin/env bash") {
+            prefix = "Bourne-Again shell script, "
+            media = "text/x-shellscript"
+        } else if std.bytes.eq(line, b"#!/bin/sh") {
+            prefix = "POSIX shell script, "
+            media = "text/x-shellscript"
+        } else if std.bytes.eq(line, b"#!/usr/bin/python3") || std.bytes.eq(line, b"#!/usr/bin/env python3") {
+            prefix = "Python script, "
+            media = "text/x-script.python"
+        } else { return false }
+        if !ascii || first == d.len() { return false }
+        for marker in ["exec perl", "#!/usr/bin/perl", "#!/bin/perl"] {
+            if std.bytes.find(d, first, d.len(), marker) < d.len() { return false }
+        }
+    } else {
+        // Keep lists, source code, documents and other structured text for file.
+        if !file_plain(d, body) { return false }
+    }
+    let longest: u64 = 0
+    let start: u64 = 0
+    for i in 0..d.len() {
+        if d[i] == '\n' { start = i + 1; continue }
+        if d[i] < 32 && d[i] != '\t' || d[i] == 127 { return false }
+        if d[i] == '<' && i + 1 < d.len() && (d[i + 1] == '!' || (d[i + 1] | 32) >= 'a' && (d[i + 1] | 32) <= 'z') { return false }
+        if i + 1 - start > longest { longest = i + 1 - start }
+    }
+    if m.mime || m.encoding { return m.say(mut out, "", media, charset) }
+    out.push_str(prefix)
+    out.push_str(if ascii { "ASCII text" } else { "Unicode text, UTF-8 text" })
+    if script { out.push_str(" executable") }
+    if longest > 300 { out.push_str(", with very long lines ("); out.push_u64(longest); out.push_byte(')') }
+    if first == d.len() { out.push_str(", with no line terminators") }
+    true
+}
+
+/// x86-64 ELF executables and shared libraries. The program headers, interpreter and
+/// notes must fit in the first page. Read only the section and dynamic tables beyond it.
+priv fn file_elf(mut out: std.bytes.Bytes, m: FileMode, fd: i32, d: [u8], size: u64) -> bool needs { Sys, std.os.Libc } {
+    if d.len() < 64 || !std.bytes.eq(d[4..7], b"\x02\x01\x01") || (d[7] != 0 && d[7] != 3) { return false }
+    if std.bytes.load_u64_le(d, 8) != 0 || std.bytes.load_u16_le(d, 18) != 62 || std.bytes.load_u32_le(d, 20) != 1 { return false }
+    let kind = std.bytes.load_u16_le(d, 16)
+    if kind != 2 && kind != 3 { return false }
+    if std.bytes.load_u64_le(d, 32) != 64 || std.bytes.load_u16_le(d, 52) != 64 || std.bytes.load_u16_le(d, 54) != 56 || std.bytes.load_u16_le(d, 58) != 64 { return false }
+    let ph = std.bytes.load_u16_le(d, 56).to_u64()
+    let sh = std.bytes.load_u16_le(d, 60).to_u64()
+    let sections = std.bytes.load_u64_le(d, 40)
+    if ph == 0 || 64 + ph * 56 > d.len() || sh < 2 || sh > 256 || sections < 64 + ph * 56 || sections > size || sh * 64 > size - sections { return false }
+    let interp: [u8] = d[..0]
+    let dynamic = false
+    let needed = false
+    let pie = false
+    let executable = false
+    let buf = std.bytes.Bytes.new()
+    for i in 0..ph {
+        let at = 64 + i * 56
+        let off = std.bytes.load_u64_le(d, at + 8)
+        let len = std.bytes.load_u64_le(d, at + 32)
+        if off > size || len > size - off { return false }
+        match std.bytes.load_u32_le(d, at) {
+            1 => {
+                if len > std.bytes.load_u64_le(d, at + 40) { return false }
+                if len > 0 && d[at + 4] & 1 != 0 { executable = true }
+            }
+            2 => {
+                if dynamic || len == 0 || len > 4096 || len % 16 != 0 { return false }
+                dynamic = true
+                if seek(fd, off.to_i64(), 0) is .None || !file_read(mut buf, fd, len) { return false }
+                let table = buf.view_of()
+                let done = for j in 0..len / 16 {
+                    let tag = std.bytes.load_u64_le(table, j * 16)
+                    if tag == 0 { break true }
+                    if tag == 1 { needed = true }
+                    if tag == 0x6ffffffb { pie = std.bytes.load_u64_le(table, j * 16 + 8) & 0x08000000 != 0 }
+                } else { false }
+                if !done { return false }
+            }
+            3 => {
+                if interp.len() != 0 || len < 3 || len > 128 || off + len > d.len() || d[off] != '/' || d[off + len - 1] != 0 { return false }
+                interp = d[off..off + len - 1]
+                if !file_printable(interp) { return false }
+            }
+            _ => {}
+        }
+    }
+    if !executable || dynamic && !needed || kind == 3 && !dynamic || pie && kind != 3 { return false }
+    if (pie || kind == 2 && dynamic) && interp.len() == 0 || !dynamic && interp.len() != 0 { return false }
+    buf.clear()
+    if seek(fd, sections.to_i64(), 0) is .None || !file_read(mut buf, fd, sh * 64) { return false }
+    let table = buf.view_of()
+    let describe = !m.mime && !m.encoding
+    if describe {
+        out.push_str("ELF 64-bit LSB ")
+        out.push_str(if pie { "pie executable" } else if kind == 2 { "executable" } else { "shared object" })
+        out.push_str(", x86-64, version 1 (")
+        out.push_str(if d[7] == 3 { "GNU/Linux" } else { "SYSV" })
+        out.push_str(if needed { "), dynamically linked" } else { "), statically linked" })
+        if interp.len() > 0 { out.push_str(", interpreter "); out.push_bytes(interp) }
+    }
+    for i in 1..sh {
+        let at = i * 64
+        let tag = std.bytes.load_u32_le(table, at + 4)
+        let off = std.bytes.load_u64_le(table, at + 24)
+        let len = std.bytes.load_u64_le(table, at + 32)
+        if tag == 8 { continue } // SHT_NOBITS occupies no file space.
+        if off > size || len > size - off { return false }
+        if tag == 2 { return false }
+        if tag == 7 && table[at + 8] & 2 != 0 { // Only loaded notes describe the program.
+            if off + len > d.len() || !file_note(mut out, describe, d[off..off + len]) { return false }
+        }
+    }
+    if m.mime || m.encoding {
+        return m.say(mut out, "", if pie { "application/x-pie-executable" } else if kind == 2 { "application/x-executable" } else { "application/x-sharedlib" }, "binary")
+    }
+    out.push_str(", stripped")
+    true
+}
+
+/// The GNU build identifier is already in the file. Print its bytes in order.
+priv fn file_note(mut out: std.bytes.Bytes, describe: bool, note: [u8]) -> bool {
+    if note.len() < 16 { return false }
+    let name = std.bytes.load_u32_le(note, 0)
+    let size = std.bytes.load_u32_le(note, 4).to_u64()
+    let kind = std.bytes.load_u32_le(note, 8)
+    if name == 11 && note.len() == 32 && size > 0 && size <= 8 && kind == 1 && std.bytes.eq(note[12..23], b"blood-tool\0") { return true }
+    if name != 4 || !std.bytes.eq(note[12..16], b"GNU\0") || size + 16 != note.len() { return false }
+    if kind == 5 { return true }
+    if kind == 3 && size == 20 {
+        if !describe { return true }
+        let hex: [u8] = b"0123456789abcdef"
+        out.push_str(", BuildID[sha1]=")
+        for b in note[16..] {
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 15).to_u64()])
+        }
+        return true
+    }
+    if kind == 1 && size == 16 && std.bytes.load_u32_le(note, 16) == 0 {
+        if !describe { return true }
+        out.push_str(", for GNU/Linux ")
+        for i in 0..3 {
+            if i != 0 { out.push_byte('.') }
+            out.push_u64(std.bytes.load_u32_le(note, 20 + 4 * i).to_u64())
+        }
+        return true
+    }
+    false
+}
