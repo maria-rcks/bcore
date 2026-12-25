@@ -270,7 +270,7 @@ priv fn file_tar(mut out: std.bytes.Bytes, m: FileMode, d: [u8], size: u64) -> b
 }
 
 /// A short run of words, or the usual colon-separated Unix account records.
-priv fn file_plain(d: [u8], body: [u8]) -> bool {
+priv fn file_plain(d: [u8], ascii: bool) -> bool {
     if std.bytes.starts_with(d, b"root:x:0:") {
         let at: u64 = 0
         while at < d.len() {
@@ -283,18 +283,35 @@ priv fn file_plain(d: [u8], body: [u8]) -> bool {
         }
         return true
     }
-    if d.len() > 256 || !std.bytes.is_valid_utf8(d) || std.bytes.starts_with(d, b"\xef\xbb\xbf") { return false }
-    if std.bytes.find(d, 0, d.len(), b"\xc2\x85") < d.len() { return false }
-    for prefix in ["diff ", "begin ", "From ", "import ", "package ", "class ", "export ", "module ", "define ", "declare "] {
-        if std.bytes.starts_with(body, prefix) { return false }
+    if d.len() > 256 { return false }
+    if !ascii {
+        if !std.bytes.is_valid_utf8(d) || std.bytes.starts_with(d, b"\xef\xbb\xbf") { return false }
+        if std.bytes.find(d, 0, d.len(), b"\xc2\x85") < d.len() { return false }
     }
-    // Accept a capital at the beginning of a word. Leave magic words like GIF89a alone.
-    for i in 0..body.len() {
-        let b = body[i]
+    // Netpbm rasters can consist entirely of printable bytes, even in raw formats.
+    // Leave the entire family to file, including short or incomplete headers.
+    if d[0] == 'P' && d[1] >= '1' && d[1] <= '7' { return false }
+    // A directive can start on a later line. Keep the separators, including
+    // the final newline of a PLY header and trailing spaces in diff output.
+    let start = true
+    for i in 0..d.len() {
+        let b = d[i]
+        if b == '\n' { start = true; continue }
+        if b == ' ' { continue }
+        if start {
+            if b == '.' { return false }
+            for prefix in ["ply\n", "Only in ", "diff ", "begin ", "From ", "Article ", "commit ", "tree ", "blob ",
+                           "c ", "C ", "X ", "x T", "extern ", "extern\n", "struct ", "struct\n", "union ", "union\n",
+                           "from ", "import ", "package ", "class ", "export ", "module ", "define ", "declare "] {
+                if std.bytes.starts_with(d[i..], prefix) { return false }
+            }
+            start = false
+        }
+        // Accept a capital at the beginning of a word. Leave magic words like GIF89a alone.
         if b >= 'a' && b <= 'z' { continue }
-        if b >= 'A' && b <= 'Z' && (i == 0 || body[i - 1] == ' ' || body[i - 1] == '\n') { continue }
+        if b >= 'A' && b <= 'Z' && (i == 0 || d[i - 1] == ' ' || d[i - 1] == '\n') { continue }
         if b >= 128 || (b >= '0' && b <= '9') { continue }
-        let marks: [u8] = b" .!?-_\n"
+        let marks: [u8] = b".!?-_"
         if std.bytes.find_byte(marks, 0, marks.len(), b) == marks.len() { return false }
     }
     true
@@ -308,6 +325,9 @@ priv fn file_text(mut out: std.bytes.Bytes, m: FileMode, d: [u8]) -> bool {
     let ascii = std.bytes.is_ascii(d)
     let charset = if ascii { "us-ascii" } else { "utf-8" }
     if body[0] == '{' || body[0] == '[' {
+        // ASCII trimming also drops vertical tab and form feed, which JSON forbids.
+        // DEL in a string can change the MIME charset to binary.
+        for b in d { if b == 11 || b == 12 || b == 127 { return false } }
         let valid = try { std.json.Cursor.new(body).raw()?.len() == body.len() } catch { std.json.Bad { .. } => false }
         if !valid { return false }
         return m.say(mut out, "JSON text data", "application/json", charset)
@@ -334,7 +354,7 @@ priv fn file_text(mut out: std.bytes.Bytes, m: FileMode, d: [u8]) -> bool {
         }
     } else {
         // Keep lists, source code, documents and other structured text for file.
-        if !file_plain(d, body) { return false }
+        if !file_plain(d, ascii) { return false }
     }
     let longest: u64 = 0
     let start: u64 = 0

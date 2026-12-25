@@ -24,6 +24,8 @@ The list isn't complete: errors in the command line and `--help` also go to the 
 
 It recognizes directories, links to existing files, devices, sockets, named pipes, empty files, some short text, selected shell and Python scripts, JSON objects and arrays, tar and PNG headers, simple Unix gzip streams without timestamps or optional fields, and common stripped x86-64 Linux executables and libraries. It checks the PNG header checksum and the first tar header, without verifying the image or unpacking the archive. Text and JSON are limited to 65,535 bytes. Ambiguous text, damaged files and other versions or databases can give different answers.
 
+For ordinary text it accepts up to 256 bytes of simple words and punctuation. It leaves Netpbm prefixes `P1` through `P7` to the original, even when every byte is printable. It also checks line beginnings for signs of source code, troff, diffs and other structured text. This screening does not cover every text format.
+
 The whole call goes to the original before any output if a name contains bytes outside printable ASCII, an operand is unfamiliar, the answer exceeds 1 MiB, or a user magic database is set. Without the original those calls exit 127.
 
 ## Known differences
