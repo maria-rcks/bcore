@@ -288,6 +288,8 @@ priv fn file_plain(d: [u8], ascii: bool) -> bool {
         if !std.bytes.is_valid_utf8(d) || std.bytes.starts_with(d, b"\xef\xbb\xbf") { return false }
         if std.bytes.find(d, 0, d.len(), b"\xc2\x85") < d.len() { return false }
     }
+    // file treats even printable words starting with "Obj" as Avro candidates.
+    if std.bytes.starts_with(d, b"Obj") { return false }
     // Netpbm rasters can consist entirely of printable bytes, even in raw formats.
     // Leave the entire family to file, including short or incomplete headers.
     if d[0] == 'P' && d[1] >= '1' && d[1] <= '7' { return false }
