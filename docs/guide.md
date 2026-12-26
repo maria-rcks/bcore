@@ -16,10 +16,12 @@ What bcore can't answer as GNU does it doesn't try: it starts the original in `/
 
 ## Build and use
 
-It runs on Linux on x86-64. It needs [Blood](https://blood-lang.org) 0.0.22, clang, lld and musl. The numbers above are from a build with Debian 13's clang 19:
+It runs on Linux on x86-64. It needs [Blood](https://blood-lang.org) 0.0.22 or 0.0.23, clang, lld and musl. The numbers above are from a build with Debian 13's clang 19:
 
     sudo apt install clang lld musl-dev
     ./build.sh ./bcore
+
+The package pins Blood 0.0.22. To use a local 0.0.23 compiler, run `BLOOD_TOOLCHAIN=local ./build.sh ./bcore`.
 
 Then put links to it in a folder that comes before `/usr/bin` in your `PATH`, such as `~/bin`:
 
