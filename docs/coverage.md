@@ -5,6 +5,8 @@
 | `cat` `head` `tail` `nl` | `tail -f`, `nl -bpREGEX` |
 | `cut` `wc` `uniq` `tr` | `wc -L`, `uniq -w` in UTF-8, some sets of `tr` such as `[=x=]` |
 | `sort` | `-o`, `-g`, `-R`; `-m` on 64 MB or more, and `-f`, `-d` or `-i` on 128 MB or more; whatever would take more than 500 MB of memory, or more than three quarters of what the system, the process or its container has left. If the container's limit is the tightest, the original gets a `-S` that fits, because it doesn't look at that one itself. Of a pipe it then gets what was read already as a file, and after it the pipe with the rest. Where the system refuses memory in the middle, it goes to the original as well |
+| `cksum` | Options other than `-z` and `--zero` |
+| `rmdir` | Options other than `--ignore-fail-on-non-empty` |
 | `sha1sum` `sha256sum` `sha384sum` `sha512sum` `md5sum` `b2sum` `shasum` | `sha384sum` and `sha512sum` of files over 1 MB on a processor without AVX-512; `-c` unless every line is plain and matches |
 | `basename` `dirname` `readlink` `realpath` `base64` `seq` | `realpath --relative-to`, `seq` with fractions or `-f`, and a long one onto an output that doesn't block |
 | `expr` | numbers past 64 bits; patterns with `\\|`, `\1`, `\w` and the like, repeated groups or `[.x.]`, and wrong ones; the order of texts in `en_US.UTF-8` |

@@ -920,3 +920,21 @@ priv fn rm_tree(top: [u8], force: bool) -> bool needs { Sys, std.os.Libc } {
     }
     true
 }
+
+/// Remove exactly the named empty directories. Parse every option before the
+/// first unlink, so an unsupported call can still go to the original intact.
+pub fn rmdir(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if !std.os.linux() { return false }
+    let .Some(p) = parse(c.words, 1, b"", [
+        Long { name: "ignore-fail-on-non-empty", takes: .Nothing, id: 'i' },
+    ]) else { return false }
+    if p.rest.len() == 0 { return false }
+    for name in p.rest {
+        let code = files_unlink(HERE, cpath(name), AS_FOLDER)
+        if code == 0 || (p.hits.len() > 0 && (code == ENOTEMPTY || code == EEXIST)) { continue }
+        let msg = own(b"failed to remove ")
+        msg.push_bytes(quoted(name, true))
+        c.complain(msg, code)
+    }
+    true
+}

@@ -512,3 +512,55 @@ priv fn sum_hex_len(line: [u8]) -> u64 {
     while n < line.len() && ((line[n] >= '0' && line[n] <= '9') || (line[n] | 32 >= 'a' && line[n] | 32 <= 'f')) { n += 1 }
     n
 }
+
+/// POSIX cksum uses the non-reflected IEEE polynomial, followed by the
+/// file length in little-endian bytes without leading zeroes.
+pub fn cksum(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let .Some(p) = parse(c.words, 1, b"z", [Long { name: "zero", takes: .Nothing, id: 'z' }]) else { return false }
+    let named = p.rest.len() > 0
+    if !named { p.rest.push(own(b"-")) }
+    let table: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        let v = i.to_u32() << 24
+        for _ in 0..8 {
+            v = (v << 1) ^ (if v >> 31 == 0 { 0 } else { 0x04c11db7 })
+        }
+        table[i] = v
+    }
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    for name in p.rest {
+        let fd = match c.open(name, .Bare) {
+            .Open(input) => input
+            .Skip => continue()
+            .Original => return false
+        }
+        let crc: u32 = 0
+        let size: u64 = 0
+        let failed: i32 = 0
+        loop {
+            buf.clear()
+            let n = try { fill_more(mut buf, fd, 65536)? } catch {
+                std.os.Errno { code } => { failed = code; 0 }
+            }
+            if n == 0 { break }
+            size += n
+            for byte in buf.view_of() {
+                crc = (crc << 8) ^ table[(crc >> 24).to_u64() ^ byte.to_u64()]
+            }
+        }
+        c.close(fd)
+        if failed != 0 { c.complain(quoted(name, false), failed); continue() }
+        let left = size
+        while left != 0 {
+            crc = (crc << 8) ^ table[(crc >> 24).to_u64() ^ (left & 255)]
+            left = left >> 8
+        }
+        c.out.push_u64((crc ^ 0xffffffff).to_u64())
+        c.out.push_byte(' ')
+        c.out.push_u64(size)
+        if named { c.out.push_byte(' '); c.out.push_bytes(name) }
+        c.out.push_byte(if p.hits.len() > 0 { 0 } else { '\n' })
+        c.flush_unseen()
+    }
+    true
+}
