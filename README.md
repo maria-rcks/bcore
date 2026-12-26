@@ -11,10 +11,10 @@ It is young, and it includes commands that delete and overwrite files. What it c
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/agent-tools-dark.svg">
-  <img src="docs/agent-tools-light.svg" alt="bcore had the lowest median on seven of eight calls. GNU cksum was faster on 3.75 MiB, taking 2.6 ms against 8.2 ms. BusyBox lacked cksum." width="760">
+  <img src="docs/agent-tools-light.svg" alt="bcore had the lowest median on eight calls on one VM. GNU cksum was faster on large files on another. BusyBox lacked cksum." width="760">
 </picture>
 
-The new `od` prints a 960-byte file in hex in 167 µs. That includes starting the process. GNU took 454 µs and BusyBox took 337 µs. [All eight checks and the build](docs/numbers.md#bos-tool-calls)
+On this VM, `od` prints a 960-byte file in hex in 169 µs including startup. GNU took 492 µs and BusyBox took 394 µs. The new `cksum` won on this VM but trailed GNU on large files on a second one. [All eight checks and the build](docs/numbers.md#bos-tool-calls)
 
 ## Earlier comparison across 102 workloads
 

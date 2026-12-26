@@ -4,18 +4,30 @@
 
 December 26, 2026. Median microseconds from Python subprocess launch through exit. A four-vCPU Boat VM ran all calls on CPU 0 in the C locale. Each command read a warm regular file of repeated `red blue green` lines with a newline after each. Each program produced identical bytes on stdout and no stderr before timing. Timed calls wrote to /dev/null. We rotated the starting program over six warmups and 60 measured rounds. BusyBox 1.36.1 here lacks cksum.
 
-The static x86-64 binary built with blibc has SHA-256 `7b9f0581eadb42b38509554d3451f279d0e882936298ab7dd93b73064f478c91`. GNU coreutils was 9.4. These measurements include process startup. They do not measure pipe throughput.
+The static x86-64 binary built with blibc has SHA-256 `6cacf65b4e605204518b09a5e224a3ace2b5a796e48890af20796b2e2b7a3b1d`. GNU coreutils was 9.4. These measurements include process startup. They do not measure pipe throughput.
 
 | Command | Bytes | bcore | GNU | BusyBox |
 |---|---:|---:|---:|---:|
-| `od -An -tx1` | 960 | 167 | 454 | 337 |
-| `cat` | 3932160 | 200 | 725 | 360 |
-| `head -n 50` | 3932160 | 147 | 326 | 268 |
-| `tail -n 20` | 3932160 | 541 | 977 | 3179 |
-| `wc -w` | 3932160 | 1629 | 52786 | 10342 |
-| `cksum` | 960 | 199 | 853 | n/a |
-| `cksum` | 3932160 | 8210 | 2606 | n/a |
-| `sha256sum` | 3932160 | 3422 | 4590 | 4008 |
+| `od -An -tx1` | 960 | 169 | 492 | 394 |
+| `cat` | 3932160 | 249 | 1062 | 458 |
+| `head -n 50` | 3932160 | 146 | 328 | 275 |
+| `tail -n 20` | 3932160 | 438 | 803 | 3262 |
+| `wc -w` | 3932160 | 2513 | 51966 | 11241 |
+| `cksum` | 960 | 164 | 757 | n/a |
+| `cksum` | 3932160 | 2049 | 2315 | n/a |
+| `sha256sum` | 3932160 | 3738 | 5001 | 4224 |
+
+### Does the checksum speedup hold on a second VM?
+
+A second Boat VM ran the same input pattern, six warmups and 60 interleaved calls, rotating four binaries on one CPU. All four printed the same sums. Median microseconds per call include process startup. The previous build used a single lookup per byte. The two experimental builds process 16 bytes together. The current build allocates the larger table only when a read reaches 2,048 bytes.
+
+| Bytes | Previous bcore | Fixed-size table | Current bcore | GNU |
+|---:|---:|---:|---:|---:|
+| 960 | 165 | 159 | 188 | 646 |
+| 3,932,160 | 8,191 | 1,897 | 1,867 | 1,500 |
+| 16,777,216 | 34,070 | 7,783 | 7,588 | 3,961 |
+
+The 3.75 MiB call took about a quarter of its previous time. GNU still led on both large inputs here. The small input was slower than the previous build despite skipping the large table. [Previous eight calls](https://github.com/maria-rcks/bcore/blob/66e528fc29302d1250525605dfdd277b9f8760ca/docs/numbers.md#bos-tool-calls)
 
 ## Earlier suite
 

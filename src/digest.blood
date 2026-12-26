@@ -520,6 +520,7 @@ pub fn cksum(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let named = p.rest.len() > 0
     if !named { p.rest.push(own(b"-")) }
     let table: [u32; 256] = [0; 256]
+    let wide: Vec<u32> = []
     for i in 0..256 {
         let v = i.to_u32() << 24
         for _ in 0..8 {
@@ -544,8 +545,42 @@ pub fn cksum(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             }
             if n == 0 { break }
             size += n
-            for byte in buf.view_of() {
-                crc = (crc << 8) ^ table[(crc >> 24).to_u64() ^ byte.to_u64()]
+            // Slice by 16 on long inputs. Row k is the CRC of one byte
+            // followed by k zero bytes. Reuse the rows across files.
+            if wide.len() == 0 && n >= 2048 {
+                wide = Vec.filled(4096, 0)
+                for j in 0..256 { wide[j] = table[j] }
+                for j in 256..4096 {
+                    let v = wide[j - 256]
+                    wide[j] = (v << 8) ^ table[(v >> 24).to_u64()]
+                }
+            }
+            let bytes = buf.view_of()
+            let at: u64 = 0
+            if wide.len() == 4096 {
+                while at + 16 <= n {
+                    crc = wide[3840 + (((crc >> 24) & 255).to_u64() ^ bytes[at].to_u64())] ^
+                        wide[3584 + (((crc >> 16) & 255).to_u64() ^ bytes[at + 1].to_u64())] ^
+                        wide[3328 + (((crc >> 8) & 255).to_u64() ^ bytes[at + 2].to_u64())] ^
+                        wide[3072 + ((crc & 255).to_u64() ^ bytes[at + 3].to_u64())] ^
+                        wide[2816 + bytes[at + 4].to_u64()] ^
+                        wide[2560 + bytes[at + 5].to_u64()] ^
+                        wide[2304 + bytes[at + 6].to_u64()] ^
+                        wide[2048 + bytes[at + 7].to_u64()] ^
+                        wide[1792 + bytes[at + 8].to_u64()] ^
+                        wide[1536 + bytes[at + 9].to_u64()] ^
+                        wide[1280 + bytes[at + 10].to_u64()] ^
+                        wide[1024 + bytes[at + 11].to_u64()] ^
+                        wide[768 + bytes[at + 12].to_u64()] ^
+                        wide[512 + bytes[at + 13].to_u64()] ^
+                        wide[256 + bytes[at + 14].to_u64()] ^
+                        wide[bytes[at + 15].to_u64()]
+                    at += 16
+                }
+            }
+            while at < n {
+                crc = (crc << 8) ^ table[(crc >> 24).to_u64() ^ bytes[at].to_u64()]
+                at += 1
             }
         }
         c.close(fd)
