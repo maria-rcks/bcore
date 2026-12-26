@@ -20,8 +20,7 @@ An answer has to be the original's, byte for byte: output, messages, exit status
 | `fast` | engines that work on large blocks |
 | `sys` | the calls to the C library |
 | `memory.c` | copying, and large blocks of memory, in place of the C library's. Blood ends a program that is refused memory, so whatever can do with less asks `sys_memory_there` first, and a large block that is refused comes out of the program's own room. `sys_memory_ahead` has large blocks filled at once, so its size has to be counted, never guessed from the beginning of the input |
-| `pass.c` | large files on their way to a pipe or to `/dev/null` |
-| `many.c` | several threads that read a large file into new memory, and how much memory is left |
+| `many.c` | several threads that read a large file into new memory |
 | `sum.c` | checksums of large files: reading ahead, MD5 and SHA-512 |
 | `order.txt` | the order of functions and variables in the program. Only speed depends on it |
 | `start.c` | runs first: sets the variables, and tries whether the processor can run the rest |

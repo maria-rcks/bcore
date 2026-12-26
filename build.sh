@@ -20,7 +20,6 @@ ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'clang -c '"$cflags"' -flto=ful
 clang -c -O2 -march=x86-64 -mno-sse -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic -fno-jump-tables "$here/src/start.c" -o "$w/o/start.o"
 # Copying and memory, in place of the C library's, passing files on, and checksums.
 clang -c -O2 -march=x86-64-v3 -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/memory.c" -o "$w/o/memory.o"
-clang -c -O2 -march=x86-64-v3 -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/pass.c" -o "$w/o/pass.o"
 clang -c -O2 -march=x86-64-v3 -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/sum.c" -o "$w/o/sum.o"
 clang -c -O2 -march=x86-64-v3 -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/many.c" -o "$w/o/many.o"
 # Every page that a call touches costs it a page fault. So what all calls run comes first and each tool's code stays

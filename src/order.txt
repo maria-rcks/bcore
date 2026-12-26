@@ -250,7 +250,7 @@ bcore.names_print
 __blood_drop_t_3f1086fe34926ccf6c06ac8de233eaf5
 ioctl
 bcore.sleep
-pass_direct
+bcore.ctx_pass_direct
 std.bytes.cmp
 bcore.env_path
 md5_start
@@ -293,7 +293,7 @@ bcore.head
 bcore.cut
 bcore.cut_join
 bcore.split_lines
-memory_left
+bcore.sort_memory_left
 bcore.sort_read
 bcore.sort_print
 bcore.sort

@@ -377,8 +377,135 @@ priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, bare: bo
 /// text only the limits of this process are looked at. All ones where there is no limit.
 priv fn sort_limit(size: u64) -> u64 needs { Sys, std.os.Libc } {
     if !std.os.linux() { return std.u64.MAX }
-    let left = Sys.sys_memory_left(if size >= SORT_LOOK { 1 } else { 0 })
+    let left = sort_memory_left(size >= SORT_LOOK)
     if left == std.u64.MAX { left } else { left / 4 * 3 }
+}
+
+priv fn sort_left_number(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && (text[at] == ' ' || text[at] == '\t') { at += 1 }
+    if at == text.len() || text[at] < '0' || text[at] > '9' { return std.u64.MAX }
+    let n: u64 = 0
+    while at < text.len() && text[at] >= '0' && text[at] <= '9' {
+        n = if n > std.u64.MAX / 16 { std.u64.MAX / 16 } else { n * 10 + (text[at] - '0').to_u64() }
+        at += 1
+    }
+    n
+}
+
+priv fn sort_left_read(path: [u8], mut buf: std.bytes.Bytes, max: u64) -> u64 needs { Sys, std.os.Libc } {
+    let fd: i32 = try { Sys.sys_openat(std.os.AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }
+    if fd < 0 { return 0 }
+    defer { let _ = Sys.sys_close(fd) }
+    let all: u64 = 0
+    while all < max {
+        let n: i64 = try { Sys.sys_read(fd, mut buf.slice_mut(all, max))? } catch {
+            std.os.Errno { code } if code == std.os.EINTR => continue
+            std.os.Errno { .. } => 0
+        }
+        if n <= 0 { break }
+        all += n.to_u64()
+    }
+    all
+}
+
+/// The number behind `name` at the start of a line.
+priv fn sort_left_field(text: [u8], name: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < text.len() {
+        if text.len() - at >= name.len() && std.bytes.eq(text[at..at + name.len()], name) {
+            return sort_left_number(text, at + name.len())
+        }
+        at = std.bytes.find_byte(text, at, text.len(), '\n') + 1
+    }
+    std.u64.MAX
+}
+
+priv fn sort_left_group(mut path: std.bytes.Bytes, most: [u8], now: [u8], mut text: std.bytes.Bytes) -> u64 needs { Sys, std.os.Libc } {
+    let base = path.len()
+    defer { path.truncate(base) }
+    path.push_bytes(most)
+    let got = sort_left_read(path.view_of(), mut text, 64)
+    let limit = if got > 0 { sort_left_number(text.view_range(0, got), 0) } else { std.u64.MAX }
+    if limit >= std.u64.MAX / 32 { return std.u64.MAX }
+    path.truncate(base)
+    path.push_bytes(now)
+    got = sort_left_read(path.view_of(), mut text, 64)
+    let used = if got > 0 { sort_left_number(text.view_range(0, got), 0) } else { 0 }
+    // What the group holds of files goes when memory is needed.
+    path.truncate(base)
+    path.push_bytes(b"/memory.stat\0")
+    got = sort_left_read(path.view_of(), mut text, 8192)
+    let files = sort_left_field(text.view_range(0, got), b"inactive_file ")
+    if files != std.u64.MAX { used -= if files < used { files } else { used } }
+    if limit > used { limit - used } else { 0 }
+}
+
+/// How much more memory this process may take: what is free, or less where a limit is set for the process or for the
+/// group it is in. Without `all` only the limits of the process count, which are quick to ask for.
+priv fn sort_memory_left(all: bool) -> u64 needs { Sys, std.os.Libc } {
+    let least: u64 = std.u64.MAX
+    if all {
+        let text = std.bytes.Bytes.zeroed(4096)
+        let got = sort_left_read(b"/proc/meminfo\0", mut text, 4096)
+        least = sort_left_field(text.view_range(0, got), b"MemAvailable:")
+        if least != std.u64.MAX { least = least.wrapping_mul(1024) }
+    }
+    for what in [2i64, 9i64] {
+        // RLIMIT_DATA, RLIMIT_AS
+        let limits: [u64; 2] = [0, 0]
+        if Sys.sys_getrlimit(97, what, mut limits) == 0 && limits[0] < least { least = limits[0] }
+    }
+    if !all { return least }
+    let text = std.bytes.Bytes.zeroed(4096)
+    let size = sort_left_read(b"/proc/self/cgroup\0", mut text, 4095)
+    let view = text.view_range(0, size)
+    let stat_buf = std.bytes.Bytes.zeroed(8192)
+    let path = std.bytes.Bytes.with_capacity(4200)
+    let at: u64 = 0
+    while at < size {
+        // `0::/a/b` is the one tree of today, `5:memory:/a/b` the older kind.
+        let end = at
+        let colon: u64 = 0
+        let name: u64 = 0
+        while end < size && view[end] != '\n' {
+            if view[end] == ':' && colon < 2 {
+                colon += 1
+                if colon == 2 { name = end + 1 }
+            }
+            end += 1
+        }
+        let today = end - at >= 3 && view[at] == '0' && view[at + 1] == ':' && view[at + 2] == ':'
+        let older = false
+        let i = at
+        while i + 7 <= name {
+            if std.bytes.eq(view[i..i + 6], b"memory") && (view[i + 6] == ':' || view[i + 6] == ',') { older = true; break }
+            i += 1
+        }
+        if name > 0 && (today || older) {
+            path.clear()
+            path.push_str(if today { "/sys/fs/cgroup" } else { "/sys/fs/cgroup/memory" })
+            let base = path.len()
+            let k = name
+            while k < end && path.len() < 4100 { path.push_byte(view[k]); k += 1 }
+            while path.len() > base && path.view_of()[path.len() - 1] == '/' { path.truncate(path.len() - 1) }
+            // Every group above counts, too. In a container the top one is its own.
+            loop {
+                let left = if today {
+                    sort_left_group(mut path, b"/memory.max\0", b"/memory.current\0", mut stat_buf)
+                } else {
+                    sort_left_group(mut path, b"/memory.limit_in_bytes\0", b"/memory.usage_in_bytes\0", mut stat_buf)
+                }
+                if left < least { least = left }
+                if path.len() <= base { break }
+                while path.len() > base && path.view_of()[path.len() - 1] != '/' { path.truncate(path.len() - 1) }
+                if path.len() > base { path.truncate(path.len() - 1) }
+                continue()
+            }
+        }
+        at = end + 1
+    }
+    least
 }
 
 /// Before standard input is read: from a file it can be put back if memory runs out later, from a pipe it can't.

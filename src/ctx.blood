@@ -306,9 +306,26 @@ pub fn Ctx.pass_file(mut c: Ctx, fd: i32, out: Option<Info>, max: u64) -> u64 ne
     if !o.memory { return 0 }
     let .Some(i) = file_info(fd) else { return 0 }
     if !i.regular() { return 0 }
-    let n = Sys.sys_pass_direct(fd, if max > 1 << 62 { 1 << 62 } else { max.to_i64() }).to_u64()
-    if n > 0 { c.wrote = true; c.given += n }
-    n
+    ctx_pass_direct(mut c, fd, max)
+}
+
+/// `pass_file` to a memory device. Stops at whatever it can't do and answers how many bytes went out.
+/// The file's position is then right behind those, so that the caller goes on by reading and writing,
+/// and meets the error itself if there is one.
+priv fn ctx_pass_direct(mut c: Ctx, fd: i32, max: u64) -> u64 needs { Sys, std.os.Libc } {
+    let all: u64 = 0
+    let limit = if max > 1 << 62 { 1 << 62 } else { max }
+    while std.os.target() is .Linux && all < limit {
+        let left = limit - all
+        let n: i64 = try { Sys.sys_sendfile(1, fd, 0, if left < 1 << 30 { left } else { 1 << 30 })? } catch {
+            std.os.Errno { code } if code == std.os.EINTR => continue
+            std.os.Errno { .. } => 0
+        }
+        if n <= 0 { break }
+        all += n.to_u64()
+    }
+    if all > 0 { c.wrote = true; c.given += all }
+    all
 }
 
 /// `pass_file` from file to file. Where the kernel can't do that, the caller goes on, and meets any error itself.
