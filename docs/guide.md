@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 39 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One static file of 0.9 MB answers to all of the names, and gives the same answers as GNU coreutils 9.7 in everything compared so far.
+`cat`, `sort`, `cp` and 41 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7.
 
 ## How much faster
 
@@ -31,6 +31,14 @@ Then put links to it in a folder that comes before `/usr/bin` in your `PATH`, su
 Leave the programs in `/usr/bin` where they are, because bcore needs them. Where there is no original, such a call ends with a message and the status 127. With `BLOOD_TOOLS_OFF=1` in the environment, every call goes to the original.
 
 If your coreutils isn't 9.7, a few answers can differ between what bcore does itself and what it hands over. On a processor without AVX2 the original does everything.
+
+## Processors and environment
+
+`nproc` counts CPUs in the calling process's affinity mask. As in GNU 9.7, `OMP_NUM_THREADS` can set the count and `OMP_THREAD_LIMIT` can cap it. `nproc --all` ignores both variables and affinity when the kernel lists the installed CPUs. It reads the possible CPU list in sysfs, then tries the numbered CPU lines in `/proc/stat`, then affinity. With either count, `--ignore=N` subtracts N and leaves at least one.
+
+`printenv` prints the environment in its original order. With names, it prints only the values, in argument order. An empty value prints an empty line. A missing name prints nothing and sets the exit status to 1, even if later names are found. Put `-0` or `--null` before the first name for NUL separators.
+
+Both tools have short `--help` text when there is no original, including in a standalone bos image.
 
 ## Known differences
 

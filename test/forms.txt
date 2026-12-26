@@ -185,6 +185,25 @@ env -C dir pwd
 env nosuch
 env A=1 sh -c 'exit 3'
 env ./scr x
+printenv
+printenv -0
+printenv PATH
+printenv PATH __BCORE_UNSET__ LC_ALL PATH
+printenv __BCORE_UNSET__
+printenv -- -0 PATH
+printenv PATH -0
+printenv '' PATH=
+A= B='x y=z' printenv --null A B A
+A=1 printenv -00 A
+nproc
+nproc --all
+nproc --all --ignore=1
+nproc --ignore 18446744073709551616
+nproc --a --i=2 --ignore=0
+OMP_NUM_THREADS=7 nproc
+OMP_NUM_THREADS=7,2 OMP_THREAD_LIMIT=4 nproc --ignore=1
+OMP_NUM_THREADS=7 OMP_THREAD_LIMIT=1 nproc --all
+OMP_NUM_THREADS=3x nproc
 timeout 5 true
 timeout 5 sh -c 'exit 3'
 timeout 0.1 sleep 3

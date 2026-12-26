@@ -1,5 +1,23 @@
 # All numbers
 
+## Processor and environment queries
+
+On December 26, 2026, both programs ran on CPU 1 of a 16-vCPU AMD EPYC 7B13 machine with Linux 6.18.60, at nice level 12. The static musl build used Blood 0.0.23 and clang 19. GNU coreutils was Debian's 9.7. The affinity mask allowed one CPU and the installed count was 16.
+
+These are median microseconds from process launch through exit for 300 shuffled pairs. Both received only `LC_ALL=C.UTF-8` and `PATH=/usr/bin`. Output matched before timing and went to `/dev/null` during timing.
+
+| Command | bcore | GNU |
+|---|---:|---:|
+| `nproc` | 282 | 1,263 |
+| `nproc --all` | 315 | 1,261 |
+| `printenv` | 292 | 1,242 |
+| `printenv PATH` | 299 | 1,272 |
+| `printenv -0 LC_ALL PATH` | 289 | 1,181 |
+
+To repeat the five calls, run `python3 test/speed.py ./bcore /usr/bin --only nproc,printenv --runs 300`.
+
+A second check used 100 shuffled pairs with larger environments. Looking up the last of 4,096 variables with `printenv -0` took 3,289 µs in bcore and 3,731 µs in GNU, including the time to pass the environment. With 64 variables, `printenv --bad-option` took 1,433 µs in bcore and 1,237 µs in GNU. This call costs more because bcore starts GNU to report the error.
+
 ## bos tool calls
 
 December 26, 2026. Median microseconds from Python subprocess launch through exit. A four-vCPU Boat VM ran all calls on CPU 0 in the C locale. Each command read a warm regular file of repeated `red blue green` lines with a newline after each. Each program produced identical bytes on stdout and no stderr before timing. Timed calls wrote to /dev/null. We rotated the starting program over six warmups and 60 measured rounds. BusyBox 1.36.1 here lacks cksum.

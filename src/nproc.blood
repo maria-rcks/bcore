@@ -1,0 +1,114 @@
+/// Processing units available to this process, or installed in the machine.
+namespace bcore
+
+pub fn nproc(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if c.words.len() == 2 && std.bytes.eq(c.words[1], b"--help") && !original_there(c.tool) {
+        c.out.push_str("Usage: nproc [--all] [--ignore=N]\nPrint the number of available processors. Use --all for installed processors.\nSubtract N with --ignore, leaving at least one.\n")
+        return true
+    }
+    let longs = [
+        Long { name: "all", takes: .Nothing, id: 'a' },
+        Long { name: "ignore", takes: .Value, id: 'i' },
+    ]
+    let .Some(p) = parse(c.words, 1, b"", longs) else { return false }
+    if p.rest.len() != 0 { return false }
+    let all = false
+    let ignore: u64 = 0
+    for h in p.hits {
+        if h.id == 'a' { all = true; continue }
+        let .Some(v) = h.value else { return false }
+        // count_of accepts units too. Here the number must end with a digit.
+        if v.len() == 0 || v.byte(v.len() - 1) < '0' || v.byte(v.len() - 1) > '9' { return false }
+        let .Some(n) = count_of(v) else { return false }
+        ignore = n
+    }
+    let count: u64 = 0
+    if all {
+        count = nproc_list(b"/sys/devices/system/cpu/possible\0")
+        if count == 0 { count = nproc_stat(mut c) }
+        if count == 0 { count = nproc_affinity() }
+    } else {
+        count = nproc_omp(b"OMP_NUM_THREADS\0")
+        if count == 0 { count = nproc_affinity() }
+        if count == 0 { count = nproc_list(b"/sys/devices/system/cpu/online\0") }
+        if count == 0 { count = nproc_stat(mut c) }
+        let limit = nproc_omp(b"OMP_THREAD_LIMIT\0")
+        if limit > 0 && limit < count { count = limit }
+    }
+    if count == 0 { return false }
+    c.out.push_u64(if count > ignore { count - ignore } else { 1 })
+    c.out.push_byte('\n')
+    true
+}
+
+/// Only the first number in a list of OpenMP thread counts matters.
+priv fn nproc_omp(name: [u8]) -> u64 needs { Sys, std.os.Libc } {
+    let .Some(v) = env_get(name) else { return 0 }
+    let text: [u8] = v.view_of()
+    let at: u64 = 0
+    while at < text.len() && std.bytes.is_space(text[at]) { at += 1 }
+    let end = lines_digits(text, at)
+    let after = end
+    while after < text.len() && std.bytes.is_space(text[after]) { after += 1 }
+    if after < text.len() && text[after] != ',' { return 0 }
+    count_of(text[at..end]) ?? 0
+}
+
+/// Linux x86-64 sched_getaffinity returns the number of bytes filled, in whole words.
+priv fn nproc_affinity() -> u64 needs { Sys, std.os.Libc } {
+    let mask: [u64; 128] = [0; 128]
+    let got = Sys.sys_affinity(204, 0, mask.len() * 8, mut mask)
+    if got <= 0 { return 0 }
+    let n: u64 = 0
+    for i in 0..got.to_u64() / 8 { n += mask[i].popcount() }
+    n
+}
+
+/// A Linux CPU list can have gaps, for example 0-3,8,12-15.
+priv fn nproc_list(path: [u8]) -> u64 needs { Sys, std.os.Libc } {
+    let fd = try { Sys.sys_open(path, O_RDONLY, 0)? } catch { std.os.Errno { .. } => -1 }
+    if fd < 0 { return 0 }
+    defer { let _ = Sys.sys_close(fd) }
+    let buf = std.bytes.Bytes.new()
+    let got = try { fill(mut buf, fd, 4096)? } catch { std.os.Errno { .. } => 0 }
+    if got == 0 || buf.byte(got - 1) != '\n' { return 0 }
+    let d = buf.view_range(0, got - 1)
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < d.len() {
+        let mid = lines_digits(d, at)
+        let .Some(lo) = count_of(d[at..mid]) else { return 0 }
+        at = mid
+        let hi = lo
+        if at < d.len() && d[at] == '-' {
+            let end = lines_digits(d, at + 1)
+            let .Some(last) = count_of(d[at + 1..end]) else { return 0 }
+            hi = last
+            at = end
+        }
+        if hi < lo || hi > 0xffff_ffff { return 0 }
+        n += hi - lo + 1
+        if at == d.len() { break }
+        if d[at] != ',' || at + 1 == d.len() { return 0 }
+        at += 1
+    }
+    n
+}
+
+/// Without sysfs, count the numbered CPU lines after the total in /proc/stat.
+priv fn nproc_stat(mut c: Ctx) -> u64 needs { Sys, std.os.Libc } {
+    let fd = try { Sys.sys_open(b"/proc/stat\0", O_RDONLY, 0)? } catch { std.os.Errno { .. } => -1 }
+    if fd < 0 { return 0 }
+    defer { let _ = Sys.sys_close(fd) }
+    let r = Reader.new(fd)
+    let n: u64 = 0
+    loop {
+        let line = try { r.line(mut c, '\n')? } catch { std.os.Errno { .. } => { return 0 } }
+        let .Some(l) = line else { break }
+        let d = r.buf.view_range(l.from, l.to)
+        if !std.bytes.starts_with(d, b"cpu") { break }
+        if lines_digits(d, 3) > 3 { n += 1 }
+        continue()
+    }
+    n
+}

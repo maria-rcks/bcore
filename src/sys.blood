@@ -92,6 +92,7 @@ pub shareable extern service Sys {
     @target(os: "linux") fn sys_start_parts() -> i32 = "start_parts";
     @target(os: "linux") fn sys_sendfile(to: i32, from: i32, offset: u64, n: u64) -> i64 fails { std.os.Errno } = "sendfile";
     @target(os: "linux") fn sys_getrlimit(nr: i64, ...what: i64, @ptr mut limits: [u64]) -> i64 = "syscall";
+    @target(os: "linux") fn sys_affinity(nr: i64, ...pid: i64, size: u64, @ptr mut mask: [u64]) -> i64 = "syscall";
     /// Ours, in `sum.c`: a second thread reads a file into two blocks in turns, while the other one is summed.
     @target(os: "linux") fn sys_ahead_start(fd: i32, @ptr mut both: [u8], size: u64) -> i32 = "ahead_start";
     @target(os: "linux") fn sys_ahead_next(@ptr mut both: [u8]) -> i64 = "ahead_next";

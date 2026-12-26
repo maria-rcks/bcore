@@ -2,7 +2,7 @@
 
 bcore does the work of GNU coreutils, whose source is under the GPL. bcore is under MIT. That is only right if none of GNU's code went into it, so this page says who wrote what and what they had read.
 
-All of the code was written by coding agents, every one of them the model Claude Opus 5.6. The statements below are their own.
+The original code was written by coding agents using Claude Opus 5.6. The statements below are their own.
 
 ## How it was done
 
@@ -26,6 +26,7 @@ Four limits hold for all of it:
 | `sort` | nothing else |
 | `names` (`basename`, `dirname`, `readlink`, `realpath`), `base` (`base64`), `seq` | nothing else |
 | `launch` (`env`, `timeout`, `nice`, `sleep`) | nothing else. While planning `timeout -k`, the author noticed that it was assuming how GNU's code handles it. It dropped that and took the rules from experiments |
+| `nproc`, `printenv` in `launch` | A GPT-6.3 Astra agent used this repository, the bos build script, bernel’s affinity and proc interfaces, and observations of Debian’s GNU 9.7 programs, including their help and system calls. It did not consult GNU or BusyBox source or tests. |
 | `date`, `digest` (checksums, `shasum`) | RFC 8536, the help text of `shasum`, and what it knew of how musl reads `TZ`. See the accident below |
 | `quote` (names in messages), `change` (`mkdir`, `touch`, `mktemp`, `tee`, `ln`, `chmod`, `cp`, `mv`, `rm`) | the first versions of the shared code. The table of printable characters was made by running `ls` on every character. This author is the joiner |
 

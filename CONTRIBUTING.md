@@ -33,6 +33,7 @@ The tests compare with GNU coreutils **9.7**. Debian 13 has that version, so the
 
     ./build.sh ./bcore
     python3 test/native.py ./bcore /usr/bin                  # the calls in forms.txt: right, and not handed over
+    unshare -Ur python3 test/standalone.py ./bcore          # nproc and printenv in a root with no originals
     python3 test/fuzz.py ./bcore /usr/bin --seconds 60       # random calls of the tools that read
     python3 test/change.py fuzz ./bcore /usr/bin 60          # random calls of the tools that change files
     python3 test/change.py ask ./bcore /usr/bin 60           # rm and mv with questions; as root also other owners and a read-only disk

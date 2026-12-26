@@ -1,4 +1,4 @@
-/// `env`, `timeout`, `nice` and `sleep`: the tools that start another command, or only wait.
+/// The environment and the tools that start another command or wait.
 ///
 /// Whatever has to go to the original is found out before the environment, folder, level or signals of
 /// this process change.
@@ -178,6 +178,53 @@ priv fn env_sets(entry: [u8], key: [u8]) -> bool { entry.len() >= key.len() && s
 priv fn env_path(vars: Vec<std.bytes.Bytes>) -> Option<std.bytes.Bytes> {
     for v in vars { if env_sets(v, b"PATH=") { return .Some(own(v.view_of()[5..])) } }
     .None
+}
+
+/// With names, print every match in the original environment, including duplicate entries.
+/// Options end at the first name. A missing name affects the status but doesn't stop the search.
+pub fn printenv(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    c.werr_status = 2
+    if c.words.len() == 2 && std.bytes.eq(c.words[1], b"--help") && !original_there(c.tool) {
+        c.out.push_str("Usage: printenv [-0 | --null] [NAME]...\nPrint each named value, or all NAME=value pairs. Use -0 to end each with NUL.\nExit with status 1 if any name is missing.\n")
+        return true
+    }
+    let longs = [Long { name: "null", takes: .Nothing, id: '0' }]
+    let .Some(p) = parse(c.words, 1, b"+0", longs) else { return false }
+    let .Some(vars) = env_entries() else { return false }
+    let end: u8 = if p.hits.len() == 0 { '\n' } else { 0 }
+    if p.rest.len() == 0 {
+        for v in vars { printenv_record(mut c, v, end) }
+        return true
+    }
+    for name in p.rest {
+        let found = false
+        if name.len() > 0 && std.bytes.find_byte(name, 0, name.len(), '=') == name.len() {
+            let key = name.clone()
+            key.push_byte('=')
+            for v in vars {
+                if env_sets(v, key) {
+                    printenv_record(mut c, v.view_of()[key.len()..], end)
+                    found = true
+                }
+            }
+        }
+        if !found { c.status = 1 }
+    }
+    true
+}
+
+/// A failed write in the middle of a record discards the rest of it. Only a failure
+/// flushing the final buffer includes the reason in the diagnostic.
+priv fn printenv_record(mut c: Ctx, value: [u8], end: u8) needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    while value.len() - at + c.out.len() >= PIECE {
+        let next = at + PIECE - c.out.len()
+        c.out.push_bytes(value[at..next])
+        if c.try_flush() != 0 { c.lost = true; return }
+        at = next
+    }
+    c.out.push_bytes(value[at..])
+    c.out.push_byte(end)
 }
 
 pub fn env(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {

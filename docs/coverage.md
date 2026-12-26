@@ -12,11 +12,13 @@
 | `basename` `dirname` `readlink` `realpath` `base64` `seq` | `realpath --relative-to`, `seq` with fractions or `-f`, and a long one onto an output that doesn't block |
 | `expr` | numbers past 64 bits; patterns with `\\|`, `\1`, `\w` and the like, repeated groups or `[.x.]`, and wrong ones; the order of texts in `en_US.UTF-8` |
 | `date` | `-d` with anything but `@SECONDS`, setting the clock |
+| `nproc` | no usable kernel count or OpenMP setting |
+| `printenv` | only the general cases below |
 | `env` `timeout` `nice` `sleep` `true` `false` | `env -S`, negative levels of `nice` |
 | `mkdir` `touch` `mktemp` `tee` `ln` `chmod` | most options besides `mkdir -p`, `touch -c`, `mktemp -d`, `tee -a` and `ln -sfn` |
 | `cp` `mv` `rm` | copying folders (`cp -r`, `cp -a`), moves to another disk, `rm -ri` and `rm -I` |
 
-The list isn't complete: errors in the command line and `--help` also go to the original, and so does the first file that can't be opened in most tools.
+Command line errors, `--help` and `--version` generally go to the original. When it is absent, `nproc` and `printenv` have built-in help. Most tools also hand over the first file they can't open.
 
 **The language matters.** In `C` and `C.UTF-8` all of the above holds. If only a part of the locale is another one, such as `LC_COLLATE`, or its characters aren't UTF-8, everything goes to the original. With `en_US.UTF-8`, which many systems set, `sort`, `uniq`, `date`, `shasum`, counting words or characters with `wc`, and `tr` with classes such as `[:upper:]` go to the original as well, because only the installed locale can say how they behave. In other languages everything does.
 

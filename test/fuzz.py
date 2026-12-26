@@ -104,6 +104,8 @@ def g_timeout(r):
     return o + (["0.04"] + slow() if r.random() < .25 else [r.choice(["5", "5", "0", "1m", "9.5s", "x", "1e1", "-1", "2d"])] + g_run(r))
 def g_env(r):
     return flat(some(r, ["-i", "-", ["-u", "A"], "-uPATH", "--unset=B", "-0", ["-C", "dir"], "-Cgone", "-v", "-Strue x", "--ignore-env"], 2)) + some(r, ["A=1", "B=x y", "A=", "C=é", "PATH=/bin", "PATH=.:/usr/bin", "=x"], 3) + g_run(r)
+def g_printenv(r): return some(r, ["-0", "-00", "--null", "--n", "--", "-x"], 2) + some(r, ["PATH", "LANG", "LC_ALL", "TZ", "A", "B", "PATH=", "", "-0", "--help", "missing"], 5)
+def g_nproc(r): return flat(some(r, ["--all", "--a", "--ignore=2", "--i=0", ["--ignore", r.choice(["+1", "3", " 1", "-2", "2K", "1 ", "", "9" * 30])], "--", "-a", "extra"], 3))
 def g_nice(r): return flat(some(r, [["-n", "5"], "-n3", "-n0", "--adjustment=19", "-5", "-n-1", "-nx", "-n99"], 1)) + g_run(r)
 def g_sort(r):
     k = lambda: str(r.choice([1, 1, 2, 2, 3, 4])) + r.choice(["", "", "", ".2", ".1", ".3"]) + r.choice(["", "", "n", "r", "nr", "b", "f", "h", "V", "V", "Vr", "Vf", "Vb", "d", "df", "i", "M", "bn", "fr", "bf"]) + r.choice(["", "", "," + str(r.choice([1, 2, 3])) + r.choice(["", ".0", ".1", ".3", "n", "b", "r", "V", ".2b"])])
