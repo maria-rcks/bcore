@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 41 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7.
+`cat`, `sort`, `cp` and 42 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7.
 
 ## How much faster
 
@@ -39,6 +39,14 @@ If your coreutils isn't 9.7, a few answers can differ between what bcore does it
 `printenv` prints the environment in its original order. With names, it prints only the values, in argument order. An empty value prints an empty line. A missing name prints nothing and sets the exit status to 1, even if later names are found. Put `-0` or `--null` before the first name for NUL separators.
 
 Both tools have short `--help` text when there is no original, including in a standalone bos image.
+
+## Numeric ownership changes
+
+`chown UID FILE...`, `chown UID:GID FILE...` and `chown :GID FILE...` work on regular files. Use `--` before the IDs if a filename starts with a dash. A leading `+` on either ID forces decimal interpretation. For example, `chown +1000:+100 report` sets both IDs. Without `+`, GNU checks account names first. bcore hands over ambiguous decimal names and lookups that need other account services.
+
+bcore checks the whole argument list and opens the files without following links. It uses Linux `fchownat` with `AT_EMPTY_PATH` on each checked descriptor, even when the IDs already match. That can clear set-user-ID and set-group-ID bits. A missing file or a failed ownership change produces a diagnostic and exit status 1. Other ordinary files are still processed in order.
+
+Options beyond `--`, symbolic names, an implied login group (`UID:`), links in any path component, directories, special files and calls that run out of file descriptors go to the original before any changes. Without an original, `chown --help` gives a short usage message and unsupported calls exit 127. The comparison tests run as an ordinary user. Privileged ownership transfers and root-specific handling of special bits remain unverified.
 
 ## Known differences
 
