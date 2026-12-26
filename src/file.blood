@@ -269,6 +269,20 @@ priv fn file_tar(mut out: std.bytes.Bytes, m: FileMode, d: [u8], size: u64) -> b
     m.say(mut out, if gnu { "POSIX tar archive (GNU)" } else { "POSIX tar archive" }, "application/x-tar", "binary")
 }
 
+// Even a short, printable header can be enough for file to name a format.
+priv const FILE_HEADERS: [str; 26] = [
+    "Obj", "Salted__", "070701", "070702", "070707", "xar!", "Cr24",
+    "bplist", "regf", "hsqs", "sqsh", "-rom1fs-", "conectix", "vhdxfile",
+    "icns", "qoif", "farbfeld", "caff", "wvpk", "dex\n", "dey\n", "vdex",
+    "ssh-rsa ", "ssh-dss ", "ssh-ed25519", "ecdsa-sha2-nistp"
+]
+priv const FILE_ATOMS: [str; 5] = ["ftyp", "moov", "mdat", "wide", "idsc"]
+priv const FILE_DIRECTIVES: [str; 27] = [
+    "ply\n", "Only in ", "diff ", "begin ", "From ", "Article ", "commit ", "tree ", "blob ",
+    "c ", "C ", "X ", "x T", "extern ", "extern\n", "struct ", "struct\n", "union ", "union\n",
+    "from ", "import ", "package ", "class ", "export ", "module ", "define ", "declare "
+]
+
 /// A short run of words, or the usual colon-separated Unix account records.
 priv fn file_plain(d: [u8], ascii: bool) -> bool {
     if std.bytes.starts_with(d, b"root:x:0:") {
@@ -288,8 +302,16 @@ priv fn file_plain(d: [u8], ascii: bool) -> bool {
         if !std.bytes.is_valid_utf8(d) || std.bytes.starts_with(d, b"\xef\xbb\xbf") { return false }
         if std.bytes.find(d, 0, d.len(), b"\xc2\x85") < d.len() { return false }
     }
-    // file treats even printable words starting with "Obj" as Avro candidates.
-    if std.bytes.starts_with(d, b"Obj") { return false }
+    // Check the original bytes at offset zero, before skipping spaces or lines.
+    for prefix in FILE_HEADERS {
+        if std.bytes.starts_with(d, prefix) { return false }
+    }
+    // ISO media and QuickTime put a four-byte length before the type.
+    if d.len() >= 8 {
+        for kind in FILE_ATOMS {
+            if std.bytes.eq(d[4..8], kind) { return false }
+        }
+    }
     // Netpbm rasters can consist entirely of printable bytes, even in raw formats.
     // Leave the entire family to file, including short or incomplete headers.
     if d[0] == 'P' && d[1] >= '1' && d[1] <= '7' { return false }
@@ -302,9 +324,7 @@ priv fn file_plain(d: [u8], ascii: bool) -> bool {
         if b == ' ' { continue }
         if start {
             if b == '.' { return false }
-            for prefix in ["ply\n", "Only in ", "diff ", "begin ", "From ", "Article ", "commit ", "tree ", "blob ",
-                           "c ", "C ", "X ", "x T", "extern ", "extern\n", "struct ", "struct\n", "union ", "union\n",
-                           "from ", "import ", "package ", "class ", "export ", "module ", "define ", "declare "] {
+            for prefix in FILE_DIRECTIVES {
                 if std.bytes.starts_with(d[i..], prefix) { return false }
             }
             start = false
