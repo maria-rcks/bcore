@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 410" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="14" fill="#edf2f7">
+<title>Time per call in µs · shorter is faster within each row</title>
+<text x="2" y="19" font-weight="600">Time per call in µs · shorter is faster within each row</text>
+<text x="510" y="50" text-anchor="end" fill="#ff657c" font-weight="600">bcore</text>
+<text x="626" y="50" text-anchor="end" fill="#b4c1ce" font-weight="600">GNU</text>
+<text x="742" y="50" text-anchor="end" fill="#b4c1ce" font-weight="600">BusyBox</text>
+<path d="M0 60H754" stroke="#303841"/>
+<text x="2" y="86">od -An -tx1 · 960 B</text>
+<rect x="236" y="70.0" width="64.37" height="6" rx="2" fill="#ff657c"/>
+<rect x="236" y="79.0" width="175.00" height="6" rx="2" fill="#7797bc"/>
+<rect x="236" y="88.0" width="129.90" height="6" rx="2" fill="#94a3a6"/>
+<text x="510" y="86" text-anchor="end" font-weight="600" fill="#ff657c">167</text>
+<text x="626" y="86" text-anchor="end" font-weight="400" fill="#edf2f7">454</text>
+<text x="742" y="86" text-anchor="end" font-weight="400" fill="#edf2f7">337</text>
+<path d="M0 102H754" stroke="#303841"/>
+<text x="2" y="128">cat · 3.75 MiB</text>
+<rect x="236" y="112.0" width="48.28" height="6" rx="2" fill="#ff657c"/>
+<rect x="236" y="121.0" width="175.00" height="6" rx="2" fill="#7797bc"/>
+<rect x="236" y="130.0" width="86.90" height="6" rx="2" fill="#94a3a6"/>
+<text x="510" y="128" text-anchor="end" font-weight="600" fill="#ff657c">200</text>
+<text x="626" y="128" text-anchor="end" font-weight="400" fill="#edf2f7">725</text>
+<text x="742" y="128" text-anchor="end" font-weight="400" fill="#edf2f7">360</text>
+<path d="M0 144H754" stroke="#303841"/>
+<text x="2" y="170">head -n 50 · 3.75 MiB</text>
+<rect x="236" y="154.0" width="78.91" height="6" rx="2" fill="#ff657c"/>
+<rect x="236" y="163.0" width="175.00" height="6" rx="2" fill="#7797bc"/>
+<rect x="236" y="172.0" width="143.87" height="6" rx="2" fill="#94a3a6"/>
+<text x="510" y="170" text-anchor="end" font-weight="600" fill="#ff657c">147</text>
+<text x="626" y="170" text-anchor="end" font-weight="400" fill="#edf2f7">326</text>
+<text x="742" y="170" text-anchor="end" font-weight="400" fill="#edf2f7">268</text>
+<path d="M0 186H754" stroke="#303841"/>
+<text x="2" y="212">tail -n 20 · 3.75 MiB</text>
+<rect x="236" y="196.0" width="29.78" height="6" rx="2" fill="#ff657c"/>
+<rect x="236" y="205.0" width="53.78" height="6" rx="2" fill="#7797bc"/>
+<rect x="236" y="214.0" width="175.00" height="6" rx="2" fill="#94a3a6"/>
+<text x="510" y="212" text-anchor="end" font-weight="600" fill="#ff657c">541</text>
+<text x="626" y="212" text-anchor="end" font-weight="400" fill="#edf2f7">977</text>
+<text x="742" y="212" text-anchor="end" font-weight="400" fill="#edf2f7">3,179</text>
+<path d="M0 228H754" stroke="#303841"/>
+<text x="2" y="254">wc -w · 3.75 MiB</text>
+<rect x="236" y="238.0" width="5.40" height="6" rx="2" fill="#ff657c"/>
+<rect x="236" y="247.0" width="175.00" height="6" rx="2" fill="#7797bc"/>
+<rect x="236" y="256.0" width="34.29" height="6" rx="2" fill="#94a3a6"/>
+<text x="510" y="254" text-anchor="end" font-weight="600" fill="#ff657c">1,629</text>
+<text x="626" y="254" text-anchor="end" font-weight="400" fill="#edf2f7">52,786</text>
+<text x="742" y="254" text-anchor="end" font-weight="400" fill="#edf2f7">10,342</text>
+<path d="M0 270H754" stroke="#303841"/>
+<text x="2" y="296">cksum · 960 B</text>
+<rect x="236" y="284.5" width="40.83" height="6" rx="2" fill="#ff657c"/>
+<rect x="236" y="293.5" width="175.00" height="6" rx="2" fill="#7797bc"/>
+<text x="510" y="296" text-anchor="end" font-weight="600" fill="#ff657c">199</text>
+<text x="626" y="296" text-anchor="end" font-weight="400" fill="#edf2f7">853</text>
+<text x="742" y="296" text-anchor="end" font-weight="400" fill="#edf2f7">–</text>
+<path d="M0 312H754" stroke="#303841"/>
+<text x="2" y="338">cksum · 3.75 MiB</text>
+<rect x="236" y="326.5" width="175.00" height="6" rx="2" fill="#ff657c"/>
+<rect x="236" y="335.5" width="55.55" height="6" rx="2" fill="#7797bc"/>
+<text x="510" y="338" text-anchor="end" font-weight="400" fill="#ff657c">8,210</text>
+<text x="626" y="338" text-anchor="end" font-weight="600" fill="#edf2f7">2,606</text>
+<text x="742" y="338" text-anchor="end" font-weight="400" fill="#edf2f7">–</text>
+<path d="M0 354H754" stroke="#303841"/>
+<text x="2" y="380">sha256sum · 3.75 MiB</text>
+<rect x="236" y="364.0" width="130.47" height="6" rx="2" fill="#ff657c"/>
+<rect x="236" y="373.0" width="175.00" height="6" rx="2" fill="#7797bc"/>
+<rect x="236" y="382.0" width="152.81" height="6" rx="2" fill="#94a3a6"/>
+<text x="510" y="380" text-anchor="end" font-weight="600" fill="#ff657c">3,422</text>
+<text x="626" y="380" text-anchor="end" font-weight="400" fill="#edf2f7">4,590</text>
+<text x="742" y="380" text-anchor="end" font-weight="400" fill="#edf2f7">4,008</text>
+</svg>

@@ -3,11 +3,20 @@
   <img src="logo/wordmark-light.svg" alt="bcore" height="56">
 </picture>
 
-`cat`, `sort`, `cp` and 36 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One file of 0.8 MB answers to all the names, with the same answers as GNU coreutils 9.7 but for [a few rare cases](docs/guide.md#known-differences).
+`cat`, `sort`, `cp` and 39 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One file of 0.9 MB answers to all the names, with the same answers as GNU coreutils 9.7 but for [a few rare cases](docs/guide.md#known-differences).
 
 It is young, and it includes commands that delete and overwrite files. What it can't answer as GNU does, it leaves to the original.
 
-## How much faster
+## Tools in the bos image
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/agent-tools-dark.svg">
+  <img src="docs/agent-tools-light.svg" alt="bcore had the lowest median on seven of eight calls. GNU cksum was faster on 3.75 MiB, taking 2.6 ms against 8.2 ms. BusyBox lacked cksum." width="760">
+</picture>
+
+The new `od` prints a 960-byte file in hex in 167 µs. That includes starting the process. GNU took 454 µs and BusyBox took 337 µs. [All eight checks and the build](docs/numbers.md#bos-tool-calls)
+
+## Earlier comparison across 102 workloads
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">

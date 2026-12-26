@@ -1,5 +1,24 @@
 # All numbers
 
+## bos tool calls
+
+December 26, 2026. Median microseconds from Python subprocess launch through exit. A four-vCPU Boat VM ran all calls on CPU 0 in the C locale. Each command read a warm regular file of repeated `red blue green` lines with a newline after each. Each program produced identical bytes on stdout and no stderr before timing. Timed calls wrote to /dev/null. We rotated the starting program over six warmups and 60 measured rounds. BusyBox 1.36.1 here lacks cksum.
+
+The static x86-64 binary built with blibc has SHA-256 `7b9f0581eadb42b38509554d3451f279d0e882936298ab7dd93b73064f478c91`. GNU coreutils was 9.4. These measurements include process startup. They do not measure pipe throughput.
+
+| Command | Bytes | bcore | GNU | BusyBox |
+|---|---:|---:|---:|---:|
+| `od -An -tx1` | 960 | 167 | 454 | 337 |
+| `cat` | 3932160 | 200 | 725 | 360 |
+| `head -n 50` | 3932160 | 147 | 326 | 268 |
+| `tail -n 20` | 3932160 | 541 | 977 | 3179 |
+| `wc -w` | 3932160 | 1629 | 52786 | 10342 |
+| `cksum` | 960 | 199 | 853 | n/a |
+| `cksum` | 3932160 | 8210 | 2606 | n/a |
+| `sha256sum` | 3932160 | 3422 | 4590 | 4008 |
+
+## Earlier suite
+
 Measured on 24 December 2026 on the test machine, a virtual one with 16 processors of an AMD EPYC, 32 GB of memory and Linux 7.0, in Debian 13. bcore was built with Blood 0.0.22 and Debian's clang 19 and has the SHA-256 `85209f2253e061811546320b0c5b63144d16e03f935a6b090f905c41c66257bd`. Beside it ran:
 
 | | Version | How it was built |

@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 36 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One static file of 0.8 MB answers to all of the names, and gives the same answers as GNU coreutils 9.7 in everything compared so far.
+`cat`, `sort`, `cp` and 39 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One static file of 0.9 MB answers to all of the names, and gives the same answers as GNU coreutils 9.7 in everything compared so far.
 
 ## How much faster
 
