@@ -1,0 +1,124 @@
+/// Allocated space on Linux. Add 512-byte units throughout the walk and round
+/// only when printing a result, even for directories with many small children.
+namespace bcore
+
+priv struct Du {
+    summary: bool = false, human: bool = false, end: u8 = '\n', multiple: bool
+    seen: Set<(u64, u64)>, out: LsOutput = LsOutput {}
+}
+
+pub fn du(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let .Some(p) = parse(c.words, 1, b"shk0P", [
+        Long { name: "summarize", takes: .Nothing, id: 's' },
+        Long { name: "human-readable", takes: .Nothing, id: 'h' },
+        Long { name: "null", takes: .Nothing, id: '0' },
+        Long { name: "no-dereference", takes: .Nothing, id: 'P' },
+        // Keep ambiguous abbreviations such as --s with the original.
+        Long { name: "si", takes: .Nothing, id: 0 },
+        Long { name: "separate-dirs", takes: .Nothing, id: 0 },
+    ]) else {
+        if c.words.len() != 2 || !std.bytes.eq(c.words[1], b"--help") || original_there(c.tool) { return false }
+        c.out.push_str("Usage: du [-shk0P] [FILE]...\nReport allocated space in KiB. Use -s for one total per operand, -h for human-readable sizes, -k for KiB and -0 for NUL separators. Symbolic links are not followed (-P).\n")
+        return true
+    }
+    for name in ["DU_BLOCK_SIZE\0", "BLOCK_SIZE\0", "BLOCKSIZE\0"] {
+        if env_get(name) is .Some(_) { return false }
+    }
+    if utf8_locale() is .None { return false }
+    if p.rest.len() == 0 { p.rest.push(own(b".")) }
+    let d = Du { multiple: p.rest.len() > 1, seen: Set.new<(u64, u64)>() }
+    for h in p.hits {
+        match h.id {
+            's' => d.summary = true
+            'h' | 'k' => d.human = h.id == 'h'
+            '0' => d.end = 0
+            'P' => {}
+            _ => return false
+        }
+    }
+    for operand in p.rest {
+        let path = operand.clone()
+        while path.len() > 1 && path.byte(path.len() - 1) == '/' && path.byte(path.len() - 2) == '/' {
+            path.truncate(path.len() - 1)
+        }
+        if path.len() == 0 {
+            d.out.errors.push(LsError { at: d.out.text.len(), message: own(b"invalid zero-length file name"), code: 0, status: 1 })
+        } else if du_visit(mut d, HERE, path.clone(), mut path, 0) is .None { return false }
+    }
+    // A late resource limit or an inconsistent directory entry can still hand
+    // the entire call over. No output or diagnostics have escaped yet.
+    let at: u64 = 0
+    for e in d.out.errors {
+        c.put(d.out.text.view_range(at, e.at))
+        c.complain(e.message, e.code)
+        at = e.at
+    }
+    c.put(d.out.text.view_range(at, d.out.text.len()))
+    c.flush_unseen()
+    true
+}
+
+priv fn du_visit(mut d: Du, parent: i32, name: [u8], mut path: std.bytes.Bytes, depth: u64) -> Option<u64> needs { Sys, std.os.Libc } {
+    let st = std.sys.zero_stat()
+    let code: i32 = try { let _ = Sys.sys_statat(parent, cpath(name), mut st, NO_FOLLOW)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 {
+        ls_error(mut d.out, "cannot access ", path, code, 1)
+        return .Some(0)
+    }
+    let info = info_of(st)
+    let directory = info.mode >> 12 == 4
+    // Overlapping operands may name even a singly linked file more than once.
+    if d.multiple || directory || st.words[2] > 1 {
+        if !d.seen.insert((info.dev, info.ino)) { return .Some(0) }
+        if d.seen.len() > 262144 { return .None }
+    }
+    if st.words[8] < 0 { return .None }
+    let blocks = st.words[8].to_u64()
+    if directory {
+        if depth >= 128 { return .None }
+        let fd = files_open(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK, 0)
+        if fd < 0 {
+            if fd != -EACCES { return .None }
+            ls_error(mut d.out, "cannot read directory ", path, EACCES, 1)
+        } else {
+            defer { let _ = Sys.sys_close(fd) }
+            let opened = file_info(fd)?
+            if !files_same(info, opened) { return .None }
+            let buf = std.bytes.Bytes.zeroed(32768)
+            loop {
+                let n = try { Sys.sys_getdents(fd, mut buf.slice_mut(0, 32768))? } catch { std.os.Errno { .. } => -1 }
+                if n < 0 { return .None }
+                if n == 0 { break }
+                let at: u64 = 0
+                while at < n.to_u64() {
+                    // A Linux dirent64 has a 19-byte header and a NUL-terminated name.
+                    if n.to_u64() - at < 20 { return .None }
+                    let next = at + buf.byte(at + 16).to_u64() + (buf.byte(at + 17).to_u64() << 8)
+                    if next < at + 20 || next > n.to_u64() { return .None }
+                    let end = std.bytes.find_byte(buf, at + 19, next, 0)
+                    if end == next || end == at + 19 { return .None }
+                    let child = buf.view_range(at + 19, end)
+                    at = next
+                    if std.bytes.eq(child, b".") || std.bytes.eq(child, b"..") { continue }
+                    let base = path.len()
+                    if path.byte(base - 1) != '/' { path.push_byte('/') }
+                    path.push_bytes(child)
+                    let below = du_visit(mut d, fd, child, mut path, depth + 1)?
+                    path.truncate(base)
+                    if blocks > std.u64.MAX - below { return .None }
+                    blocks += below
+                }
+                continue()
+            }
+        }
+    }
+    if depth == 0 || directory && !d.summary {
+        if blocks > std.u64.MAX / 512 { return .None }
+        d.out.text.push_bytes(ls_number(if d.human { blocks * 512 } else { (blocks + 1) / 2 }, d.human))
+        d.out.text.push_byte('\t')
+        d.out.text.push_bytes(path)
+        d.out.text.push_byte(d.end)
+        if d.out.text.len() > 16 * 1024 * 1024 { return .None }
+    }
+    .Some(blocks)
+}

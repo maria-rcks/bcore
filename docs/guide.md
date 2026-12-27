@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 50 more everyday utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs` and debianutils 5.23.2 for `which`.
+`cat`, `sort`, `cp` and 51 more everyday utilities, written in [Blood](https://blood-lang.org). One static file under 1 MiB answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs` and debianutils 5.23.2 for `which`.
 
 ## How much faster
 
@@ -31,6 +31,12 @@ Then put links to it in a folder that comes before `/usr/bin` in your `PATH`, su
 Leave the programs in `/usr/bin` where they are, because bcore needs them. Where there is no original, such a call ends with a message and the status 127. With `BLOOD_TOOLS_OFF=1` in the environment, every call goes to the original.
 
 If your coreutils isn't 9.7, a few answers can differ between what bcore does itself and what it hands over. On a processor without AVX2 the original does everything.
+
+## Disk usage
+
+`du -s tree` reports the space allocated to `tree` and its contents in KiB. `du -sh tree` uses human-readable units. Without `-s` (`--summarize`), each subdirectory also gets a line, before its parent. With no operands, `du` starts at `.`. Use `-k` for KiB and `-0` (`--null`) to end records with NUL.
+
+The totals include directories themselves. Each file's allocated blocks count once across hard links and overlapping operands. Holes in sparse files use no blocks. The walk counts symbolic links themselves and does not descend through them. As with other Linux paths, a trailing slash on an operand asks the kernel to resolve a directory. A missing path sets status 1 and later operands are still checked.
 
 ## File status
 

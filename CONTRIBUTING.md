@@ -35,6 +35,7 @@ The tests compare with GNU coreutils **9.7**, GNU diffutils **3.10** for `cmp`, 
     python3 test/native.py ./bcore /usr/bin                  # the calls in forms.txt: right, and not handed over
     unshare -Ur python3 test/standalone.py ./bcore          # nproc and printenv in a root with no originals
     python3 test/fuzz.py ./bcore /usr/bin --seconds 60       # random calls of the tools that read
+    python3 test/du.py ./bcore                              # allocated blocks, hard links, sparse files and handovers
     python3 test/xargs.py ./bcore                           # batches, quoting, child status, stdin and handovers
     python3 test/which.py ./bcore                           # executable lookup, option errors and no fallback
     python3 test/stat.py ./bcore                            # statx metadata, formats, links, stdin and handovers
