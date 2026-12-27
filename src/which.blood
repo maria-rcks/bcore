@@ -1,0 +1,85 @@
+/// Look up executable files as Debian's which does, without starting any of them.
+namespace bcore
+
+pub fn which(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let all = false
+    let silent = false
+    let first: u64 = 1
+    while first < c.words.len() {
+        let w = c.words[first].view_of()
+        if w.len() < 2 || w[0] != '-' { break }
+        first += 1
+        if std.bytes.eq(w, b"--") { break }
+        for b in w[1..] {
+            match b {
+                'a' => all = true
+                's' => silent = true
+                _ => {
+                    let error = own(b"Illegal option -")
+                    error.push_byte(b)
+                    error.push_byte('\n')
+                    let _ = try write_all(2, error)
+                    c.status = 2
+                    if !silent {
+                        let usage = own(b"Usage: ")
+                        usage.push_bytes(which_name(c))
+                        usage.push_str(" [-as] args")
+                        let _ = which_print(mut c, mut usage)
+                    }
+                    return true
+                }
+            }
+        }
+    }
+    if first == c.words.len() { c.status = 1; return true }
+    // With PATH unset the reference uses the shell's default. An explicitly
+    // empty PATH searches nothing. A single final colon adds the current folder.
+    let path = env_get("PATH\0") ?? own(b"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    let n = path.len()
+    if n >= 2 && path.byte(n - 1) == ':' && path.byte(n - 2) != ':' { path.push_byte('.') }
+    for k in first..c.words.len() {
+        let name = c.words[k].clone()
+        let direct = std.bytes.find_byte(name, 0, name.len(), '/') < name.len()
+        let found = false
+        let at: u64 = 0
+        while direct || at < path.len() {
+            let file = std.bytes.Bytes.new()
+            if !direct {
+                let end = std.bytes.find_byte(path, at, path.len(), ':')
+                if end == at { file.push_byte('.') } else { file.push_bytes(path.view_range(at, end)) }
+                file.push_byte('/')
+                at = end + 1
+            }
+            file.push_bytes(name)
+            // Follow links, but preserve the spelling of the path that found the file.
+            // A failed lookup, including a link loop, does not end a PATH search.
+            if path_info(file) is .Some(i) && i.regular() && may(file, 1) {
+                found = true
+                if !silent && !which_print(mut c, mut file) { return true }
+                if !all || silent { break }
+            }
+            if direct { break }
+        }
+        if !found { c.status = 1 }
+    }
+    true
+}
+
+/// A script sees its invocation path even if the caller passed a shorter argv[0].
+priv fn which_name(c: Ctx) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let path = text_at(Sys.sys_auxval(31))
+    if std.bytes.eq(main_last(path), b"which") { path } else { c.words[0].clone() }
+}
+
+priv fn which_print(mut c: Ctx, mut text: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    text.push_byte('\n')
+    let ok = try { write_all(1, text)?; true } catch { std.os.Errno { .. } => false }
+    if !ok {
+        // The output error is reported by the shell running debianutils 5.23.2.
+        let message = which_name(c)
+        message.push_str(": 13: printf: printf: I/O error\n")
+        let _ = try write_all(2, message)
+        c.status = 1
+    }
+    ok
+}

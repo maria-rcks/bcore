@@ -20,6 +20,7 @@
 | `id` | Lookups requiring non-file account services, unsupported account records, security contexts and process group lists over 1,024 entries |
 | `nproc` | no usable kernel count or OpenMP setting |
 | `printenv` | only the general cases below |
+| [`which`](guide.md#finding-commands) | Only general restrictions such as an unsupported locale or a closed standard descriptor. Option errors are handled locally as in debianutils |
 | `env` `timeout` `nice` `sleep` `true` `false` | `env -S`, negative levels of `nice` |
 | `mkdir` `touch` `mktemp` `tee` `ln` `chmod` | most options besides `mkdir -p`, `touch -c`, `mktemp -d`, `tee -a` and `ln -sfn` |
 | [`chown`](guide.md#numeric-ownership-changes) | Names, ambiguous numeric IDs, options beyond `--`, directories, symlinks, special files or too few descriptors for all operands |

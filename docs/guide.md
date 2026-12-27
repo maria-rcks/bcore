@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 48 more everyday utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7 and, for `cmp`, GNU diffutils 3.10.
+`cat`, `sort`, `cp` and 49 more everyday utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp` and debianutils 5.23.2 for `which`.
 
 ## How much faster
 
@@ -10,7 +10,7 @@ Fastest in 89 of 102 tests, tied in 9, behind in 4. It is furthest behind, up to
 
 ## What to know first
 
-What bcore can't answer as GNU does it doesn't try: it starts the original in `/usr/bin` with the same words. So it works beside coreutils and doesn't replace it. It is young, and it includes commands that delete and overwrite files.
+When bcore cannot match the reference, it starts the original in `/usr/bin` with the same words. So it works beside coreutils and doesn't replace it. It is young, and it includes commands that delete and overwrite files.
 
 [What it answers itself, and what goes to the original](coverage.md)
 
@@ -68,6 +68,14 @@ The external `pwd` prints the physical path by default. `pwd -L` preserves the s
 `uname` prints the running kernel's name. `uname -a` prints the known fields in GNU order. On Linux x86-64, `-p` and `-i` print `unknown` when selected separately, so `-a` leaves them out.
 
 `id` reports process credentials or looks up the users named on the command line. Use `-u`, `-g` or `-G` to select the user, primary group or all groups. Add `-n` for names, `-r` for real IDs or `-z` for NUL separators. Numeric process queries work without account files. Names and user operands use local passwd and group records. A missing user sets status 1 and the command continues with the next name.
+
+## Finding commands
+
+`which sh git` prints the first executable regular file found on `PATH` for each name. It follows symlinks and prints the path as found. A name containing a slash is checked directly. Use `-a` to print every match in search order, including repeated directories, `-s` to check silently, or `--` before a name starting with a dash.
+
+The exit status is 0 when every name was found and 1 when any name was missing or none were supplied. Missing names produce no diagnostic. Like Debian's `which`, bcore reports invalid options including `--help` and `--version` with status 2. It does not look up aliases, shell functions or builtins.
+
+An unset `PATH` uses `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`. An empty string searches no directories. Empty entries within a path stand for `.` and a single trailing colon adds `.` too.
 
 ## Processors and environment
 

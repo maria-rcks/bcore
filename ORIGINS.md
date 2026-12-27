@@ -26,6 +26,7 @@ Four limits hold for all of it:
 | `sort` | nothing else |
 | `names` (`basename`, `dirname`, `readlink`, `realpath`), `base` (`base64`), `seq` | nothing else |
 | `launch` (`env`, `timeout`, `nice`, `sleep`) | nothing else. While planning `timeout -k`, the author noticed that it was assuming how GNU's code handles it. It dropped that and took the rules from experiments |
+| `which` | A GPT-6.3 Astra agent used bcore's file and access checks and observed the output, status and system calls of debianutils 5.23.2 on Debian. No reference source or tests were consulted. |
 | `stat` | A GPT-6.3 Astra agent used bcore's mode, date and account code, bernel's file metadata interface, and the help, output and system calls of GNU stat 9.7 on Debian. No GNU or BusyBox source or tests were consulted. |
 | `cmp` | A GPT-6.3 Astra agent used bcore's file, option, byte and output routines and observed GNU diffutils 3.10 through its help, output, exit status and system calls. No GNU or BusyBox source or tests were consulted. |
 | `ls` | A GPT-6.3 Astra agent used bcore’s path, account, date and shell quoting code, the bos build script, bernel’s directory and terminal interfaces, and GNU 9.7 command output, help and system calls on Debian. No GNU or BusyBox source or tests were consulted. |
