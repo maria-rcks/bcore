@@ -485,16 +485,16 @@ priv fn timeout_send(pid: i32, sig: i32, group: bool) -> u64 needs { Sys, std.os
     sig_bit(sig)
 }
 
-/// Starts `words[1..]` with the signals as they were found, or answers why it can't.
-priv fn timeout_start(words: Vec<std.bytes.Bytes>, vars: CWords, path: Option<std.bytes.Bytes>, attr: std.bytes.Bytes, mut pid: i32) -> i32 needs { Sys, std.os.Libc } {
-    let args = CWords.new(words, 1)
-    let h = Hunt.new(words[1], path)
+/// Starts `words[from..]` with the requested file and signal actions, or answers why it can't.
+priv fn launch_spawn(words: Vec<std.bytes.Bytes>, from: u64, vars: CWords, path: Option<std.bytes.Bytes>, actions: u64, attr: std.bytes.Bytes, mut pid: i32) -> i32 needs { Sys, std.os.Libc } {
+    let args = CWords.new(words, from)
+    let h = Hunt.new(words[from], path)
     while h.next() is .Some(file) {
         let p = cpath(file)
-        let code = Sys.sys_spawn(mut pid, p.view_of(), 0, attr.view_of(), args.at.view_of(), vars.at.view_of())
+        let code = Sys.sys_spawn(mut pid, p.view_of(), actions, attr.view_of(), args.at.view_of(), vars.at.view_of())
         if code == ENOEXEC {
-            let sh = CWords.new(launch_script(file, words, 1), 0)
-            code = Sys.sys_spawn(mut pid, b"/bin/sh\0", 0, attr.view_of(), sh.at.view_of(), vars.at.view_of())
+            let sh = CWords.new(launch_script(file, words, from), 0)
+            code = Sys.sys_spawn(mut pid, b"/bin/sh\0", actions, attr.view_of(), sh.at.view_of(), vars.at.view_of())
             let _ = sh.alive()
             let _ = vars.alive()
             return code
@@ -555,7 +555,7 @@ pub fn timeout(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
     // Set the default actions and the mask.
     let _ = Sys.sys_spawnattr_setflags(mut attr.slice_mut(0, 512), 4 | 8)
     let pid: i32 = 0
-    let code = timeout_start(p.rest, vars, path, attr, mut pid)
+    let code = launch_spawn(p.rest, 1, vars, path, 0, attr, mut pid)
     if code != 0 {
         launch_failed(mut c, "failed to run command ", q, code)
         return true

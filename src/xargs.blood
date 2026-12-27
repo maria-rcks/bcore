@@ -1,0 +1,201 @@
+/// Sequential argument batches, with the GNU findutils default command buffer.
+namespace bcore
+
+priv const XARGS_BYTES: u64 = 131072
+
+priv struct XargsBatch {
+    words: Vec<std.bytes.Bytes>, fixed: u64, base: u64, size: u64, limit: u64
+    path: Option<std.bytes.Bytes>, vars: CWords, actions: u64, attr: std.bytes.Bytes
+    pid: i32 = 0
+}
+
+pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if c.words.len() == 2 && std.bytes.eq(c.words[1], b"--help") && !original_there(c.tool) {
+        c.out.push_str("Usage: xargs [-0r] [-n COUNT] [COMMAND [ARG]...]\nAppend input words to COMMAND (default echo). Use -0 for NUL-separated items,\n-r to skip empty input and -n to limit items per invocation.\n")
+        return true
+    }
+    let longs = [
+        Long { name: "null", takes: .Nothing, id: '0' },
+        Long { name: "no-run-if-empty", takes: .Nothing, id: 'r' },
+        Long { name: "max-args", takes: .Value, id: 'n' },
+        // These make --max ambiguous.
+        Long { name: "max-lines", takes: .Value, id: 0 },
+        Long { name: "max-procs", takes: .Value, id: 0 },
+        Long { name: "max-chars", takes: .Value, id: 0 },
+    ]
+    let .Some(p) = parse(c.words, 1, b"+0rn:", longs) else { return false }
+    let null = false
+    let skip = false
+    let limit = std.u64.MAX
+    c.full_name = true
+    for h in p.hits {
+        match h.id {
+            '0' => null = true
+            'r' => skip = true
+            'n' => {
+                let .Some(v) = h.value else { return false }
+                let d = v.view_of()
+                let i: u64 = 0
+                while i < d.len() && std.bytes.is_space(d[i]) { i += 1 }
+                let negative = i < d.len() && d[i] == '-'
+                if negative || (i < d.len() && d[i] == '+') { i += 1 }
+                let valid = i < d.len() && lines_digits(d, i) == d.len()
+                limit = if valid && !negative { count_of(d[i..]) ?? 0 } else { 0 }
+                if limit == 0 {
+                    let msg = own(if valid { "value " } else { "invalid number \"" })
+                    msg.push_bytes(d)
+                    msg.push_str(if valid { " for -n option should be >= 1" } else { "\" for -n option" })
+                    msg.push_str("\nTry '")
+                    msg.push_bytes(c.words[0])
+                    msg.push_str(" --help' for more information.")
+                    c.complain(msg, 0)
+                    return true
+                }
+            }
+            _ => return false
+        }
+    }
+    let words = p.rest.clone()
+    if words.len() == 0 { words.push(own(b"echo")) }
+    let base: u64 = 0
+    for word in words { base += word.len() + 1 }
+    if base >= XARGS_BYTES { return false }
+    let .Some(env) = env_entries() else { return false }
+    // Allow a pointer for every argument, even if every item is empty.
+    let need = XARGS_BYTES * 9 + 2048
+    for entry in env { need += entry.len() + 9 }
+    let stack: [u64; 2] = [0, 0]
+    if Sys.sys_getrlimit(97, 3, mut stack) != 0 || stack[0] / 4 < need || need > 6 * 1024 * 1024 { return false }
+    let actions = std.bytes.Bytes.zeroed(128)
+    if Sys.sys_actions_init(mut actions.slice_mut(0, 128)) != 0 { return false }
+    defer { let _ = Sys.sys_actions_destroy(mut actions.slice_mut(0, 128)) }
+    if Sys.sys_actions_open(mut actions.slice_mut(0, 128), 0, b"/dev/null\0", O_RDONLY, 0) != 0 { return false }
+    let attr = std.bytes.Bytes.zeroed(512)
+    if Sys.sys_spawnattr_init(mut attr.slice_mut(0, 512)) != 0 { return false }
+    let fixed = words.len()
+    let batch = XargsBatch {
+        words: move words, fixed, base, size: base, limit, path: env_get("PATH\0"), vars: CWords.new(env, 0),
+        actions: Sys.sys_address(actions.view_of(), 0, 0), attr: move attr
+    }
+    // From this point on, no input or command can be given to a second xargs.
+    let _ = Sys.sys_signal(SIGCHLD, 0)
+    xargs_read(mut batch, mut c, null, skip)
+    let _ = batch.wait(mut c)
+    true
+}
+
+/// Only one child runs at a time. Collect it before starting the next or leaving.
+priv fn XargsBatch.wait(mut b: XargsBatch, mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if b.pid == 0 { return true }
+    let status: i32 = 0
+    let got = Sys.sys_waitpid(b.pid, mut status, 0)
+    b.pid = 0
+    if got < 0 { c.complain("wait failed", 0); return false }
+    let sig = status & 127
+    let exit = (status >> 8) & 255
+    if sig == 0 && exit != 255 {
+        if exit != 0 { c.status = 123 }
+        return true
+    }
+    let msg = b.words[0].clone()
+    if sig == 0 { msg.push_str(": exited with status 255; aborting") }
+    else { msg.push_str(": terminated by signal "); msg.push_u64(sig.to_u64()) }
+    c.complain(msg, 0)
+    c.status = if sig == 0 { 124 } else { 125 }
+    false
+}
+
+priv fn XargsBatch.run(mut b: XargsBatch, mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if !b.wait(mut c) { return false }
+    let pid: i32 = 0
+    let code = launch_spawn(b.words, 0, b.vars, b.path, b.actions, b.attr, mut pid)
+    if code != 0 {
+        c.complain(b.words[0], code)
+        c.status = if code == ENOENT { 127 } else { 126 }
+        return false
+    }
+    b.pid = pid
+    while b.words.len() > b.fixed { let _ = try b.words.pop() }
+    b.size = b.base
+    true
+}
+
+priv fn XargsBatch.add(mut b: XargsBatch, mut c: Ctx, word: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let n = word.len() + 1
+    if b.size + n > XARGS_BYTES && !b.run(mut c) { return false }
+    b.words.push(own(word))
+    b.size += n
+    b.words.len() - b.fixed < b.limit || b.run(mut c)
+}
+
+/// Keep a partial argument across reads. Quotes concatenate with adjacent text.
+/// Only an unquoted backslash escapes a byte, including a newline.
+priv fn xargs_read(mut b: XargsBatch, mut c: Ctx, null: bool, skip: bool) needs { Sys, std.os.Libc } {
+    let buf = std.bytes.Bytes.new()
+    let word = std.bytes.Bytes.new()
+    let started = false
+    let escape = false
+    let quote: u8 = 0
+    let warned = false
+    let at: u64 = 0
+    let error: str = ""
+    let read_failed = false
+    defer {
+        // Return unread bytes of a seekable file on a parse or launch error.
+        if at < buf.len() && c.status != 124 && c.status != 125 { let _ = seek(0, at.to_i64() - buf.len().to_i64(), 1) }
+    }
+    loop {
+        if at == buf.len() {
+            at = 0
+            let n = try { fill(mut buf, 0, 4096)?.to_i64() } catch { std.os.Errno { .. } => -1 }
+            if n <= 0 {
+                read_failed = n < 0
+                break
+            }
+        }
+        let ch = buf.byte(at)
+        at += 1
+        if !null && ch == 0 && !warned {
+            ctx_say(c, "WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?", 0, '\n')
+            warned = true
+        }
+        if null {
+            if ch == 0 {
+                if !b.add(mut c, word) { return }
+                word.clear()
+                continue()
+            }
+        } else if escape { escape = false }
+        else if quote != 0 {
+            if ch == '\n' { break }
+            if ch == quote { quote = 0; continue() }
+        } else {
+            if !started && std.bytes.is_space(ch) { continue() }
+            if ch == ' ' || ch == '\t' || ch == '\n' {
+                if !b.add(mut c, word) { return }
+                word.clear()
+                started = false
+                continue()
+            }
+            started = true
+            if ch == '\\' { escape = true; continue() }
+            if ch == '\'' || ch == '"' { quote = ch; continue() }
+        }
+        if word.len() + b.base + 1 >= XARGS_BYTES { error = "argument line too long"; break }
+        word.push_byte(ch)
+        continue()
+    }
+    if std.bytes.eq(error, b"") && quote != 0 && (word.len() > 0 || buf.len() > 0) {
+        error = if quote == '\'' { "unmatched single quote; by default quotes are special to xargs unless you use the -0 option" }
+                else { "unmatched double quote; by default quotes are special to xargs unless you use the -0 option" }
+    }
+    if std.bytes.eq(error, b"") && word.len() > 0 && !b.add(mut c, word) { return }
+    if b.words.len() > b.fixed || (b.pid == 0 && !skip && std.bytes.eq(error, b"")) {
+        if !b.run(mut c) { return }
+    }
+    if read_failed { error = "error closing file" }
+    if !std.bytes.eq(error, b"") {
+        ctx_say(c, error, 0, '\n')
+        if c.status == 0 { c.status = 1 }
+    }
+}

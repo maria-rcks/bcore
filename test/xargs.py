@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Compare xargs with GNU findutils 4.10.0, using disposable argument printers."""
+import collections, contextlib, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+binary = Path(sys.argv[1]).resolve()
+trace = shutil.which("strace")
+counts = collections.Counter()
+printer = ["/bin/sh", "-c", 'echo "$#"; for arg do printf "%s\\0" "$arg"; done', "_"]
+
+def check(args, data=b"", *, path="/bin:/sbin", locale="C.UTF-8", pipe=False, directory=False, handover=False):
+    argv = [str(root / "xargs"), *args]
+    results = []
+    for native in (False, True):
+        env = {"LC_ALL": locale, "PATH": path}
+        executable = "/usr/bin/xargs"
+        command = argv
+        if native:
+            executable = None
+            # Trace the parent alone. Block replacement of xargs, allow spawning its children.
+            command = [trace, "-qq", "-o", str(log), "-e", "trace=execve,execveat", "-E", "LD_LIBRARY_PATH"]
+            if not handover:
+                command += ["-e", "inject=execve:error=ENOENT:when=1+", "-e", "inject=execveat:error=ENOENT"]
+            command += argv
+            env["LD_LIBRARY_PATH"] = os.environ.get("LD_LIBRARY_PATH", "")
+        with contextlib.ExitStack() as stack:
+            if directory:
+                file = os.open(root, os.O_RDONLY)
+                stack.callback(os.close, file)
+            else:
+                file = stack.enter_context((root / "input").open("w+b", buffering=0))
+                file.write(data)
+                file.seek(0)
+            p = subprocess.run(command, executable=executable, cwd=root, env=env, timeout=10,
+                               stdin=None if pipe else file, input=data if pipe else None, capture_output=True)
+            results.append((p.returncode, p.stdout, p.stderr, None if pipe or directory else file.tell()))
+    calls = log.read_text(errors="replace")
+    assert calls.count("execve(") == 1 + handover and "execveat(" not in calls, (args, calls)
+    if handover:
+        assert 'execve("/usr/bin/xargs"' in calls, calls
+    assert results[0] == results[1], (args, data[:50], [(rc, len(out), out[:80], err, at) for rc, out, err, at in results])
+    counts["handovers" if handover else "native"] += 1
+    return results[1][:3]
+
+with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
+    root = Path(temp)
+    (root / "xargs").symlink_to(binary)
+    log = root / "calls"
+    (root / "plain").touch(mode=0o600)
+    (root / "script").write_text('printf "arg=%s\\n" "$@"\n')
+    (root / "script").chmod(0o700)
+    # bos blood/tool_coverage.py
+    assert check(["-n", "1", "/bin/sh", "-c", "echo item:$1", "_"], b"one\ntwo\n", pipe=True) == (
+        0, b"item:one\nitem:two\n", b"")
+    for data in (b"", b" \t \n\n", b"alpha beta\ngamma", b"a 'b c' d\"e f\"g '' \"\"\n",
+                 b"a\\ b 'a\\b' \"a\\b\" \\' \\\\ \\\nfoo", b"..\n--\n$*; \xff\n", b"x \"\"", b"\\", b"x\\",
+                 b"\v\f\rA\tB\vC\fD\rE\n", b"x\0y a\0b", b"\0\0\0", b"x a'bad", b"'\n", b"'abc\nxyz",
+                 b'one two "bad\nskip\n', b'a "bad', b"ok " + b"x" * 4089 + b"\\ z last\n"):
+        for flags in ([], ["-rn1"], ["--max-args=2", "--no-run-if-empty"]):
+            check(flags + printer, data)
+    for data in (b"", b"\0", b"a\0\0b\0", b"\0x", b"one two\0b\nc\0'\"\\\0\xff", b"x" * 4095 + b"\0\0y"):
+        for flags in (["-0"], ["-0rn1"], ["--null", "--max-args", "2"]):
+            check(flags + printer, data)
+    for args in ([], ["-n1"], ["-n", "01"], ["-n+1"], ["-n1", "-n2"], ["--", "echo", "-n1"],
+                 ["-r"], ["-n0"], ["-n", "-1"], ["--max-args=0"], ["-n", "bad"], ["-n", "1k"],
+                 ["./plain"], ["./plain/file"], ["."], ["nosuchprogram"], ["no such"], [""], ["./script"],
+                 ["-n1", "nosuchprogram"], ["-n1", "./plain"]):
+        check(args, b"a b c\nd e\n", locale="C")
+    check(["echo", "directory-test"], directory=True)
+    check(["-0r", "echo", "directory-test"], directory=True)
+    check([], b"hello", path=".")
+    check(["-n1", "script"], b"one two", path="plain::/bin")
+    check(["-r", "nosuchprogram"])
+    check(["echo", "empty"])
+    check(["-r", "echo", "empty"])
+    check(["-n1", "/bin/sh", "-c", 'if read line; then echo "read $line"; else echo "empty $1"; fi', "_"],
+          b"one\ntwo\n" + b"z" * 8192 + b"\n", pipe=True)
+    for action in ("exit 1", "exit 123", "exit 126", "exit 127", "exit 254", "exit 255", "kill -TERM $$"):
+        check(["-n1", "/bin/sh", "-c", 'echo "$1"; if [ "$1" = b ]; then ' + action + '; fi', "_"], b"a b c d\n")
+    for sep, flags in [(b" ", []), (b"\0", ["-0"])]:
+        for data in (b"x" * 131066, b"x" * 131067, b"ok" + sep + b"x" * 131067,
+                     sep.join([b"x" * 65533, b"y" * 65533, b"z"])):
+            check(flags + ["echo"], data)
+    for args in (["-I{}", "echo", "arg={}"], ["-d,", "echo"], ["-L1", "echo"], ["-s50", "echo"],
+                 ["-P1", "echo"], ["-n"], ["--max=1", "echo"], ["--help"]):
+        check(args, b"one,two\nthree\n", handover=True)
+print(dict(counts))

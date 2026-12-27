@@ -29,12 +29,13 @@ All files share one namespace, so names of your own begin with the tool's: `head
 
 ## Testing
 
-The tests compare with GNU coreutils **9.7**, GNU diffutils **3.10** for `cmp` and debianutils **5.23.2** for `which`. Debian 13 has those versions, so there the folder with the originals is `/usr/bin`. They need `python3`, `strace` and room in `/dev/shm`, and work only in folders they make themselves.
+The tests compare with GNU coreutils **9.7**, GNU diffutils **3.10** for `cmp`, GNU findutils 4.10.0 for `xargs` and debianutils **5.23.2** for `which`. Debian 13 has those versions, so there the folder with the originals is `/usr/bin`. They need `python3`, `strace` and room in `/dev/shm`, and work only in folders they make themselves.
 
     ./build.sh ./bcore
     python3 test/native.py ./bcore /usr/bin                  # the calls in forms.txt: right, and not handed over
     unshare -Ur python3 test/standalone.py ./bcore          # nproc and printenv in a root with no originals
     python3 test/fuzz.py ./bcore /usr/bin --seconds 60       # random calls of the tools that read
+    python3 test/xargs.py ./bcore                           # batches, quoting, child status, stdin and handovers
     python3 test/which.py ./bcore                           # executable lookup, option errors and no fallback
     python3 test/stat.py ./bcore                            # statx metadata, formats, links, stdin and handovers
     python3 test/cmp.py ./bcore                             # byte comparisons, stdin position and handovers

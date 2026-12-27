@@ -74,6 +74,9 @@ pub shareable extern service Sys {
     fn sys_fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync";
     fn sys_putenv(@ptr text: [u8]) -> i32 = "putenv";
     fn sys_localtime(@ptr t: [i64], mut tm: Tm) -> u64 = "localtime_r";
+    fn sys_actions_init(@ptr mut actions: [u8]) -> i32 = "posix_spawn_file_actions_init";
+    fn sys_actions_open(@ptr mut actions: [u8], fd: i32, @ptr path: [u8], flags: i32, mode: u32) -> i32 = "posix_spawn_file_actions_addopen";
+    fn sys_actions_destroy(@ptr mut actions: [u8]) -> i32 = "posix_spawn_file_actions_destroy";
     fn sys_spawnattr_init(@ptr mut attr: [u8]) -> i32 = "posix_spawnattr_init";
     fn sys_spawnattr_setflags(@ptr mut attr: [u8], flags: i16) -> i32 = "posix_spawnattr_setflags";
     fn sys_spawnattr_setsigdefault(@ptr mut attr: [u8], set: SigSet) -> i32 = "posix_spawnattr_setsigdefault";

@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 49 more everyday utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp` and debianutils 5.23.2 for `which`.
+`cat`, `sort`, `cp` and 50 more everyday utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs` and debianutils 5.23.2 for `which`.
 
 ## How much faster
 
@@ -76,6 +76,14 @@ The external `pwd` prints the physical path by default. `pwd -L` preserves the s
 The exit status is 0 when every name was found and 1 when any name was missing or none were supplied. Missing names produce no diagnostic. Like Debian's `which`, bcore reports invalid options including `--help` and `--version` with status 2. It does not look up aliases, shell functions or builtins.
 
 An unset `PATH` uses `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`. An empty string searches no directories. Empty entries within a path stand for `.` and a single trailing colon adds `.` too.
+
+## Batching arguments
+
+`printf 'one\ntwo\n' | xargs -n 1 echo item` runs `echo item one` followed by `echo item two`. The default command is `echo`, found on `PATH`. Commands run one at a time with standard input from `/dev/null`. Input supplies arguments directly. Quotes group words, and a backslash outside quotes protects the next byte.
+
+Use `find . -type f -print0 | xargs -0r echo` for file names. With `-0` (`--null`), only NUL separates arguments. Spaces, newlines, quotes and backslashes are literal. With `-r` (`--no-run-if-empty`), empty input runs nothing. Otherwise it runs the command once. `-n COUNT` (`--max-args=COUNT`) limits the number of input items per command. The command, fixed arguments and input items together fit in 128 KiB, including each terminating NUL.
+
+An input error such as an unmatched quote can leave complete arguments to run. A command that exits 1 through 254 sets the final status to 123 and later batches still run. Exit 255 stops the run with 124, a signal with 125, a command that cannot start with 126 and a missing command with 127. After reading starts, bcore never hands a batch over to another `xargs`.
 
 ## Processors and environment
 
