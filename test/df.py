@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare explicit-path df with GNU coreutils 9.7 on the mounts of the test host."""
+"""Compare mount lists and explicit-path df with GNU coreutils 9.7 on the mounts of the test host."""
 import collections, decimal, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -35,12 +35,18 @@ def compare(before, actual, after):
         assert ends(a) == ends(b) == ends(c), (a, b, c)
     counts["changing"] += 1
 
-def check(args, *, cwd=None, handover=False, fault=None, full=False, locale="C", **extra):
+def check(args, *, cwd=None, handover=False, fault=None, gnu_fault=None, full=False, locale="C", **extra):
     argv = [str(root / "df"), *args]
     env = {"LC_ALL": locale, "PATH": "/bin:/sbin", **extra}
     options = dict(cwd=cwd or work, stdin=subprocess.DEVNULL, timeout=5,
                    stdout=sink if full else subprocess.PIPE, stderr=subprocess.PIPE)
     def gnu():
+        if gnu_fault:
+            # GNU asks about a path, bcore uses the open descriptor for that mount.
+            command = [trace, "-qq", "-o", "/dev/null", "-E", "LD_LIBRARY_PATH", "-e", "trace=statfs",
+                       "-e", "inject=" + gnu_fault, "/usr/bin/df", *args]
+            return subprocess.run(command, env={**env, "LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", "")},
+                                  **options)
         return subprocess.run(argv, executable="/usr/bin/df", env=env, **options)
     # A trace file on the filesystem being measured could change the result.
     with os.fdopen(os.memfd_create("df-trace"), "w+b") as log:
@@ -80,6 +86,19 @@ with tempfile.TemporaryDirectory(prefix="bt-df-") as temp, open("/dev/full", "wb
     (work / "cycle").symlink_to("cycle")
     (work / "dangling").symlink_to("absent")
     (work / "-dash").touch()
+    # The real mount table supplies all labels, counts and duplicate devices.
+    # Keep repeated source labels when they represent different filesystems.
+    for args in ([], ["-h"], ["-k"], ["--human-readable"], ["-hk"], ["--"]):
+        table = check(args)
+        assert table.returncode == 0 and not table.stderr, table
+        targets = [line.split(None, 5)[5] for line in table.stdout.splitlines()[1:]]
+        assert b"/" in targets and len(targets) == len(set(targets)), targets
+    check(["-h"], locale="C.UTF-8", fault="statx:error=ENOSYS")
+    check([], full=True)
+    for failure in ("EIO:when=1", "EACCES:when=1", "ENOENT:when=1", "EACCES", "EIO"):
+        check([], fault="fstatfs:error=" + failure, gnu_fault="statfs:error=" + failure)
+    check([], handover=True, DF_BLOCK_SIZE="512")
+    check(["-h"], handover=True, fault="fstatfs:error=ENOSYS:when=2")
     # bos blood/tool_coverage.py, with the same PATH and locale.
     result = check(["."])
     assert result.returncode == 0 and result.stdout.startswith(b"Filesystem ") and not result.stderr

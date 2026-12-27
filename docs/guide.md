@@ -34,9 +34,13 @@ If your coreutils isn't 9.7, a few answers can differ between what bcore does it
 
 ## File system space
 
+`df` lists mounted file systems in KiB. Use `df -h` for human-readable sizes. Separate tmpfs devices get separate rows even if their labels match. When several paths share the same device, source and file system type, the shortest path represents the device. Ties go to the first path in mount order. The list skips virtual control file systems and mounts with no capacity.
+
 `df .` shows the file system containing the working directory. `df -h . /tmp` shows human-readable sizes for both paths. Use `-k` for the default KiB units. Each explicit path gets a row, even when two paths share a mount. A missing path sets status 1 and leaves the other rows in the report.
 
 The device label and mount point come from `/proc/self/mountinfo`. Where the kernel supplies no mount ID, bcore uses the longest enclosing mount point on the same device after resolving symbolic links. Used space excludes all free blocks. Available space also excludes blocks reserved for privileged users. The percentage is used space divided by used plus available space, rounded up.
+
+Native listings cover ext2, ext3, ext4, xfs, overlay, tmpfs and devtmpfs. They also recognize common kernel mounts such as proc, sysfs, devpts and cgroups. If a listing requires the original `df`, bcore hands over before printing anything. An explicit path can still work on another file system.
 
 ## Disk usage
 
