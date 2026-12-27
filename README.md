@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bcore" height="56">
 </picture>
 
-`cat`, `sort`, `cp` and 46 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One file under 1 MB answers to all the names, with the same answers as GNU coreutils 9.7 but for [a few rare cases](docs/guide.md#known-differences).
+`cat`, `sort`, `cp` and 47 more everyday utilities, written in [Blood](https://blood-lang.org). One file under 1 MB answers to all the names, with the same answers as GNU coreutils 9.7 and, for `cmp`, GNU diffutils 3.10 but for [a few rare cases](docs/guide.md#known-differences).
 
 It is young, and it includes commands that delete and overwrite files. What it can't answer as GNU does, it leaves to the original.
 

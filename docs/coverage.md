@@ -5,6 +5,7 @@
 | `cat` `head` `tail` `nl` | `tail -f`, `nl -bpREGEX` |
 | `cut` `wc` `uniq` `tr` | `wc -L`, `uniq -w` in UTF-8, some sets of `tr` such as `[=x=]` |
 | `sort` | `-o`, `-g`, `-R`; `-m` on 64 MB or more, and `-f`, `-d` or `-i` on 128 MB or more; whatever would take more than 500 MB of memory, or more than three quarters of what the system, the process or its container has left. If the container's limit is the tightest, the original gets a `-S` that fits, because it doesn't look at that one itself. Of a pipe it then gets what was read already as a file, and after it the pipe with the rest. Where the system refuses memory in the middle, it goes to the original as well |
+| [`cmp`](guide.md#comparing-files) | `-l`, `-i`, skip operands, limits outside 0 to 2⁶³−1 or written with leading zeros, signs or suffixes, unrecognized options, unknown message locales or unusual input block sizes (over 1 MiB or neither divides the other) |
 | `cksum` | Options other than `-z` and `--zero` |
 | `od` | Multiple format specs, `-t f` (floats), `z` suffix, `-S` (`--strings`), `--traditional` or offset operands, `-w` not a multiple of the unit size or over 4096 |
 | `rmdir` | Options other than `--ignore-fail-on-non-empty` |
@@ -23,9 +24,9 @@
 | [`chown`](guide.md#numeric-ownership-changes) | Names, ambiguous numeric IDs, options beyond `--`, directories, symlinks, special files or too few descriptors for all operands |
 | `cp` `mv` `rm` | copying folders (`cp -r`, `cp -a`), moves to another disk, `rm -ri` and `rm -I` |
 
-Command line errors, `--help` and `--version` generally go to the original. When it is absent, `chown`, `id`, `ls`, `nproc`, `printenv`, `pwd` and `uname` have built-in help. The last two and `id` also diagnose bad options themselves. Most tools also hand over the first file they can't open.
+Command line errors, `--help` and `--version` generally go to the original. When it is absent, `chown`, `cmp`, `id`, `ls`, `nproc`, `printenv`, `pwd` and `uname` have built-in help. The last two and `id` also diagnose bad options themselves. Most tools also hand over the first file they can't open.
 
-**The language matters.** In `C` and `C.UTF-8` all of the above holds. If only a part of the locale is another one, such as `LC_COLLATE`, or its characters aren't UTF-8, everything goes to the original. With `en_US.UTF-8`, which many systems set, `sort`, `uniq`, `ls`, `date`, `shasum`, counting words or characters with `wc`, and `tr` with classes such as `[:upper:]` go to the original as well, because only the installed locale can say how they behave. In other languages everything does.
+**The language matters.** In `C` and `C.UTF-8` all of the above holds. If only a part of the locale is another one, such as `LC_COLLATE`, or its characters aren't UTF-8, everything goes to the original. With `en_US.UTF-8`, which many systems set, `sort`, `uniq`, `cmp`, `ls`, `date`, `shasum`, counting words or characters with `wc`, and `tr` with classes such as `[:upper:]` go to the original as well, because only the installed locale can say how they behave. In other languages everything does.
 
 ## Known differences
 

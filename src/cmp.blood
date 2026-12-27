@@ -1,0 +1,192 @@
+/// Compare two byte streams, including the amount read ahead on standard input.
+namespace bcore
+
+priv struct Cmp {
+    quiet: bool = false, bytes: bool = false, limit: u64 = std.u64.MAX
+    utf8_messages: bool, discard: bool = false
+}
+
+pub fn cmp_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if c.words.len() == 2 && std.bytes.eq(c.words[1], b"--help") && !original_there(c.tool) {
+        c.out.push_str("Usage: cmp [-sb] [-n LIMIT] FILE1 [FILE2]\nCompare bytes, reading - or an omitted FILE2 from standard input. -s suppresses normal output, -b shows differing bytes, -n limits the comparison. Exit 0 if equal, 1 if different or 2 on error.\n")
+        return true
+    }
+    let .Some(p) = parse(c.words, 1, b"sbn:", [
+        Long { name: "silent", takes: .Nothing, id: 's' }, Long { name: "quiet", takes: .Nothing, id: 's' },
+        Long { name: "print-bytes", takes: .Nothing, id: 'b' }, Long { name: "bytes", takes: .Value, id: 'n' },
+    ]) else { return false }
+    if p.rest.len() > 2 { return false }
+    let .Some(utf8_messages) = known_locale(["LC_ALL\0", "LC_MESSAGES\0", "LANG\0"]) else { return false }
+    let opt = Cmp { utf8_messages }
+    for h in p.hits {
+        match h.id {
+            's' => opt.quiet = true
+            'b' => opt.bytes = true
+            'n' => {
+                let .Some(v) = h.value else { return false }
+                // Keep suffixes, octal and hexadecimal limits with the original.
+                if v.len() > 1 && v.byte(0) == '0' { return false }
+                let .Some(n) = od_parse_dec(v) else { return false }
+                if n > 0x7fff_ffff_ffff_ffff { return false }
+                if n < opt.limit { opt.limit = n }
+            }
+            _ => return false
+        }
+    }
+    c.full_name = true
+    if p.rest.len() == 0 {
+        let m = own(b"missing operand after '")
+        m.push_bytes(c.words[c.words.len() - 1])
+        m.push_str("'\n")
+        m.push_bytes(c.words[0])
+        m.push_str(": Try '")
+        m.push_bytes(c.words[0])
+        m.push_str(" --help' for more information.")
+        return cmp_error(mut c, m, 0, false)
+    }
+    if p.rest.len() == 1 { p.rest.push(own(b"-")) }
+    let a = p.rest[0].view_of()
+    let b = p.rest[1].view_of()
+    c.werr = "standard output"
+    c.werr_status = 2
+    let left = cmp_open(a)
+    if left < 0 { return cmp_error(mut c, a, -left, opt.quiet) }
+    if std.bytes.eq(a, b) { return true }
+    let right = cmp_open(b)
+    if right < 0 { return cmp_error(mut c, b, -right, opt.quiet) }
+    let .Some(x) = file_info(left) else { return false }
+    let .Some(y) = file_info(right) else { return false }
+    if files_same(x, y) || opt.quiet && x.regular() && y.regular() {
+        let i = seek(left, 0, std.os.SEEK_CUR)
+        let j = seek(right, 0, std.os.SEEK_CUR)
+        if files_same(x, y) && i == j { return true }
+        // A size difference decides -s only if the shorter input ends before the limit.
+        if opt.quiet && x.regular() && y.regular() && i is .Some(u) && j is .Some(v) {
+            let m: u64 = if x.size > u { x.size - u } else { 0 }
+            let n: u64 = if y.size > v { y.size - v } else { 0 }
+            if m != n && (m < opt.limit || n < opt.limit) { c.status = 1; return true }
+        }
+    }
+    // On ordinary Linux files and pipes both preferred block sizes are 4096.
+    // Keep unusual combinations with the original before either stream is read.
+    let block = if x.block > y.block { x.block } else { y.block }
+    if block > 1_048_576 || block % x.block != 0 || block % y.block != 0 { return false }
+    if !opt.quiet {
+        let st = std.sys.zero_stat()
+        let ok = try { let _ = std.os.Libc.fstat(1, mut st)?; true } catch { std.os.Errno { .. } => false }
+        // GNU omits line numbers from EOF reports when stdout is /dev/null.
+        opt.discard = ok && info_of(st).memory && st.words[5] == 0x103
+    }
+    cmp_compare(mut c, opt, a, b, left, right, block)
+    if c.status == 2 { return true }
+    let first = files_close(left)
+    if first != 0 { return cmp_error(mut c, a, first, false) }
+    let second = files_close(right)
+    if second != 0 { return cmp_error(mut c, b, second, false) }
+    true
+}
+
+priv fn cmp_open(name: [u8]) -> i32 needs { Sys, std.os.Libc } {
+    if std.bytes.eq(name, b"-") { 0 } else { files_open(HERE, name, O_RDONLY, 0) }
+}
+
+priv fn cmp_error(mut c: Ctx, name: [u8], code: i32, silent: bool) -> bool needs { Sys, std.os.Libc } {
+    if !silent { c.complain(name, code) }
+    c.status = 2
+    true
+}
+
+/// A short read from a pipe need not mean EOF. Even a zero limit tests both descriptors.
+priv fn cmp_read(fd: i32, mut buf: std.bytes.Bytes, want: u64) -> i64 needs { Sys, std.os.Libc } {
+    // GNU reports an interrupted read as trouble even under -s.
+    let at: u64 = 0
+    loop {
+        let n: i64 = try { Sys.sys_read(fd, mut buf.slice_mut(at, want))? } catch {
+            std.os.Errno { code } => { return -code.to_i64() }
+        }
+        at += n.to_u64()
+        if n == 0 || at == want { break at.to_i64() }
+        continue()
+    }
+}
+
+/// Both descriptors are committed to this comparison. All errors are reported here.
+priv fn cmp_compare(mut c: Ctx, opt: Cmp, a: [u8], b: [u8], left: i32, right: i32, block: u64) needs { Sys, std.os.Libc } {
+    let x = std.bytes.Bytes.zeroed(block)
+    let y = std.bytes.Bytes.zeroed(block)
+    let offset: u64 = 0
+    let line: u64 = 1
+    let newline = false
+    loop {
+        let want = if opt.limit - offset < block { opt.limit - offset } else { block }
+        let m = cmp_read(left, mut x, want)
+        if m < 0 { let _ = cmp_error(mut c, a, -m.to_i32(), false); return }
+        let n = cmp_read(right, mut y, want)
+        if n < 0 { let _ = cmp_error(mut c, b, -n.to_i32(), false); return }
+        let common = if m < n { m.to_u64() } else { n.to_u64() }
+        let prefix = x.view_range(0, common)
+        if !std.bytes.eq(prefix, y.view_range(0, common)) {
+            c.status = 1
+            if opt.quiet || opt.discard { return }
+            let i: u64 = 0
+            while x.byte(i) == y.byte(i) { i += 1 }
+            line += std.bytes.count_byte(prefix[..i], '\n')
+            let text = std.bytes.Bytes.new()
+            text.push_bytes(a)
+            text.push_byte(' ')
+            text.push_bytes(b)
+            text.push_str(if opt.utf8_messages || opt.bytes { " differ: byte " } else { " differ: char " })
+            text.push_u64(offset + i + 1)
+            text.push_str(", line ")
+            text.push_u64(line)
+            if opt.bytes {
+                text.push_str(" is")
+                cmp_byte(mut text, x.byte(i))
+                cmp_byte(mut text, y.byte(i))
+            }
+            text.push_byte('\n')
+            c.put_now(text)
+            return
+        }
+        if !opt.quiet && common > 0 {
+            line += std.bytes.count_byte(prefix, '\n')
+            newline = prefix[common - 1] == '\n'
+        }
+        offset += common
+        if m != n {
+            c.status = 1
+            if !opt.quiet { cmp_eof(if m < n { a } else { b }, offset, line, newline, opt.discard) }
+            return
+        }
+        if common < want || offset == opt.limit { return }
+        continue()
+    }
+}
+
+priv fn cmp_byte(mut out: std.bytes.Bytes, value: u8) {
+    out.push_byte(' ')
+    if value < 64 { out.push_byte(' ') }
+    if value < 8 { out.push_byte(' ') }
+    od_put_base_zero(mut out, value.to_u64(), 8, 1)
+    out.push_byte(' ')
+    let mark: [u8; 4] = [0; 4]
+    let n = cat_mark(value, true, mut mark, 0)
+    out.push_bytes(mark[..n])
+}
+
+/// This diagnostic always begins with literal "cmp", even when invoked by path.
+priv fn cmp_eof(name: [u8], offset: u64, line: u64, newline: bool, discard: bool) needs { Sys, std.os.Libc } {
+    let text = own(b"cmp: EOF on ")
+    text.push_bytes(name)
+    if offset == 0 { text.push_str(" which is empty") }
+    else {
+        text.push_str(" after byte ")
+        text.push_u64(offset)
+        if !discard {
+            text.push_str(if newline { ", line " } else { ", in line " })
+            text.push_u64(if newline { line - 1 } else { line })
+        }
+    }
+    text.push_byte('\n')
+    let _ = try write_all(2, text)
+}

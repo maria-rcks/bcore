@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 46 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7.
+`cat`, `sort`, `cp` and 47 more everyday utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7 and, for `cmp`, GNU diffutils 3.10.
 
 ## How much faster
 
@@ -31,6 +31,12 @@ Then put links to it in a folder that comes before `/usr/bin` in your `PATH`, su
 Leave the programs in `/usr/bin` where they are, because bcore needs them. Where there is no original, such a call ends with a message and the status 127. With `BLOOD_TOOLS_OFF=1` in the environment, every call goes to the original.
 
 If your coreutils isn't 9.7, a few answers can differ between what bcore does itself and what it hands over. On a processor without AVX2 the original does everything.
+
+## Comparing files
+
+`cmp FILE1 FILE2` compares bytes and reports the first difference with its byte and line numbers. When one input ends first, the diagnostic goes to standard error. Use `-` for standard input or omit the second file. Add `-b` to show the two differing bytes or `-n LIMIT` to compare at most that many bytes.
+
+`cmp -s sample.txt sample_copy.txt` returns 0 for equal files, 1 for different files and 2 for trouble. `-s`, `--quiet` and `--silent` suppress difference reports and file opening errors. Read errors still produce a message. Check the exit status to distinguish missing files from different contents.
 
 ## Directory, system and identity
 
