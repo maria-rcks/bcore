@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 45 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7.
+`cat`, `sort`, `cp` and 46 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7.
 
 ## How much faster
 
@@ -33,6 +33,10 @@ Leave the programs in `/usr/bin` where they are, because bcore needs them. Where
 If your coreutils isn't 9.7, a few answers can differ between what bcore does itself and what it hands over. On a processor without AVX2 the original does everything.
 
 ## Directory, system and identity
+
+`ls` lists the current directory or the paths you give it. A pipe gets literal names, one per line. A terminal gets columns and shell quoting. Use `-1` for a single column, `-a` for hidden entries including `.` and `..`, `-A` to leave out those two, `-r` for reverse order or `-d` to list directories themselves.
+
+`ls -la` includes modes, link counts, local owner and group names, byte sizes, modification times and symlink targets. Use `-n` for numeric IDs or `-h` for scaled sizes. A symlink operand pointing to a directory normally lists its contents. With `-l` or `-d` it lists the link itself unless a trailing slash asks for the directory. A missing operand gives status 2, and the other paths are still listed.
 
 The external `pwd` prints the physical path by default. `pwd -L` preserves the spelling in `PWD` only if it is absolute, contains no `.` or `..` components and names the current directory. The last of `-L` and `-P` wins. Setting `POSIXLY_CORRECT` makes `-L` the default.
 

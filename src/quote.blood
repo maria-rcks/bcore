@@ -5,6 +5,11 @@ namespace bcore
 /// `name` as an error message shows it: bare when a shell would take it as it is, and otherwise in
 /// quotes. `always` puts it in quotes even when it needs none.
 pub fn quoted(name: [u8], always: bool) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    shell_name(name, always, true)
+}
+
+/// A colon needs quoting in diagnostics and directory headings, but not in a listing.
+priv fn shell_name(name: [u8], always: bool, colon: bool) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
     // An unknown locale is nearly always one with UTF-8.
     let utf8 = utf8_locale() ?? true
     let bare = !always && name.len() > 0
@@ -24,7 +29,7 @@ pub fn quoted(name: [u8], always: bool) -> std.bytes.Bytes needs { Sys, std.os.L
         if b == '\'' { single = true }
         match quote_kind(b, i == 0, name.len() == 1) {
             .Plain => {}
-            .Quoted => bare = false
+            .Quoted => { if colon || b != ':' { bare = false } }
             .Single => {
                 bare = false
                 double = false

@@ -35,6 +35,7 @@ The tests compare with GNU coreutils **9.7**. Debian 13 has that version, so the
     python3 test/native.py ./bcore /usr/bin                  # the calls in forms.txt: right, and not handed over
     unshare -Ur python3 test/standalone.py ./bcore          # nproc and printenv in a root with no originals
     python3 test/fuzz.py ./bcore /usr/bin --seconds 60       # random calls of the tools that read
+    python3 test/ls.py ./bcore                              # pipes, pseudo-terminals and directory listings without fallback
     python3 test/info.py ./bcore                            # external pwd, uname and id with local accounts and no fallback
     python3 test/chown.py ./bcore                           # ordinary user, disposable files, ownership syscalls and handovers
     python3 test/change.py fuzz ./bcore /usr/bin 60          # random calls of the tools that change files

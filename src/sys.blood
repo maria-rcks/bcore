@@ -58,6 +58,8 @@ pub shareable extern service Sys {
     fn sys_chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod";
     @target(os: "linux") fn sys_chownat(nr: i64, ...fd: i64, @ptr path: [u8], uid: u64, gid: u64, flags: u64) -> i64 fails { std.os.Errno } = "syscall";
     fn sys_ioctl(fd: i32, op: u64, ...arg: u64) -> i32 = "ioctl";
+    @target(os: "linux") fn sys_winsize(fd: i32, op: u64, ...@ptr mut size: [u16]) -> i32 = "ioctl";
+    @target(os: "linux") fn sys_llistxattr(nr: i64, ...@ptr path: [u8], list: u64, size: u64) -> i64 fails { std.os.Errno } = "syscall";
     @target(os: "linux") fn sys_copy_range(from: i32, a: u64, to: i32, b: u64, n: u64, flags: u32) -> i64 fails { std.os.Errno } = "copy_file_range";
     @target(os: "linux") fn sys_renameat2(nr: i64, ...a: i64, from: u64, b: i64, to: u64, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
     fn sys_rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
