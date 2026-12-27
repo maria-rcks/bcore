@@ -1,0 +1,175 @@
+/// File system usage for explicit Linux paths. Read the mount table once and
+/// get the device, mount ID and space counts from the same open file.
+namespace bcore
+
+priv struct DfMount {
+    id: u64, device: std.bytes.Bytes, target: std.bytes.Bytes, source: std.bytes.Bytes, proc: bool
+}
+priv struct DfRow { fields: Vec<std.bytes.Bytes> }
+
+pub fn df(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let .Some(p) = parse(c.words, 1, b"hk", [
+        Long { name: "human-readable", takes: .Nothing, id: 'h' },
+    ]) else {
+        if c.words.len() != 2 || !std.bytes.eq(c.words[1], b"--help") || original_there(c.tool) { return false }
+        c.out.push_str("Usage: df [-hk] FILE...\nShow space on the file system containing each path. Use -h for human-readable sizes and -k for KiB.\n")
+        return true
+    }
+    if p.rest.len() == 0 || utf8_locale() is .None { return false }
+    for key in ["DF_BLOCK_SIZE\0", "BLOCK_SIZE\0", "BLOCKSIZE\0"] {
+        if env_get(key) is .Some(_) { return false }
+    }
+    let human = false
+    for h in p.hits { human = h.id == 'h' }
+    let .Some(mounts) = df_mounts(mut c) else { return false }
+    let rows: Vec<DfRow> = [DfRow { fields: [
+        own(b"Filesystem"), own(if human { "Size" } else { "1K-blocks" }), own(b"Used"),
+        own(if human { "Avail" } else { "Available" }), own(b"Use%"), own(b"Mounted on")
+    ] }]
+    let errors: Vec<(u64, i32)> = []
+    for i in 0..p.rest.len() {
+        let path = p.rest[i].view_of()
+        let fd = files_open(HERE, path, O_PATH, 0)
+        if fd < 0 {
+            let code = -fd
+            if code != ENOENT && code != ENOTDIR && code != EACCES && code != ELOOP && code != ENAMETOOLONG { return false }
+            errors.push((i, code))
+            continue
+        }
+        defer { let _ = Sys.sys_close(fd) }
+        let .Some(m) = df_find(mounts, path, fd) else { return false }
+        let .Some(row) = df_row(mounts[m], fd, human) else { return false }
+        rows.push(move row)
+    }
+
+    // A later unsupported operand can still send the entire call to the original.
+    for e in errors { c.complain(quoted(p.rest[e.0], false), e.1) }
+    if rows.len() == 1 { return true }
+    let width: [u64; 5] = [14, 5, 5, 5, 4]
+    for row in rows {
+        for i in 0..5 {
+            if row.fields[i].len() > width[i] { width[i] = row.fields[i].len() }
+        }
+    }
+    for row in rows {
+        for i in 0..5 { ls_field(mut c.out, row.fields[i], width[i], i != 0) }
+        c.out.push_bytes(row.fields[5])
+        c.out.push_byte('\n')
+        c.room()
+    }
+    true
+}
+
+priv fn df_mounts(mut c: Ctx) -> Option<Vec<DfMount>> needs { Sys, std.os.Libc } {
+    let fd = files_open(HERE, b"/proc/self/mountinfo", O_RDONLY, 0)
+    if fd < 0 { return .None }
+    defer { let _ = Sys.sys_close(fd) }
+    let r = Reader.new(fd)
+    let mounts: Vec<DfMount> = []
+    loop {
+        let next = try { r.line(mut c, '\n')? } catch { std.os.Errno { .. } => { return .None } }
+        let .Some(line) = next else { break }
+        if !line.closed { return .None }
+        let text = r.buf.view_range(line.from, line.to)
+        // Each of the fields we want has a space after it, including the
+        // source. Optional fields before the separator vary between mounts.
+        let f = split_lines(text, ' ', .None)
+        let sep: u64 = 6
+        while sep < f.len() && !std.bytes.eq(text[f[sep].from..f[sep].to], b"-") { sep += 1 }
+        if sep + 2 >= f.len() { return .None }
+        let id = count_of(text[..f[0].to])?
+        let proc = std.bytes.eq(text[f[sep + 1].from..f[sep + 1].to], b"proc")
+        mounts.push(DfMount {
+            id, proc, device: own(text[f[2].from..f[2].to]), target: own(text[f[4].from..f[4].to]),
+            source: own(text[f[sep + 2].from..f[sep + 2].to])
+        })
+        continue()
+    }
+    .Some(move mounts)
+}
+
+/// Kernels without STATX_MNT_ID can still distinguish bind mounts by the
+/// longest enclosing path on the same device, after resolving symbolic links.
+priv fn df_find(mounts: Vec<DfMount>, path: [u8], fd: i32) -> Option<u64> needs { Sys, std.os.Libc } {
+    let info = file_info(fd)?
+    if info.mode >> 12 == 6 { return .None }
+    let dev = info.dev
+    let device = ls_number((dev >> 8 & 0xfff) | (dev >> 32 & 0xffff_f000), false)
+    device.push_byte(':')
+    device.push_u64((dev & 255) | (dev >> 12 & 0xffff_ff00))
+    let st = StatX {}
+    let _ = try Sys.sys_statx(332, fd.to_i64(), b"\0", 0x1000, 0x1000, mut st)
+    let known = st.mask & 0x1000 != 0
+    let full = std.bytes.Bytes.new()
+    if !known {
+        let here = if path[0] == '/' { std.bytes.Bytes.new() } else { names_cwd()? }
+        if here.len() == 1 { here.clear() }
+        let buf = std.bytes.Bytes.zeroed(256)
+        if names_resolve(path, .All, here, mut full, mut buf) != 0 { return .None }
+    }
+    let found: Option<u64> = .None
+    let longest: u64 = 0
+    let copies: u64 = 0
+    for i in 0..mounts.len() {
+        let m = mounts[i]
+        if !std.bytes.eq(m.device, device) { continue }
+        copies += 1
+        if known {
+            if m.id != st.mount { continue }
+        } else {
+            let target = m.target.view_of()
+            if !df_plain(target) { return .None }
+            if !std.bytes.starts_with(full, target) { continue }
+            let n = target.len()
+            if n > 1 && full.len() > n && full.byte(n) != '/' { continue }
+            if n < longest { continue }
+            if n == longest { return .None }
+            longest = n
+        }
+        found = .Some(i)
+    }
+    let i = found?
+    // GNU chooses among duplicate proc mounts by different rules. Escaped
+    // names and non-ASCII column widths also belong to the original.
+    if copies > 1 && mounts[i].proc { return .None }
+    if !df_plain(mounts[i].source) || !df_plain(mounts[i].target) { return .None }
+    .Some(i)
+}
+
+priv fn df_plain(text: [u8]) -> bool {
+    for b in text { if b < 33 || b > 126 || b == '\\' { return false } }
+    text.len() > 0
+}
+
+priv fn df_size(blocks: u64, unit: u64, human: bool) -> std.bytes.Bytes {
+    let bytes = blocks * unit
+    if human { return ls_number(bytes, true) }
+    let kib = bytes / 1024
+    ls_number(if bytes % 1024 == 0 { kib } else { kib + 1 }, false)
+}
+
+priv fn df_row(m: DfMount, fd: i32, human: bool) -> Option<DfRow> needs { Sys, std.os.Libc } {
+    // Linux x86-64 fstatfs. Counts are in fragments, with the block size
+    // standing in when the file system does not supply a fragment size.
+    let fs: [u64; 15] = [0; 15]
+    let ok = try { let _ = Sys.sys_fstatfs(138, fd.to_i64(), mut fs)?; true } catch { std.os.Errno { .. } => false }
+    if !ok { return .None }
+    let unit = if fs[9] == 0 { fs[1] } else { fs[9] }
+    let total = fs[2]
+    let free = fs[3]
+    let avail = fs[4]
+    if unit < 512 || total > std.u64.MAX / unit || free > total || avail > free { return .None }
+    let used = total - free
+    let percent = std.bytes.Bytes.new()
+    // Reserved blocks are free, but unavailable to ordinary users. Round the
+    // percentage up using the original counts, before rounding any column.
+    let usable = used + avail
+    if usable == 0 { percent.push_byte('-') } else {
+        percent.push_u64((used * 100 + usable - 1) / usable)
+        percent.push_byte('%')
+    }
+    .Some(DfRow { fields: [
+        m.source.clone(), df_size(total, unit, human), df_size(used, unit, human),
+        df_size(avail, unit, human), percent, m.target.clone()
+    ] })
+}

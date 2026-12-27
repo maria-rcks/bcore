@@ -3,7 +3,7 @@
 namespace bcore
 
 /// Linux's 256-byte statx result. Each timestamp is seconds followed by
-/// nanoseconds and a reserved 32-bit word. Only the first 144 bytes are used.
+/// nanoseconds and a reserved 32-bit word. Only the first 152 bytes are used.
 @repr(C)
 pub struct StatX {
     mask: u32 = 0, block: u32 = 0, attributes: u64 = 0
@@ -11,7 +11,7 @@ pub struct StatX {
     inode: u64 = 0, size: u64 = 0, blocks: u64 = 0, supported: u64 = 0
     times: [i64; 8] = [0; 8]
     rmajor: u32 = 0, rminor: u32 = 0, major: u32 = 0, minor: u32 = 0
-    rest: [u64; 14] = [0; 14]
+    mount: u64 = 0, rest: [u64; 13] = [0; 13]
 }
 
 priv const STAT_FULL: str = "  File: %N\n  Size: %-10s\tBlocks: %-10b IO Block: %-6o %F\nDevice: %Hd,%Ld\tInode: %-11i Links: %h\nAccess: (%04a/%A)  Uid: (%5u/%8U)   Gid: (%5g/%8G)\nAccess: %x\nModify: %y\nChange: %z\n Birth: %w"

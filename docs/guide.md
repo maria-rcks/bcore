@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 51 more everyday utilities, written in [Blood](https://blood-lang.org). One static file under 1 MiB answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs` and debianutils 5.23.2 for `which`.
+`cat`, `sort`, `cp` and 52 more everyday utilities, written in [Blood](https://blood-lang.org). One static file answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs` and debianutils 5.23.2 for `which`.
 
 ## How much faster
 
@@ -31,6 +31,12 @@ Then put links to it in a folder that comes before `/usr/bin` in your `PATH`, su
 Leave the programs in `/usr/bin` where they are, because bcore needs them. Where there is no original, such a call ends with a message and the status 127. With `BLOOD_TOOLS_OFF=1` in the environment, every call goes to the original.
 
 If your coreutils isn't 9.7, a few answers can differ between what bcore does itself and what it hands over. On a processor without AVX2 the original does everything.
+
+## File system space
+
+`df .` shows the file system containing the working directory. `df -h . /tmp` shows human-readable sizes for both paths. Use `-k` for the default KiB units. Each explicit path gets a row, even when two paths share a mount. A missing path sets status 1 and leaves the other rows in the report.
+
+The device label and mount point come from `/proc/self/mountinfo`. Where the kernel supplies no mount ID, bcore uses the longest enclosing mount point on the same device after resolving symbolic links. Used space excludes all free blocks. Available space also excludes blocks reserved for privileged users. The percentage is used space divided by used plus available space, rounded up.
 
 ## Disk usage
 
