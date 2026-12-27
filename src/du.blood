@@ -3,12 +3,14 @@
 namespace bcore
 
 priv struct Du {
-    summary: bool = false, human: bool = false, end: u8 = '\n', multiple: bool
+    maximum: i64 = 0x7fff_ffff_ffff_ffff, human: bool = false, end: u8 = '\n', multiple: bool
     seen: Set<(u64, u64)>, out: LsOutput = LsOutput {}
 }
 
 pub fn du(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    let .Some(p) = parse(c.words, 1, b"shk0P", [
+    let shorts: [u8] = b"shk0Pd:"
+    let longs = [
+        Long { name: "max-depth", takes: .Value, id: 'd' },
         Long { name: "summarize", takes: .Nothing, id: 's' },
         Long { name: "human-readable", takes: .Nothing, id: 'h' },
         Long { name: "null", takes: .Nothing, id: '0' },
@@ -16,25 +18,63 @@ pub fn du(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         // Keep ambiguous abbreviations such as --s with the original.
         Long { name: "si", takes: .Nothing, id: 0 },
         Long { name: "separate-dirs", takes: .Nothing, id: 0 },
-    ]) else {
-        if c.words.len() != 2 || !std.bytes.eq(c.words[1], b"--help") || original_there(c.tool) { return false }
-        c.out.push_str("Usage: du [-shk0P] [FILE]...\nReport allocated space in KiB. Use -s for one total per operand, -h for human-readable sizes, -k for KiB and -0 for NUL separators. Symbolic links are not followed (-P).\n")
-        return true
+    ]
+    let missing = false
+    let p = if parse(c.words, 1, shorts, longs) is .Some(opts) { move opts } else {
+        if c.words.len() == 2 && std.bytes.eq(c.words[1], b"--help") && !original_there(c.tool) {
+            c.out.push_str("Usage: du [-shk0P] [-d N | --max-depth=N] [FILE]...\nReport allocated space in KiB. -d N limits displayed directories to depth N, counting each operand as depth 0. Deeper files still count. Use -s for one total per operand, -h for human-readable sizes, -k for KiB and -0 for NUL separators. Symbolic links are not followed (-P).\n")
+            return true
+        }
+        // Only -d takes an argument. If a final value completes the parse,
+        // distinguish a missing argument from an explicitly empty one.
+        let words = c.words.clone()
+        words.push(own(b""))
+        let .Some(opts) = parse(words, 1, shorts, longs) else { return false }
+        missing = true
+        move opts
     }
     for name in ["DU_BLOCK_SIZE\0", "BLOCK_SIZE\0", "BLOCKSIZE\0"] {
         if env_get(name) is .Some(_) { return false }
     }
-    if utf8_locale() is .None { return false }
+    let .Some(utf8) = utf8_locale() else { return false }
     if p.rest.len() == 0 { p.rest.push(own(b".")) }
     let d = Du { multiple: p.rest.len() > 1, seen: Set.new<(u64, u64)>() }
-    for h in p.hits {
+    let summary = false
+    let specified = false
+    for i in 0..p.hits.len() {
+        let h = p.hits[i]
         match h.id {
-            's' => d.summary = true
+            's' => summary = true
+            'd' => {
+                if missing && i + 1 == p.hits.len() {
+                    c.full_name = true
+                    let long = std.bytes.starts_with(c.words[c.words.len() - 1], b"--")
+                    let m = own(if long { "option '--max-depth' requires an argument" } else { "option requires an argument -- 'd'" })
+                    return info_try(mut c, mut m)
+                }
+                let .Some(v) = h.value else { return false }
+                let .Some(n) = du_depth(v) else {
+                    let .Some(q) = launch_quoted(v, utf8) else { return false }
+                    let m = own(b"invalid maximum depth ")
+                    m.push_bytes(q)
+                    return info_try(mut c, mut m)
+                }
+                d.maximum = n
+                specified = true
+            }
             'h' | 'k' => d.human = h.id == 'h'
             '0' => d.end = 0
             'P' => {}
             _ => return false
         }
+    }
+    if summary {
+        if specified && d.maximum != 0 {
+            let m = own(b"warning: summarizing conflicts with --max-depth=")
+            m.push_i64(d.maximum)
+            return info_try(mut c, mut m)
+        }
+        d.maximum = 0
     }
     for operand in p.rest {
         let path = operand.clone()
@@ -47,6 +87,9 @@ pub fn du(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     // A late resource limit or an inconsistent directory entry can still hand
     // the entire call over. No output or diagnostics have escaped yet.
+    if summary && specified {
+        ctx_say(c, "warning: summarizing is the same as using --max-depth=0", 0, '\n')
+    }
     let at: u64 = 0
     for e in d.out.errors {
         c.put(d.out.text.view_range(at, e.at))
@@ -56,6 +99,32 @@ pub fn du(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     c.put(d.out.text.view_range(at, d.out.text.len()))
     c.flush_unseen()
     true
+}
+
+/// GNU accepts signed 64-bit depths, with the base selected by the prefix.
+priv fn du_depth(text: [u8]) -> Option<i64> {
+    let at: u64 = 0
+    while at < text.len() && std.bytes.is_space(text[at]) { at += 1 }
+    let negative = at < text.len() && text[at] == '-'
+    if negative || at < text.len() && text[at] == '+' { at += 1 }
+    let base: u64 = 10
+    if at + 1 < text.len() && text[at] == '0' {
+        base = match text[at + 1] { 'x' | 'X' => 16, 'b' | 'B' => 2, _ => 8 }
+        if base != 8 { at += 2 }
+    }
+    if at == text.len() { return .None }
+    let limit: u64 = if negative { 0x8000_0000_0000_0000 } else { 0x7fff_ffff_ffff_ffff }
+    let n: u64 = 0
+    for b in text[at..] {
+        let digit: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u64() }
+            else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u64() }
+            else { return .None }
+        if digit >= base || n > (limit - digit) / base { return .None }
+        n = n * base + digit
+    }
+    // The magnitude of the most negative depth does not fit in an i64.
+    if negative && n > 0 { .Some(-1 - (n - 1).to_i64()) } else { .Some(n.to_i64()) }
 }
 
 priv fn du_visit(mut d: Du, parent: i32, name: [u8], mut path: std.bytes.Bytes, depth: u64) -> Option<u64> needs { Sys, std.os.Libc } {
@@ -112,7 +181,9 @@ priv fn du_visit(mut d: Du, parent: i32, name: [u8], mut path: std.bytes.Bytes, 
             }
         }
     }
-    if depth == 0 || directory && !d.summary {
+    // Limit reporting only. Every descendant contributes to its ancestors
+    // and participates in hard-link deduplication, even below this depth.
+    if depth == 0 || directory && depth.to_i64() <= d.maximum {
         if blocks > std.u64.MAX / 512 { return .None }
         d.out.text.push_bytes(ls_number(if d.human { blocks * 512 } else { (blocks + 1) / 2 }, d.human))
         d.out.text.push_byte('\t')

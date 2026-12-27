@@ -44,7 +44,11 @@ Native listings cover ext2, ext3, ext4, xfs, overlay, tmpfs and devtmpfs. They a
 
 ## Disk usage
 
-`du -s tree` reports the space allocated to `tree` and its contents in KiB. `du -sh tree` uses human-readable units. Without `-s` (`--summarize`), each subdirectory also gets a line, before its parent. With no operands, `du` starts at `.`. Use `-k` for KiB and `-0` (`--null`) to end records with NUL.
+`du -s tree` reports the space allocated to `tree` and its contents in KiB. `du -sh tree` uses human-readable units. By default, each subdirectory gets a line before its parent. With no operands, `du` starts at `.`. Use `-k` for KiB and `-0` (`--null`) to end records with NUL.
+
+`du -hd1 tree` lists the immediate subdirectories in human-readable units, then the total for `tree`. Use `-d 1` or `--max-depth=1` for the same list in KiB. Depth starts at zero for each operand. Deeper files still count toward every parent, and read errors still appear. If you give several depths, the last one sets the limit.
+
+`-d0` gives the same totals as `-s` (`--summarize`). Combining them produces a warning. Combining `-s` with a nonzero depth or giving an invalid depth exits with status 1.
 
 The totals include directories themselves. Each file's allocated blocks count once across hard links and overlapping operands. Holes in sparse files use no blocks. The walk counts symbolic links themselves and does not descend through them. As with other Linux paths, a trailing slash on an operand asks the kernel to resolve a directory. A missing path sets status 1 and later operands are still checked.
 
