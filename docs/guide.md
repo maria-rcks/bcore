@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 42 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7.
+`cat`, `sort`, `cp` and 45 more of the everyday core utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7.
 
 ## How much faster
 
@@ -31,6 +31,14 @@ Then put links to it in a folder that comes before `/usr/bin` in your `PATH`, su
 Leave the programs in `/usr/bin` where they are, because bcore needs them. Where there is no original, such a call ends with a message and the status 127. With `BLOOD_TOOLS_OFF=1` in the environment, every call goes to the original.
 
 If your coreutils isn't 9.7, a few answers can differ between what bcore does itself and what it hands over. On a processor without AVX2 the original does everything.
+
+## Directory, system and identity
+
+The external `pwd` prints the physical path by default. `pwd -L` preserves the spelling in `PWD` only if it is absolute, contains no `.` or `..` components and names the current directory. The last of `-L` and `-P` wins. Setting `POSIXLY_CORRECT` makes `-L` the default.
+
+`uname` prints the running kernel's name. `uname -a` prints the known fields in GNU order. On Linux x86-64, `-p` and `-i` print `unknown` when selected separately, so `-a` leaves them out.
+
+`id` reports process credentials or looks up the users named on the command line. Use `-u`, `-g` or `-G` to select the user, primary group or all groups. Add `-n` for names, `-r` for real IDs or `-z` for NUL separators. Numeric process queries work without account files. Names and user operands use local passwd and group records. A missing user sets status 1 and the command continues with the next name.
 
 ## Processors and environment
 

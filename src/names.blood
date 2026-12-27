@@ -171,19 +171,25 @@ priv fn names_plain(name: [u8]) -> bool {
     name.len() > 0
 }
 
+/// The physical current directory, including the slash at the root.
+priv fn names_cwd() -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let here = std.bytes.Bytes.zeroed(256)
+    if Sys.sys_getcwd(mut here.slice_mut(0, 256)) == 0 {
+        here = std.bytes.Bytes.zeroed(4097)
+        if Sys.sys_getcwd(mut here.slice_mut(0, 4097)) == 0 { return .None }
+    }
+    let n = std.bytes.find_byte(here, 0, here.len(), 0)
+    here.truncate(n)
+    .Some(here)
+}
+
 priv fn names_resolve_all(mut c: Ctx, names: Vec<std.bytes.Bytes>, must: Must, mut r: NameRun, bare: bool) -> bool needs { Sys, std.os.Libc } {
     let here = std.bytes.Bytes.new()
     for w in names {
         if w.len() == 0 || w.view_of()[0] == '/' { continue }
         // Without a current folder every relative name fails, for reasons the original words.
-        here = std.bytes.Bytes.zeroed(256)
-        if Sys.sys_getcwd(mut here.slice_mut(0, 256)) == 0 {
-            here = std.bytes.Bytes.zeroed(4097)
-            if Sys.sys_getcwd(mut here.slice_mut(0, 4097)) == 0 { return false }
-        }
-        let n = std.bytes.find_byte(here, 0, here.len(), 0)
-        if n < 2 { n = 0 }
-        here.truncate(n)
+        let .Some(cwd) = names_cwd() else { return false }
+        if cwd.len() > 1 { here = move cwd }
         break
     }
     names_bare(mut c, names, mut r, bare)

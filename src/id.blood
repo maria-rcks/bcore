@@ -1,0 +1,216 @@
+/// Process credentials and local user/group records for id.
+namespace bcore
+
+priv struct IdEntry { name: std.bytes.Bytes, number: u64, primary: u64, members: std.bytes.Bytes }
+
+priv struct IdMode { only: u8 = 0, names: bool = false, real: bool = false, zero: bool = false }
+
+pub fn id_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "context", takes: .Nothing, id: 'Z' }, Long { name: "group", takes: .Nothing, id: 'g' },
+        Long { name: "groups", takes: .Nothing, id: 'G' }, Long { name: "name", takes: .Nothing, id: 'n' },
+        Long { name: "real", takes: .Nothing, id: 'r' }, Long { name: "user", takes: .Nothing, id: 'u' },
+        Long { name: "zero", takes: .Nothing, id: 'z' },
+    ]
+    let shorts: [u8] = b"aZgGnruz"
+    let .Some(p) = parse(c.words, 1, shorts, longs) else {
+        return info_option(mut c, shorts, longs, "Usage: id [-u | -g | -G] [-nrz] [USER]...\nPrint user and group IDs. Select user, group or all groups. Use -n for names, -r for real IDs and -z for NUL separators.\n")
+    }
+    let mode = IdMode {}
+    let conflict = false
+    let context = false
+    for h in p.hits {
+        match h.id {
+            'u' | 'g' | 'G' => {
+                if mode.only != 0 && mode.only != h.id { conflict = true }
+                mode.only = h.id
+            }
+            'n' => mode.names = true
+            'r' => mode.real = true
+            'z' => mode.zero = true
+            'Z' => context = true
+            _ => {}
+        }
+    }
+    if context { return id_context(mut c) }
+    if mode.only == 0 && id_security() { return false }
+    if conflict { c.complain(b"cannot print \"only\" of more than one choice", 0); return true }
+    if mode.only == 0 && (mode.real || mode.names) { c.complain(b"printing only names or real IDs requires -u, -g, or -G", 0); return true }
+    if mode.only == 0 && mode.zero { c.complain(b"option --zero not permitted in default format", 0); return true }
+
+    let named = p.rest.len() != 0
+    let users: Vec<IdEntry> = []
+    let groups: Vec<IdEntry> = []
+    if named || mode.only == 0 || mode.only == 'u' && mode.names {
+        if !id_entries(mut c, mut users, false) { return false }
+    }
+    if mode.only == 0 || mode.only != 'u' && mode.names || named && mode.only == 'G' {
+        if named && !chown_local(mut c, b"/etc/nsswitch.conf", b"initgroups", true) { return false }
+        if !id_entries(mut c, mut groups, true) { return false }
+    }
+    if !named {
+        // Linux x86-64 getuid, getgid, geteuid and getegid.
+        let uid = Sys.sys_identity(102, 0)
+        let gid = Sys.sys_identity(104, 0)
+        let euid = Sys.sys_identity(107, 0)
+        let egid = Sys.sys_identity(108, 0)
+        if uid < 0 || gid < 0 || euid < 0 || egid < 0 { return false }
+        let list: Vec<u64> = []
+        if mode.only == 0 || mode.only == 'G' {
+            // getgroups does not have to include the primary group.
+            let gids: [u32; 1024] = [0; 1024]
+            let got = Sys.sys_groups(115, gids.len(), mut gids)
+            if got < 0 { return false }
+            if mode.only == 'G' && gid != egid { list.push(gid.to_u64()) }
+            list.push(egid.to_u64())
+            for i in 0..got.to_u64() {
+                let g = gids[i].to_u64()
+                if g != egid.to_u64() && (mode.only == 0 || g != gid.to_u64()) { list.push(g) }
+            }
+        }
+        id_print(mut c, mode, users, groups, uid.to_u64(), gid.to_u64(), euid.to_u64(), egid.to_u64(), list)
+        return true
+    }
+
+    // Check every diagnostic before printing any of the preceding results.
+    let utf8 = utf8_locale() ?? true
+    for w in p.rest { if launch_quoted(w, utf8) is .None { return false } }
+    // Empty operands retain the preceding lookup error. Before the first lookup GNU
+    // reports ENOENT, and an overflowing decimal ID leaves ERANGE.
+    let lookup_error = ENOENT
+    for w in p.rest {
+        let .Some(k) = id_user(users, w, mut lookup_error) else {
+            let message = launch_quoted(w, utf8) ?? std.bytes.Bytes.new()
+            message.push_str(": no such user")
+            c.complain(message, lookup_error)
+            continue
+        }
+        let uid = users[k].number
+        let gid = users[k].primary
+        let list: Vec<u64> = [gid]
+        if mode.only == 0 || mode.only == 'G' {
+            for g in groups {
+                if g.number != gid && id_member(g.members, users[k].name) { list.push(g.number) }
+            }
+        }
+        id_print(mut c, mode, users, groups, uid, gid, uid, gid, list)
+        if mode.zero && mode.only == 'G' && p.rest.len() > 1 { c.out.push_byte(0) }
+        c.room()
+    }
+    true
+}
+
+priv fn id_security() -> bool needs { Sys, std.os.Libc } {
+    path_info(b"/sys/fs/selinux") is .Some(_) || path_info(b"/selinux") is .Some(_) || path_info(b"/sys/fs/smackfs") is .Some(_)
+}
+
+priv fn id_context(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if id_security() { return false }
+    c.complain(b"--context (-Z) works only on an SELinux-enabled kernel", 0)
+    true
+}
+
+/// Only use account files where name service is local. Keep the public fields we need.
+priv fn id_entries(mut c: Ctx, mut entries: Vec<IdEntry>, groups: bool) -> bool needs { Sys, std.os.Libc } {
+    if !chown_local(mut c, b"/etc/nsswitch.conf", if groups { "group" } else { "passwd" }, true) { return false }
+    let fd = files_open(HERE, if groups { "/etc/group" } else { "/etc/passwd" }, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0)
+    if fd < 0 { return fd == -ENOENT }
+    defer { let _ = Sys.sys_close(fd) }
+    if !(file_info(fd) is .Some(info) && info.regular()) { return false }
+    let reader = Reader.new(fd)
+    loop {
+        let next = try { reader.line(mut c, '\n')? } catch { std.os.Errno { .. } => { return false } }
+        let .Some(line) = next else { break }
+        let d = reader.buf.view_range(line.from, line.to)
+        if d.len() == 0 || d[0] == '#' { continue }
+        let end = std.bytes.find_byte(d, 0, d.len(), ':')
+        if end == 0 || end == d.len() { return false }
+        let pass = std.bytes.find_byte(d, end + 1, d.len(), ':')
+        if pass == d.len() { return false }
+        let num = lines_digits(d, pass + 1)
+        if num == d.len() || d[num] != ':' { return false }
+        let .Some(number) = count_of(d[pass + 1..num]) else { return false }
+        let primary: u64 = 0
+        let members = std.bytes.Bytes.new()
+        if groups {
+            members.push_bytes(d[num + 1..])
+        } else {
+            let last = lines_digits(d, num + 1)
+            if last == d.len() || d[last] != ':' { return false }
+            let .Some(gid) = count_of(d[num + 1..last]) else { return false }
+            primary = gid
+        }
+        if number > 0xffff_ffff || primary > 0xffff_ffff { return false }
+        entries.push(IdEntry { name: own(d[..end]), number, primary, members: move members })
+        continue()
+    }
+    true
+}
+
+priv fn id_member(list: [u8], user: [u8]) -> bool {
+    let at: u64 = 0
+    while at < list.len() {
+        let end = std.bytes.find_byte(list, at, list.len(), ',')
+        if std.bytes.eq(list[at..end], user) { return true }
+        at = end + 1
+    }
+    false
+}
+
+priv fn id_user(users: Vec<IdEntry>, word: [u8], mut error: i32) -> Option<u64> {
+    if word.len() == 0 { return .None }
+    error = 0
+    if word[0] != '+' {
+        for k in 0..users.len() { if std.bytes.eq(users[k].name, word) { return .Some(k) } }
+    }
+    let at: u64 = 0
+    while at < word.len() && std.bytes.is_space(word[at]) { at += 1 }
+    if at < word.len() && word[at] == '+' { at += 1 }
+    let end = lines_digits(word, at)
+    if end == at { return .None }
+    let .Some(number) = od_parse_dec(word[at..end]) else { error = 34; return .None }
+    if end != word.len() { return .None }
+    for k in 0..users.len() { if users[k].number == number { return .Some(k) } }
+    .None
+}
+
+priv fn id_print(mut c: Ctx, mode: IdMode, users: Vec<IdEntry>, groups: Vec<IdEntry>, uid: u64, gid: u64, euid: u64, egid: u64, list: Vec<u64>) needs { Sys, std.os.Libc } {
+    if mode.only == 'u' {
+        id_value(mut c, mode, users, if mode.real { uid } else { euid }, true)
+    } else if mode.only == 'g' {
+        id_value(mut c, mode, groups, if mode.real { gid } else { egid }, false)
+    } else {
+        if mode.only == 0 {
+            c.out.push_str("uid=")
+            id_value(mut c, mode, users, uid, true)
+            c.out.push_str(" gid=")
+            id_value(mut c, mode, groups, gid, false)
+            if euid != uid { c.out.push_str(" euid="); id_value(mut c, mode, users, euid, true) }
+            if egid != gid { c.out.push_str(" egid="); id_value(mut c, mode, groups, egid, false) }
+            c.out.push_str(" groups=")
+        }
+        for k in 0..list.len() {
+            if k > 0 { c.out.push_byte(if mode.zero { 0 } else if mode.only == 0 { ',' } else { ' ' }) }
+            id_value(mut c, mode, groups, list[k], false)
+        }
+    }
+    c.out.push_byte(if mode.zero { 0 } else { '\n' })
+}
+
+priv fn id_value(mut c: Ctx, mode: IdMode, entries: Vec<IdEntry>, number: u64, user: bool) needs { Sys, std.os.Libc } {
+    if !mode.names { c.out.push_u64(number) }
+    if !mode.names && mode.only != 0 { return }
+    for e in entries {
+        if e.number != number { continue }
+        if !mode.names { c.out.push_byte('(') }
+        c.out.push_bytes(e.name)
+        if !mode.names { c.out.push_byte(')') }
+        return
+    }
+    if mode.names {
+        let m = own(if user { "cannot find name for user ID " } else { "cannot find name for group ID " })
+        m.push_u64(number)
+        c.complain(m, 0)
+        c.out.push_u64(number)
+    }
+}

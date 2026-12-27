@@ -1,0 +1,150 @@
+/// Information about the current directory and the running kernel.
+namespace bcore
+
+pub fn pwd(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [Long { name: "logical", takes: .Nothing, id: 'L' }, Long { name: "physical", takes: .Nothing, id: 'P' }]
+    let logical = env_get("POSIXLY_CORRECT\0") is .Some(_)
+    let shorts: [u8] = if logical { "+LP" } else { "LP" }
+    let .Some(p) = parse(c.words, 1, shorts, longs) else {
+        return info_option(mut c, shorts, longs, "Usage: pwd [-L | -P]\nPrint the current directory. -L uses a valid PWD, -P resolves links.\n")
+    }
+    for h in p.hits { logical = h.id == 'L' }
+    let path = std.bytes.Bytes.new()
+    if logical && env_get("PWD\0") is .Some(given) && pwd_valid(given) { path = given.clone() }
+    if path.len() == 0 {
+        let .Some(here) = names_cwd() else { return false }
+        path = move here
+    }
+    if p.rest.len() > 0 {
+        c.complain(b"ignoring non-option arguments", 0)
+        c.status = 0
+    }
+    c.out.push_bytes(path)
+    c.out.push_byte('\n')
+    true
+}
+
+/// Preserve the spelling (including repeated slashes) only for an absolute name
+/// without dot components that identifies the same directory as dot.
+priv fn pwd_valid(path: [u8]) -> bool needs { Sys, std.os.Libc } {
+    if path.len() == 0 || path[0] != '/' { return false }
+    let at: u64 = 0
+    while at < path.len() {
+        at = names_skip(path, at)
+        if names_dots(path, at, 1) || names_dots(path, at, 2) { return false }
+        at = std.bytes.find_byte(path, at, path.len(), '/')
+    }
+    let .Some(here) = path_info(b".") else { return false }
+    let .Some(given) = path_info(path) else { return false }
+    files_same(here, given)
+}
+
+pub fn uname(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "all", takes: .Nothing, id: 'a' }, Long { name: "kernel-name", takes: .Nothing, id: 's' },
+        Long { name: "sysname", takes: .Nothing, id: 's' }, Long { name: "nodename", takes: .Nothing, id: 'n' },
+        Long { name: "kernel-release", takes: .Nothing, id: 'r' }, Long { name: "release", takes: .Nothing, id: 'r' },
+        Long { name: "kernel-version", takes: .Nothing, id: 'v' }, Long { name: "machine", takes: .Nothing, id: 'm' },
+        Long { name: "processor", takes: .Nothing, id: 'p' }, Long { name: "hardware-platform", takes: .Nothing, id: 'i' },
+        Long { name: "operating-system", takes: .Nothing, id: 'o' },
+    ]
+    // In output order. Linux utsname supplies the first five fields, each 65 bytes.
+    let shorts: [u8] = b"snrvmpioa"
+    let .Some(p) = parse(c.words, 1, shorts, longs) else {
+        return info_option(mut c, shorts, longs, "Usage: uname [-asnrvmpio]\nPrint kernel name, node, release, version, machine, processor, platform or OS. -a prints all known fields.\n")
+    }
+    if p.rest.len() > 0 {
+        let .Some(utf8) = utf8_locale() else { return false }
+        let .Some(name) = launch_quoted(p.rest[0], utf8) else { return false }
+        let m = own(b"extra operand ")
+        m.push_bytes(name)
+        return info_try(mut c, mut m)
+    }
+    let want: [bool; 9] = [false; 9]
+    want[0] = p.hits.len() == 0
+    for h in p.hits {
+        for i in 0..shorts.len() { if h.id == shorts[i] { want[i] = true } }
+    }
+    let fields: [u8; 390] = [0; 390]
+    if want[8] || want[0] || want[1] || want[2] || want[3] || want[4] {
+        let code: i32 = try { let _ = Sys.sys_uname(63, mut fields)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain(b"cannot get system name", code); return true }
+    }
+    let space = false
+    for i in 0..8 {
+        // GNU on Linux x86-64 has no separate processor and hardware platform fields.
+        if !(if want[8] { i != 5 && i != 6 } else { want[i] }) { continue }
+        if space { c.out.push_byte(' ') }
+        if i < 5 {
+            let start = i * 65
+            let end = std.bytes.find_byte(fields, start, start + 65, 0)
+            c.out.push_bytes(fields[start..end])
+        } else { c.out.push_str(if i == 7 { "GNU/Linux" } else { "unknown" }) }
+        space = true
+    }
+    c.out.push_byte('\n')
+    true
+}
+
+/// All three information tools take flags without values. If parse declined a call,
+/// find the first bad option to give a useful diagnostic even without an original.
+priv fn info_option(mut c: Ctx, shorts: [u8], longs: [Long], help: str) -> bool needs { Sys, std.os.Libc } {
+    for i in 1..c.words.len() {
+        let w = c.words[i].view_of()
+        if w.len() < 2 || w[0] != '-' { continue }
+        if w[1] != '-' {
+            for k in 1..w.len() {
+                if w[k] == 'Z' && std.bytes.eq(c.tool, b"id") { return id_context(mut c) }
+                if opts_short(shorts, w[k]) is .Some(_) { continue }
+                let m = own(b"invalid option -- '")
+                m.push_byte(w[k])
+                m.push_byte('\'')
+                c.full_name = true
+                return info_try(mut c, mut m)
+            }
+            continue
+        }
+        if w.len() == 2 { break }
+        let eq = std.bytes.find_byte(w, 2, w.len(), '=')
+        let key = w[2..eq]
+        let names: Vec<str> = []
+        for opt in longs {
+            if std.bytes.eq(opt.name, key) { names = [opt.name.clone()]; break }
+            if std.bytes.starts_with(opt.name, key) { names.push(opt.name.clone()) }
+        }
+        for name in ["help", "version"] { if std.bytes.starts_with(name, key) { names.push(name.clone()) } }
+        let m = std.bytes.Bytes.new()
+        if names.len() == 0 {
+            m.push_str("unrecognized option '")
+            m.push_bytes(w)
+            m.push_byte('\'')
+        } else if names.len() > 1 {
+            m.push_str("option '")
+            m.push_bytes(w)
+            m.push_str("' is ambiguous; possibilities:")
+            for name in names { m.push_str(" '--"); m.push_str(name); m.push_byte('\'') }
+        } else if eq < w.len() {
+            m.push_str("option '--")
+            m.push_str(names[0])
+            m.push_str("' doesn't allow an argument")
+        } else {
+            if names[0] == "context" { return id_context(mut c) }
+            if names[0] == "version" { return false }
+            if names[0] != "help" { continue }
+            if original_there(c.tool) { return false }
+            c.out.push_str(help)
+            return true
+        }
+        c.full_name = true
+        return info_try(mut c, mut m)
+    }
+    false
+}
+
+priv fn info_try(mut c: Ctx, mut message: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    message.push_str("\nTry '")
+    message.push_bytes(c.words[0])
+    message.push_str(" --help' for more information.")
+    c.complain(message, 0)
+    true
+}

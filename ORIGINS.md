@@ -26,6 +26,7 @@ Four limits hold for all of it:
 | `sort` | nothing else |
 | `names` (`basename`, `dirname`, `readlink`, `realpath`), `base` (`base64`), `seq` | nothing else |
 | `launch` (`env`, `timeout`, `nice`, `sleep`) | nothing else. While planning `timeout -k`, the author noticed that it was assuming how GNU's code handles it. It dropped that and took the rules from experiments |
+| `info` (`pwd`, `uname`), `id` | A GPT-6.3 Astra agent used this repository, the bos build script, bernel's system calls and the behavior of Debian's GNU 9.7 tools, including their help and system calls. It did not consult GNU or BusyBox source or tests. |
 | `chown` | A GPT-6.3 Astra agent used this repository, bernel’s file interfaces and the behavior of Debian’s GNU 9.7 chown, including its help and system calls. It did not consult GNU or BusyBox source or tests. |
 | `nproc`, `printenv` in `launch` | A GPT-6.3 Astra agent used this repository, the bos build script, bernel’s affinity and proc interfaces, and observations of Debian’s GNU 9.7 programs, including their help and system calls. It did not consult GNU or BusyBox source or tests. |
 | `date`, `digest` (checksums, `shasum`) | RFC 8536, the help text of `shasum`, and what it knew of how musl reads `TZ`. See the accident below |

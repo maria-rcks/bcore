@@ -32,7 +32,7 @@ priv fn truth(mut c: Ctx, status: u8) -> bool {
 }
 
 /// Every name this program answers to, with a space around each.
-priv const MAIN_NAMES: str = " base64 basename b2sum cat chmod chown cksum cp cut date dirname env expr false head ln md5sum mkdir mktemp mv nice nl nproc od printenv readlink realpath rm rmdir seq sha1sum sha256sum sha384sum sha512sum shasum sleep sort tail tee timeout touch tr true uniq wc "
+priv const MAIN_NAMES: str = " base64 basename b2sum cat chmod chown cksum cp cut date dirname env expr false head id ln md5sum mkdir mktemp mv nice nl nproc od printenv pwd readlink realpath rm rmdir seq sha1sum sha256sum sha384sum sha512sum shasum sleep sort tail tee timeout touch tr true uname uniq wc "
 
 /// Where the originals are, in the order they are looked for. Never `PATH`, which leads back here.
 priv const MAIN_FOLDERS: [str; 4] = ["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"]
@@ -98,7 +98,7 @@ priv fn main_ours(c: Ctx) -> bool needs { Sys, std.os.Libc } {
         if !(std.bytes.eq(c.tool, b"shasum") || std.bytes.eq(c.tool, b"basename") && one) { return false }
     }
     if env_get("BLOOD_TOOLS_OFF\0") is .Some(v) && std.bytes.eq(v, b"1") { return false }
-    if env_get("POSIXLY_CORRECT\0") is .Some(_) { return false }
+    if env_get("POSIXLY_CORRECT\0") is .Some(_) && !std.bytes.eq(c.tool, b"pwd") { return false }
     if env_get("LD_PRELOAD\0") is .Some(v) && v.len() > 0 { return false }
     if main_closed() || translated() { return false }
     if main_mixed() { return false }
@@ -165,6 +165,7 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "expr" => expr(mut c)
         "false" => truth(mut c, 1)
         "head" => head(mut c)
+        "id" => id_run(mut c)
         "ln" => ln(mut c)
         "md5sum" => sums(mut c, .Md5)
         "mkdir" => mkdir(mut c)
@@ -175,6 +176,7 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "nproc" => nproc(mut c)
         "od" => od(mut c)
         "printenv" => printenv(mut c)
+        "pwd" => pwd(mut c)
         "readlink" => readlink(mut c)
         "realpath" => realpath(mut c)
         "rm" => rm(mut c)
@@ -193,6 +195,7 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "touch" => touch(mut c)
         "tr" => tr(mut c)
         "true" => truth(mut c, 0)
+        "uname" => uname(mut c)
         "uniq" => uniq(mut c)
         "wc" => wc(mut c)
         _ => false

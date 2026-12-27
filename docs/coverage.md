@@ -12,6 +12,9 @@
 | `basename` `dirname` `readlink` `realpath` `base64` `seq` | `realpath --relative-to`, `seq` with fractions or `-f`, and a long one onto an output that doesn't block |
 | `expr` | numbers past 64 bits; patterns with `\\|`, `\1`, `\w` and the like, repeated groups or `[.x.]`, and wrong ones; the order of texts in `en_US.UTF-8` |
 | `date` | `-d` with anything but `@SECONDS`, setting the clock |
+| `pwd` | A working directory that the kernel cannot name, including paths over 4,096 bytes |
+| `uname` | Only the general cases below |
+| `id` | Lookups requiring non-file account services, unsupported account records, security contexts and process group lists over 1,024 entries |
 | `nproc` | no usable kernel count or OpenMP setting |
 | `printenv` | only the general cases below |
 | `env` `timeout` `nice` `sleep` `true` `false` | `env -S`, negative levels of `nice` |
@@ -19,7 +22,7 @@
 | [`chown`](guide.md#numeric-ownership-changes) | Names, ambiguous numeric IDs, options beyond `--`, directories, symlinks, special files or too few descriptors for all operands |
 | `cp` `mv` `rm` | copying folders (`cp -r`, `cp -a`), moves to another disk, `rm -ri` and `rm -I` |
 
-Command line errors, `--help` and `--version` generally go to the original. When it is absent, `chown`, `nproc` and `printenv` have built-in help. Most tools also hand over the first file they can't open.
+Command line errors, `--help` and `--version` generally go to the original. When it is absent, `chown`, `id`, `nproc`, `printenv`, `pwd` and `uname` have built-in help. The last two and `id` also diagnose bad options themselves. Most tools also hand over the first file they can't open.
 
 **The language matters.** In `C` and `C.UTF-8` all of the above holds. If only a part of the locale is another one, such as `LC_COLLATE`, or its characters aren't UTF-8, everything goes to the original. With `en_US.UTF-8`, which many systems set, `sort`, `uniq`, `date`, `shasum`, counting words or characters with `wc`, and `tr` with classes such as `[:upper:]` go to the original as well, because only the installed locale can say how they behave. In other languages everything does.
 
