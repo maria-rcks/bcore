@@ -32,7 +32,7 @@ priv fn truth(mut c: Ctx, status: u8) -> bool {
 }
 
 /// Every name this program answers to, with a space around each.
-priv const MAIN_NAMES: str = " base64 basename b2sum cat chmod chown cksum cmp cp cut date dirname env expr false head id ln ls md5sum mkdir mktemp mv nice nl nproc od printenv pwd readlink realpath rm rmdir seq sha1sum sha256sum sha384sum sha512sum shasum sleep sort tail tee timeout touch tr true uname uniq wc "
+priv const MAIN_NAMES: str = " base64 basename b2sum cat chmod chown cksum cmp cp cut date dirname env expr false head id ln ls md5sum mkdir mktemp mv nice nl nproc od printenv pwd readlink realpath rm rmdir seq sha1sum sha256sum sha384sum sha512sum shasum sleep sort stat tail tee timeout touch tr true uname uniq wc "
 
 /// Where the originals are, in the order they are looked for. Never `PATH`, which leads back here.
 priv const MAIN_FOLDERS: [str; 4] = ["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"]
@@ -191,6 +191,7 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "shasum" => shasum(mut c)
         "sleep" => sleep(mut c)
         "sort" => sort(mut c)
+        "stat" => stat_run(mut c)
         "tail" => tail(mut c)
         "tee" => tee(mut c)
         "timeout" => timeout(mut c)

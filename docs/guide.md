@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 47 more everyday utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7 and, for `cmp`, GNU diffutils 3.10.
+`cat`, `sort`, `cp` and 48 more everyday utilities, written in [Blood](https://blood-lang.org). One static file under 1 MB answers to all of the names. The tests compare it with GNU coreutils 9.7 and, for `cmp`, GNU diffutils 3.10.
 
 ## How much faster
 
@@ -31,6 +31,25 @@ Then put links to it in a folder that comes before `/usr/bin` in your `PATH`, su
 Leave the programs in `/usr/bin` where they are, because bcore needs them. Where there is no original, such a call ends with a message and the status 127. With `BLOOD_TOOLS_OFF=1` in the environment, every call goes to the original.
 
 If your coreutils isn't 9.7, a few answers can differ between what bcore does itself and what it hands over. On a processor without AVX2 the original does everything.
+
+## File status
+
+`stat sample.txt` shows the file's metadata. Use `stat -c '%s' sample.txt` for its size in bytes or `stat -c '%A %U:%G %n' FILE...` for permissions, owner, group and name. A link reports its own metadata unless you use `-L` or `--dereference`. The operand `-` inspects standard input without reading it. A failed lookup sets exit status 1 and the remaining operands are still processed.
+
+`-t` or `--terse` prints one compact report. `-c` or `--format` appends a newline for each file and leaves backslashes alone. `--printf` omits the automatic newline and recognizes `\n`, `\r`, `\t`, `\\` and a single `\0`.
+
+| Fields | Meaning |
+|---|---|
+| `%n` `%N` `%F` | Name, shell-quoted name with link target, file type |
+| `%s` `%b` `%B` `%o` | Size, allocated blocks, bytes per block, preferred I/O size |
+| `%a` `%A` `%f` `%h` `%i` | Octal permissions, symbolic mode, raw hexadecimal mode, link count, inode |
+| `%u` `%U` `%g` `%G` | User ID, local user name, group ID, local group name |
+| `%d` `%D` `%Hd` `%Ld` | Device number in decimal and hex, then decimal major and minor |
+| `%r` `%R` `%Hr` `%Lr` `%t` `%T` | Special device number in decimal and hex, its decimal major and minor, then hexadecimal major and minor |
+| `%w` `%x` `%y` `%z` | Birth, access, modification and status change times. Uppercase gives whole seconds since the epoch |
+| `%%` | Literal percent sign |
+
+Widths up to 256 and left alignment with `-` work except on `%N` and times. Numeric fields also accept zero padding, as in `%04a`. Use `%#a` for an octal prefix.
 
 ## Comparing files
 

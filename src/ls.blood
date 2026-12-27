@@ -200,11 +200,24 @@ priv fn ls_add(mut out: LsOutput, opt: Ls, mut batch: LsBatch, name: [u8], shown
     true
 }
 
+priv const LS_KINDS: [u8] = b"?pc?d?b?-?l?s???"
+
+/// The ten type and permission characters shared by ls -l and stat %A.
+priv fn ls_mode(mode: u32) -> std.bytes.Bytes {
+    let bits = own(b"----------")
+    bits.set(0, LS_KINDS[(mode >> 12).to_u64()])
+    let rwx: [u8] = b"rwxrwxrwx"
+    for i in 0..9 { if mode & (256 >> i.to_u32()) != 0 { bits.set(i + 1, rwx[i]) } }
+    if mode & 0x800 != 0 { bits.set(3, if mode & 64 != 0 { 's' } else { 'S' }) }
+    if mode & 0x400 != 0 { bits.set(6, if mode & 8 != 0 { 's' } else { 'S' }) }
+    if mode & 0x200 != 0 { bits.set(9, if mode & 1 != 0 { 't' } else { 'T' }) }
+    bits
+}
+
 priv fn ls_detail(mut out: LsOutput, opt: Ls, mut batch: LsBatch, path: [u8], st: std.sys.CStat, missing: u8, operand: bool) -> Option<LsDetail> needs { Sys, std.os.Libc } {
-    let kinds: [u8] = b"?pc?d?b?-?l?s???"
     if missing != 0 {
         let mode = own(b"??????????")
-        if missing < kinds.len().to_u8() { mode.set(0, kinds[missing.to_u64()]) }
+        if missing < LS_KINDS.len().to_u8() { mode.set(0, LS_KINDS[missing.to_u64()]) }
         return .Some(LsDetail { mode: move mode, links: own(b"?"), user: own(b"?"), group: own(b"?"), uid: false, gid: false, size: own(b"?"), date: own(b"           ?") })
     }
     // Linux x86-64 llistxattr. ACLs and security contexts need extra mode columns.
@@ -214,13 +227,7 @@ priv fn ls_detail(mut out: LsOutput, opt: Ls, mut batch: LsBatch, path: [u8], st
     let w = st.words
     let mode = info_of(st).mode
     let kind = (mode >> 12).to_u64()
-    let bits = own(b"----------")
-    bits.set(0, kinds[kind])
-    let rwx: [u8] = b"rwxrwxrwx"
-    for i in 0..9 { if mode & (256 >> i.to_u32()) != 0 { bits.set(i + 1, rwx[i]) } }
-    if mode & 0x800 != 0 { bits.set(3, if mode & 64 != 0 { 's' } else { 'S' }) }
-    if mode & 0x400 != 0 { bits.set(6, if mode & 8 != 0 { 's' } else { 'S' }) }
-    if mode & 0x200 != 0 { bits.set(9, if mode & 1 != 0 { 't' } else { 'T' }) }
+    let bits = ls_mode(mode)
     let (user, uid) = ls_owner(opt.users, w[3].to_u64() >> 32)
     let (group, gid) = ls_owner(opt.groups, w[4].to_u64() & 0xffff_ffff)
     if !std.bytes.is_ascii(user) || !std.bytes.is_ascii(group) { return .None }

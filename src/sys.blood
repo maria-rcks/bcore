@@ -96,6 +96,7 @@ pub shareable extern service Sys {
     @target(os: "linux") fn sys_sendfile(to: i32, from: i32, offset: u64, n: u64) -> i64 fails { std.os.Errno } = "sendfile";
     @target(os: "linux") fn sys_getrlimit(nr: i64, ...what: i64, @ptr mut limits: [u64]) -> i64 = "syscall";
     @target(os: "linux") fn sys_affinity(nr: i64, ...pid: i64, size: u64, @ptr mut mask: [u64]) -> i64 = "syscall";
+    @target(os: "linux") fn sys_statx(nr: i64, ...fd: i64, @ptr path: [u8], flags: u64, mask: u64, mut st: StatX) -> i64 fails { std.os.Errno } = "syscall";
     @target(os: "linux") fn sys_uname(nr: i64, ...@ptr mut fields: [u8]) -> i64 fails { std.os.Errno } = "syscall";
     @target(os: "linux") fn sys_identity(nr: i64, ...unused: i64) -> i64 = "syscall";
     @target(os: "linux") fn sys_groups(nr: i64, ...size: u64, @ptr mut groups: [u32]) -> i64 = "syscall";

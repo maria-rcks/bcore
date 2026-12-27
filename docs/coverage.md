@@ -13,6 +13,7 @@
 | `basename` `dirname` `readlink` `realpath` `base64` `seq` | `realpath --relative-to`, `seq` with fractions or `-f`, and a long one onto an output that doesn't block |
 | `expr` | numbers past 64 bits; patterns with `\\|`, `\1`, `\w` and the like, repeated groups or `[.x.]`, and wrong ones; the order of texts in `en_US.UTF-8` |
 | `date` | `-d` with anything but `@SECONDS`, setting the clock |
+| [`stat`](guide.md#file-status) | File system and cache options, `%m`, `%C`, unlisted formats or escapes, custom quoting of `%N`, nonlocal name services for owner names, security contexts in default reports, human-readable times outside the supported year range or with `TZDIR` or an explicit `TZ` other than UTC or UTC0, kernels without `statx`, and over 16 MiB of buffered output |
 | [`ls`](guide.md#directory-system-and-identity) | Options beyond `-aA1ldnrh`, their supported long forms and `--color=never` or `--color=auto` to a pipe. Custom quoting, tab stops, unknown character widths in columns or terminal widths over 1,024. Long listings with extended attributes, nonlocal account services (unless `-n`), non-ASCII owner names, custom block or time formats, or explicit time zones other than UTC or UTC0 |
 | `pwd` | A working directory that the kernel cannot name, including paths over 4,096 bytes |
 | `uname` | Only the general cases below |
@@ -24,7 +25,7 @@
 | [`chown`](guide.md#numeric-ownership-changes) | Names, ambiguous numeric IDs, options beyond `--`, directories, symlinks, special files or too few descriptors for all operands |
 | `cp` `mv` `rm` | copying folders (`cp -r`, `cp -a`), moves to another disk, `rm -ri` and `rm -I` |
 
-Command line errors, `--help` and `--version` generally go to the original. When it is absent, `chown`, `cmp`, `id`, `ls`, `nproc`, `printenv`, `pwd` and `uname` have built-in help. The last two and `id` also diagnose bad options themselves. Most tools also hand over the first file they can't open.
+Command line errors, `--help` and `--version` generally go to the original. When it is absent, `chown`, `cmp`, `id`, `ls`, `nproc`, `printenv`, `pwd`, `stat` and `uname` have built-in help. `pwd`, `uname` and `id` also diagnose bad options themselves. Most tools also hand over the first file they can't open.
 
 **The language matters.** In `C` and `C.UTF-8` all of the above holds. If only a part of the locale is another one, such as `LC_COLLATE`, or its characters aren't UTF-8, everything goes to the original. With `en_US.UTF-8`, which many systems set, `sort`, `uniq`, `cmp`, `ls`, `date`, `shasum`, counting words or characters with `wc`, and `tr` with classes such as `[:upper:]` go to the original as well, because only the installed locale can say how they behave. In other languages everything does.
 
