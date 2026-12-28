@@ -23,16 +23,33 @@ pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "max-procs", takes: .Value, id: 0 },
         Long { name: "max-chars", takes: .Value, id: 0 },
     ]
-    let .Some(p) = parse(c.words, 1, b"+0rn:", longs) else { return false }
+    let shorts: [u8] = b"+0rn:"
+    let missing = false
+    let p = if parse(c.words, 1, shorts, longs) is .Some(opts) { move opts } else {
+        // Supply a final value only to identify an incomplete -n or --max-args.
+        // Check earlier options first, including any invalid counts.
+        let words = c.words.clone()
+        words.push(own(b""))
+        let .Some(opts) = parse(words, 1, shorts, longs) else { return false }
+        if opts.hits.len() == 0 || opts.hits[opts.hits.len() - 1].id != 'n' { return false }
+        missing = true
+        move opts
+    }
     let null = false
     let skip = false
     let limit = std.u64.MAX
     c.full_name = true
-    for h in p.hits {
+    for k in 0..p.hits.len() {
+        let h = p.hits[k]
         match h.id {
             '0' => null = true
             'r' => skip = true
             'n' => {
+                if missing && k + 1 == p.hits.len() {
+                    let long = std.bytes.starts_with(c.words[c.words.len() - 1], b"--")
+                    let msg = own(if long { "option '--max-args' requires an argument" } else { "option requires an argument -- 'n'" })
+                    return info_try(mut c, mut msg)
+                }
                 let .Some(v) = h.value else { return false }
                 let d = v.view_of()
                 let i: u64 = 0
@@ -45,11 +62,7 @@ pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
                     let msg = own(if valid { "value " } else { "invalid number \"" })
                     msg.push_bytes(d)
                     msg.push_str(if valid { " for -n option should be >= 1" } else { "\" for -n option" })
-                    msg.push_str("\nTry '")
-                    msg.push_bytes(c.words[0])
-                    msg.push_str(" --help' for more information.")
-                    c.complain(msg, 0)
-                    return true
+                    return info_try(mut c, mut msg)
                 }
             }
             _ => return false

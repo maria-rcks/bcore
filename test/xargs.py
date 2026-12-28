@@ -66,6 +66,17 @@ with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
                  ["./plain"], ["./plain/file"], ["."], ["nosuchprogram"], ["no such"], [""], ["./script"],
                  ["-n1", "nosuchprogram"], ["-n1", "./plain"]):
         check(args, b"a b c\nd e\n", locale="C")
+    # Missing counts must leave stdin untouched, even after a valid count.
+    # An earlier invalid count wins, and an explicit empty value is distinct.
+    for locale in ("C", "C.UTF-8"):
+        for args in (["-n"], ["-0rn"], ["-r0n"], ["--max-args"], ["--max-a"],
+                     ["-0r", "-n1", "-n"], ["--null", "--no-run-if-empty", "--max-args"],
+                     ["-n", "bad", "-n"], ["-n0", "--max-args"], ["--max-args="], ["-n", ""], ["-n", "--max-args"]):
+            rc, out, err = check(args, b"one,two\nthree\n", locale=locale)
+            assert rc == 1 and not out and err
+    # Option-looking words after the command belong to the child.
+    check(["-0rn1"] + printer + ["-n"], b"one\0two\0")
+    check(["--"] + printer + ["--max-args"], b"three\n")
     check(["echo", "directory-test"], directory=True)
     check(["-0r", "echo", "directory-test"], directory=True)
     check([], b"hello", path=".")
@@ -100,6 +111,7 @@ with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
                      sep.join([b"x" * 65533, b"y" * 65533, b"z"])):
             check(flags + ["echo"], data)
     for args in (["-I{}", "echo", "arg={}"], ["-d,", "echo"], ["-L1", "echo"], ["-s50", "echo"],
-                 ["-P1", "echo"], ["-n"], ["--max=1", "echo"], ["--help"]):
+                 ["-P1", "echo"], ["-P1", "-n"], ["--max"], ["--max=1", "echo"], ["--max-lines"],
+                 ["--max-procs"], ["--max-chars"], ["--unknown", "-0rn"], ["--help"]):
         check(args, b"one,two\nthree\n", handover=True)
 print(dict(counts))

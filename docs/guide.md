@@ -103,6 +103,8 @@ An unset `PATH` uses `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/b
 
 Use `find . -type f -print0 | xargs -0r echo` for file names. With `-0` (`--null`), only NUL separates arguments. Spaces, newlines, quotes and backslashes are literal. With `-r` (`--no-run-if-empty`), empty input runs nothing. Otherwise it runs the command once. `-n COUNT` (`--max-args=COUNT`) limits the number of input items per command. The command, fixed arguments and input items together fit in 128 KiB, including each terminating NUL.
 
+`-n` and `--max-args` require a positive count. If the count is missing, as in `xargs -0rn`, bcore reports the error and exits with status 1 before reading input or starting a command.
+
 An input error such as an unmatched quote can leave complete arguments to run. A command that exits 1 through 254 sets the final status to 123 and later batches still run. Exit 255 stops the run with 124, a signal with 125, a command that cannot start with 126 and a missing command with 127. After reading starts, bcore never hands a batch over to another `xargs`.
 
 When reading from a regular file, `xargs` can read ahead of the current argument. If a malformed or oversized argument ends the run with status 123, those buffered bytes stay consumed. If every child succeeded, the file position returns to the first unread byte after the error.
