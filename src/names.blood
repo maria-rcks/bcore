@@ -72,7 +72,7 @@ priv fn names_last(d: [u8]) -> [u8] {
 
 /// All, Parents and Nothing follow links. The lexical modes keep links in the path text.
 @derive(Copy, Eq)
-priv enum Must { All, Parents, Nothing, Lexical, LexicalParents, LexicalAll, LogicalMissing, LogicalAll }
+priv enum Must { All, Parents, Nothing, Lexical, LexicalParents, LexicalAll, LogicalMissing, LogicalParents, LogicalAll }
 
 pub fn readlink(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs: Vec<Long> = [
@@ -139,8 +139,7 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     if p.rest.len() == 0 { return false }
     if mode == 'L' {
-        if must == .Parents { return false }
-        must = if must == .All { .LogicalAll } else { .LogicalMissing }
+        must = match must { .All => .LogicalAll, .Parents => .LogicalParents, _ => .LogicalMissing }
     } else if mode == 's' {
         // Let the original diagnose empty names before any earlier result is printed.
         for name in p.rest { if name.len() == 0 { return false } }
@@ -299,10 +298,10 @@ priv const MOST_LINKS: u64 = 4000
 /// Puts the full name behind `name` into `path` and returns 0, or returns the error. `rest` is what is
 /// still to be walked; a link's text takes the place of its name there.
 priv fn names_resolve(name: [u8], must: Must, here: [u8], mut path: std.bytes.Bytes, mut buf: std.bytes.Bytes) -> i32 needs { Sys, std.os.Libc } {
-    if must == .LogicalMissing || must == .LogicalAll {
-        // With -e, check even directories that .. removes before we follow links.
-        let lexical: Must = if must == .LogicalAll { .LexicalAll } else { .Lexical }
-        let physical: Must = if must == .LogicalAll { .All } else { .Nothing }
+    if must == .LogicalMissing || must == .LogicalParents || must == .LogicalAll {
+        // Apply the same existence rule before removing .. and when following the remaining links.
+        let lexical: Must = match must { .LogicalAll => .LexicalAll, .LogicalParents => .LexicalParents, _ => .Lexical }
+        let physical: Must = match must { .LogicalAll => .All, .LogicalParents => .Parents, _ => .Nothing }
         let clean = std.bytes.Bytes.new()
         let code = names_resolve(name, lexical, here, mut clean, mut buf)
         if code != 0 { return code }

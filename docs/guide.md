@@ -42,7 +42,7 @@ By default, the final component may be missing. With `-e`, both reference paths 
 
 Use `-m` (`--canonicalize-missing`) for paths that a build will create. For example, `realpath -m --relative-to=build/obj build/gen/../bin/app` prints `../bin/app` even before `build` exists. This also works with `--relative-base`. Existing symbolic links are still followed.
 
-Use `realpath -mL` to simplify `..` in the input before following symbolic links. If `src/link` points to `../other/lib`, `realpath -mL --relative-to=. src/link/../new src/link/new` prints `src/new` and `other/lib/new`. This order also applies to the reference paths.
+Use `realpath -L` (`--logical`) to simplify `..` in the input before following symbolic links. If `src/link` points to an existing directory `../other/lib`, `realpath -L --relative-to=. src/link/../new src/link/new` prints `src/new` and `other/lib/new` even when both final names are missing. This order also applies to the reference paths. Use `-mL` to allow missing parents too.
 
 Use `realpath -Le` to require every component to exist, including directories removed by `..`. In the same example, `realpath -Le --relative-to=. src/link/..` prints `src` if the link points to an existing directory. A missing directory in `missing/../src` is an error.
 
