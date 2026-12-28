@@ -147,7 +147,7 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     if mode == 'L' || must == .LexicalParents || must == .LexicalAll ||
         relative is .Some(_) || base is .Some(_) {
-        return names_buffered(mut c, p.rest, relative, base, must, r.end ?? '\n')
+        return names_buffered(mut c, p.rest, relative, base, must, r)
     }
     names_resolve_all(mut c, p.rest, must, mut r, false)
 }
@@ -167,7 +167,7 @@ priv fn names_inside(boundary: [u8], path: [u8]) -> bool {
 }
 
 /// Leave the entire invocation to the original if any path needs a diagnostic.
-priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option<std.bytes.Bytes>, base: Option<std.bytes.Bytes>, must: Must, end: u8) -> bool needs { Sys, std.os.Libc } {
+priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option<std.bytes.Bytes>, base: Option<std.bytes.Bytes>, must: Must, r: NameRun) -> bool needs { Sys, std.os.Libc } {
     let .Some(here) = names_cwd() else { return false }
     if here.len() == 1 { here.clear() }
     let buf = std.bytes.Bytes.zeroed(256)
@@ -181,15 +181,21 @@ priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option
     let inside = from.len() > 0 && names_inside(boundary, from)
     let path = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.new()
+    // Quiet -e skips missing operands, but never suppresses a bad reference path.
+    let skip_missing = !r.loud && (must == .LogicalAll || must == .LexicalAll)
+    let missing = false
     for name in names {
-        if names_resolve(name, must, here, mut path, mut buf) != 0 { return false }
+        let code = names_resolve(name, must, here, mut path, mut buf)
+        if skip_missing && code == ENOENT && name.len() > 0 { missing = true; continue }
+        if code != 0 { return false }
         let start = out.len()
         if inside && names_inside(boundary, path) { names_relative(mut out, from, path) }
         else { out.push_bytes(path) }
         if out.len() - start >= 4096 { return false }
-        out.push_byte(end)
+        out.push_byte(r.end ?? '\n')
         if out.len() > 16 * 1024 * 1024 { return false }
     }
+    if missing { c.status = 1 }
     c.put(out)
     true
 }

@@ -149,6 +149,20 @@ def relative_paths(cwd):
         for bad in ("src/file", "alias", "missing/../src", "loop"):
             check("realpath", ["-eL", option, bad, "src"], cwd, handover=True)
     check("realpath", ["-eLz"] + ["src/link"] * 2000 + ["missing/.."], cwd, handover=True)
+    # Quiet -e keeps the successful names in order and reports missing operands through status 1.
+    for flags, lexical_only in ((["-qLe"], False), (["-qse"], True), (["--quiet", "--logical", "-ez"], False),
+                                (["--quiet", "--no-symlinks", "--canonicalize-existing", "--zero"], True)):
+        batch = ["src/link/..", "src/new", "src/link", "alias"]
+        check("realpath", [*flags, *batch], cwd, no_links=lexical_only)
+        check("realpath", [*flags, "--relative-to=src", *batch], cwd, no_links=lexical_only)
+        check("realpath", [*flags, "--relative-base=src", "out", "src/file", "missing/dir", "project"], cwd)
+        check("realpath", [*flags, "missing", "src/new"], cwd)
+        check("realpath", [*flags, "src/file", "alias"], cwd)
+        for option in ("--relative-to=missing", "--relative-base=src/file"):
+            check("realpath", [*flags, option, *batch], cwd, handover=True)
+        for bad in ("loop", "src/file/", ""):
+            check("realpath", [*flags, *batch, bad], cwd, handover=True)
+    check("realpath", ["-qsez", "missing"] + ["src"] * 2000 + ["loop"], cwd, handover=True)
     for args in (["-mL"], ["-mL", "--relative-to=", "src"], ["-mL", "src", "x" * 4096],
                  ["-mLz"] + ["x" * 200] * 400 + [""], ["-ms"],
                  ["-ms", "--relative-base=", "src"], ["-ms", "--relative-to=", "src"],
