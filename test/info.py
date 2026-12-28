@@ -162,7 +162,20 @@ def relative_paths(cwd):
         check("realpath", [*flags, "--relative-to=.", "src/link/..", "missing/dir", "src/new", "out"], cwd)
         check("realpath", [*flags, "--relative-base=src", "missing/../src", "src/new"], cwd)
         check("realpath", [*flags, "--relative-to=missing/dir", "src"], cwd, handover=True)
-    check("realpath", ["-qs", "--relative-to=.", "src", "missing/dir"], cwd, handover=True)
+    # -qs accepts missing prefixes until a final dot or a parent step requires a directory.
+    siblings = ["src", "missing/dir", "src/file", "missing/./dir/x/", "missing/dir-old", "out/x"]
+    for flags in (["-qs"], ["-sqz"], ["--quiet", "--no-symlinks", "--zero"]):
+        check("realpath", [*flags, *siblings], cwd, no_links=True)
+        check("realpath", [*flags, "--relative-to=.", *siblings], cwd, no_links=True)
+        check("realpath", [*flags, "--relative-base=missing/dir/", *siblings], cwd, no_links=True)
+        check("realpath", [*flags, "--relative-to=missing/dir", "--relative-base=missing", *siblings], cwd, no_links=True)
+        check("realpath", [*flags, "missing/dir/", "missing/dir/.", "missing/../src", "src/link/../new/x",
+                           "missing/dir/./..", "src/file/sub", "alias/", "project"], cwd, no_links=True)
+        for option in ("--relative-to=missing/dir/.", "--relative-base=missing/../src"):
+            check("realpath", [*flags, option, *siblings], cwd, handover=True)
+        for bad in ("loop", "", "x" * 4096):
+            check("realpath", [*flags, *siblings, bad], cwd, handover=True)
+    check("realpath", ["-qsz"] + ["missing/" + "x" * 200] * 400 + ["loop"], cwd, handover=True)
     check("realpath", ["-qz", "--relative-to=.", "missing/dir"] + ["x" * 200] * 400 + ["loop"], cwd, handover=True)
     # Quiet -e keeps successful names in order and reports skipped operands through status 1.
     for flags, lexical_only in ((["-qLe"], False), (["-qse"], True), (["--quiet", "--logical", "-ez"], False),

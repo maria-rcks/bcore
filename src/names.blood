@@ -72,7 +72,7 @@ priv fn names_last(d: [u8]) -> [u8] {
 
 /// All, Parents and Nothing follow links. The lexical modes keep links in the path text.
 @derive(Copy, Eq)
-priv enum Must { All, Parents, Nothing, Lexical, LexicalParents, LexicalAll, LogicalMissing, LogicalParents, LogicalAll }
+priv enum Must { All, Parents, Nothing, Lexical, LexicalParents, LexicalQuiet, LexicalAll, LogicalMissing, LogicalParents, LogicalAll }
 
 pub fn readlink(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs: Vec<Long> = [
@@ -167,7 +167,8 @@ priv fn names_inside(boundary: [u8], path: [u8]) -> bool {
 }
 
 /// Leave the entire invocation to the original if any path needs a diagnostic.
-priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option<std.bytes.Bytes>, base: Option<std.bytes.Bytes>, must: Must, r: NameRun) -> bool needs { Sys, std.os.Libc } {
+priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option<std.bytes.Bytes>, base: Option<std.bytes.Bytes>, rule: Must, r: NameRun) -> bool needs { Sys, std.os.Libc } {
+    let must: Must = if !r.loud && rule == .LexicalParents { .LexicalQuiet } else { rule }
     let .Some(here) = names_cwd() else { return false }
     if here.len() == 1 { here.clear() }
     let buf = std.bytes.Bytes.zeroed(256)
@@ -181,12 +182,10 @@ priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option
     let inside = from.len() > 0 && names_inside(boundary, from)
     let path = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.new()
-    // With plain -s, GNU can still print a path with a missing parent.
-    let skip_missing = must != .LexicalParents
     let skipped = false
     for name in names {
         let code = names_resolve(name, must, here, mut path, mut buf)
-        if !r.loud && name.len() > 0 && (code == ENOTDIR || (code == ENOENT && skip_missing)) {
+        if !r.loud && name.len() > 0 && (code == ENOTDIR || code == ENOENT) {
             skipped = true
             continue
         }
@@ -338,8 +337,14 @@ priv fn names_resolve(name: [u8], must: Must, here: [u8], mut path: std.bytes.By
         path.push_byte('/')
         path.push_bytes(rest.view_range(at, e))
         if must == .Lexical { at = e; continue() }
-        if must == .LexicalParents || must == .LexicalAll {
-            // Check directories before .. can remove them, without replacing the link text.
+        if must == .LexicalParents || must == .LexicalQuiet || must == .LexicalAll {
+            // For -qs, check the last component and directories before a parent step.
+            // An intervening . can be skipped, but a final . requires a directory.
+            if must == .LexicalQuiet {
+                let next = names_skip(rest, e)
+                while names_dots(rest, next, 1) { next = names_skip(rest, next + 1) }
+                if next < rest.len() && !names_dots(rest, next, 2) { at = next; continue() }
+            }
             let end = path.len()
             if e < rest.len() { path.push_byte('/') }
             path.push_byte(0)
