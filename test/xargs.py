@@ -77,6 +77,24 @@ with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
           b"one\ntwo\n" + b"z" * 8192 + b"\n", pipe=True)
     for action in ("exit 1", "exit 123", "exit 126", "exit 127", "exit 254", "exit 255", "kill -TERM $$"):
         check(["-n1", "/bin/sh", "-c", 'echo "$1"; if [ "$1" = b ]; then ' + action + '; fi', "_"], b"a b c d\n")
+    # Print each batch before exiting with the status in its first item.
+    child = ["/bin/sh", "-c", printer[2] + '; exit "$1"', "_"]
+    for flags in (["-0rn2"], ["-r", "-0", "-n", "2"], ["--null", "--no-run-if-empty", "--max-args=2"]):
+        for code, status in ((b"0", 0), (b"1", 123), (b"126", 123), (b"127", 123), (b"254", 123), (b"255", 124)):
+            data = b"\0".join([b"0", b"two words", code, b"", b"0", b"last\nitem", b""])
+            rc, out, err = check(flags + child, data, pipe=True)
+            expected = b"2\n0\0two words\0" + b"2\n" + code + b"\0\0"
+            if code != b"255":
+                expected += b"2\n0\0last\nitem\0"
+            assert (rc, out) == (status, expected)
+    # Compare the seekable input position as well as argv and diagnostics.
+    # An earlier child or the one still running can determine the final status.
+    for flags, sep, bad in [(["-rn2"], b" ", b"'bad\nunread\n"),
+                            (["-0rn2"], b"\0", b"x" * 131072 + b"\0unread\0")]:
+        for prefix in ([b"0"], [b"1"], [b"1", b"0"], [b"0", b"254"], [b"255"], [b"1", b"255"]):
+            data = b"".join(code + sep + b"item" + sep for code in prefix)
+            check(flags + child, data + bad)
+            check(flags + child, data + b"0" + sep + bad)
     for sep, flags in [(b" ", []), (b"\0", ["-0"])]:
         for data in (b"x" * 131066, b"x" * 131067, b"ok" + sep + b"x" * 131067,
                      sep.join([b"x" * 65533, b"y" * 65533, b"z"])):

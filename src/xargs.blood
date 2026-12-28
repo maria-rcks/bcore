@@ -80,7 +80,6 @@ pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     // From this point on, no input or command can be given to a second xargs.
     let _ = Sys.sys_signal(SIGCHLD, 0)
     xargs_read(mut batch, mut c, null, skip)
-    let _ = batch.wait(mut c)
     true
 }
 
@@ -141,8 +140,12 @@ priv fn xargs_read(mut b: XargsBatch, mut c: Ctx, null: bool, skip: bool) needs 
     let error: str = ""
     let read_failed = false
     defer {
-        // Return unread bytes of a seekable file on a parse or launch error.
-        if at < buf.len() && c.status != 124 && c.status != 125 { let _ = seek(0, at.to_i64() - buf.len().to_i64(), 1) }
+        // GNU leaves read-ahead consumed if a child stopped the loop, or
+        // if any child failed with an ordinary exit code (final status 123).
+        // A stop first discovered during cleanup still returns unread bytes.
+        let stopped = c.status == 124 || c.status == 125
+        let _ = b.wait(mut c)
+        if at < buf.len() && !stopped && c.status != 123 { let _ = seek(0, at.to_i64() - buf.len().to_i64(), 1) }
     }
     loop {
         if at == buf.len() {

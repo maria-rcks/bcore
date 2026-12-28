@@ -105,6 +105,8 @@ Use `find . -type f -print0 | xargs -0r echo` for file names. With `-0` (`--null
 
 An input error such as an unmatched quote can leave complete arguments to run. A command that exits 1 through 254 sets the final status to 123 and later batches still run. Exit 255 stops the run with 124, a signal with 125, a command that cannot start with 126 and a missing command with 127. After reading starts, bcore never hands a batch over to another `xargs`.
 
+When reading from a regular file, `xargs` can read ahead of the current argument. If a malformed or oversized argument ends the run with status 123, those buffered bytes stay consumed. If every child succeeded, the file position returns to the first unread byte after the error.
+
 ## Processors and environment
 
 `nproc` counts CPUs in the calling process's affinity mask. As in GNU 9.7, `OMP_NUM_THREADS` can set the count and `OMP_THREAD_LIMIT` can cap it. `nproc --all` ignores both variables and affinity when the kernel lists the installed CPUs. It reads the possible CPU list in sysfs, then tries the numbered CPU lines in `/proc/stat`, then affinity. With either count, `--ignore=N` subtracts N and leaves at least one.
