@@ -66,6 +66,21 @@ Each cell gives the median microseconds from launch through exit for two runs on
 
 Both large files took 56–58% less time. The 128-file call improved by 19–21%. A single 960-byte file was 2.8% faster in one run and 5.2% slower in the other. In a further 1,800 pairs with the starting program shuffled, the median was 370 µs before and 373 µs after. There was no consistent speedup for one small file.
 
+## Copying from line 100 into a pipe
+
+On December 28, 2026, a focused build of `41208b5` dispatched only `cat` and `tail`. The writer and reader shared CPU 1 of an AMD EPYC 7B13 at nice level 15. These are median milliseconds for nine shuffled rounds using the `--big` inputs, 64 KiB pipe reader and output checks from `test/speed.py`, with the files in tmpfs. Both outputs matched GNU 9.7.
+
+| Input | Bytes | bcore `tail -n +100 t` | GNU `tail -n +100 t` | bcore `cat t` | bcore `cat` on a copy of the suffix |
+|---|---:|---:|---:|---:|---:|
+| Standard | 201,204,000 | 140.9 | 531.5 | 139.1 | 127.5 |
+| `--other` | 76,254,299 | 48.5 | 197.4 | 45.7 | 45.8 |
+
+The focused executable was 243,400 bytes. Peak resident memory for `tail` was 0.3 MiB for bcore and 1.9 MiB for GNU on both inputs. On the larger file bcore spent 2.8 ms of CPU time in user space and 93.7 ms in the kernel. The reader used 42.1 ms of CPU time.
+
+To compare the same bytes on the same file, a separate 13-round run positioned standard input for `cat` at the start of line 100 before timing. On the standard input file, `tail` took 225.1 ms and `cat` 229.1 ms. On the alternate file they took 84.5 and 85.6 ms. Compare programs within each run because the machine's load varied.
+
+Tracing showed one extra write to split the first block after skipping 5,530 or 8,715 bytes. Subsequent full blocks went from `read` to `write` at the same buffer address in 64 KiB units. There was no repeatable cost from skipping the prefix that warranted changing the loop. uutils was unavailable here. Its earlier `splice` result has [different behavior when the file changes](climb.md).
+
 ## Earlier suite
 
 Measured on 24 December 2026 on the test machine, a virtual one with 16 processors of an AMD EPYC, 32 GB of memory and Linux 7.0, in Debian 13. bcore was built with Blood 0.0.22 and Debian's clang 19 and has the SHA-256 `85209f2253e061811546320b0c5b63144d16e03f935a6b090f905c41c66257bd`. Beside it ran:

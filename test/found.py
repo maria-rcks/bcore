@@ -116,6 +116,26 @@ def _(w):
     for words in (["head", "-c", "1048576", "z"], ["cat", "z"], ["tail", "-c", "+2", "z"]):
         r, o = os.pipe(); size = fcntl.fcntl(r, 1032); p = subprocess.Popen(words, executable=f"{WHO[w]}/{words[0]}", env=ENV, stdout=o); os.close(o); time.sleep(.3); after = fcntl.fcntl(r, 1032); os.read(r, 10); os.close(r); got.append((p.wait(), size == after))
     return got
+@example("tail -n +100 copies bytes into the pipe before the file changes")
+def _(w):
+    prefix = b"x\n" * 99
+    # End on a full 64 KiB read so the last byte goes through the main copy loop.
+    length = (3 << 20) - len(prefix)
+    write("mutable", prefix + b"a" * length)
+    # Leave the last byte in the kernel pipe, with no buffered reader in front of it.
+    with subprocess.Popen(["tail", "-n", "+100", "mutable"], executable=f"{WHO[w]}/tail",
+                          stdout=subprocess.PIPE, bufsize=0, env=ENV) as p:
+        left = length - 1
+        while left:
+            chunk = p.stdout.read(min(left, 65536))
+            if not chunk: break
+            left -= len(chunk)
+        status = p.wait(timeout=10)
+        with open("mutable", "r+b") as f:
+            f.seek(-1, os.SEEK_END)
+            f.write(b"b")
+        return status, left, p.stdout.read()
+
 @example("seq into a full pipe that isn't waited for")
 def _(w):
     got = []
