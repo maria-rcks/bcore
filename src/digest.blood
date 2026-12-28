@@ -521,6 +521,7 @@ pub fn cksum(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if !named { p.rest.push(own(b"-")) }
     let table: [u32; 256] = [0; 256]
     let wide: Vec<u32> = []
+    let fold = std.os.linux() && Sys.sys_cksum_fast() != 0
     for i in 0..256 {
         let v = i.to_u32() << 24
         for _ in 0..8 {
@@ -547,7 +548,7 @@ pub fn cksum(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             size += n
             // Slice by 16 on long inputs. Row k is the CRC of one byte
             // followed by k zero bytes. Reuse the rows across files.
-            if wide.len() == 0 && n >= 2048 {
+            if !fold && wide.len() == 0 && n >= 2048 {
                 wide = Vec.filled(4096, 0)
                 for j in 0..256 { wide[j] = table[j] }
                 for j in 256..4096 {
@@ -557,7 +558,10 @@ pub fn cksum(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             }
             let bytes = buf.view_of()
             let at: u64 = 0
-            if wide.len() == 4096 {
+            if fold && n >= 64 {
+                crc = Sys.sys_cksum_fold(crc, bytes)
+                at = n - n % 64
+            } else if wide.len() == 4096 {
                 while at + 16 <= n {
                     crc = wide[3840 + (((crc >> 24) & 255).to_u64() ^ bytes[at].to_u64())] ^
                         wide[3584 + (((crc >> 16) & 255).to_u64() ^ bytes[at + 1].to_u64())] ^

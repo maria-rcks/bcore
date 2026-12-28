@@ -8,6 +8,50 @@ typedef unsigned half;
 typedef unsigned char byte;
 typedef half half_at __attribute__((aligned(1), may_alias));
 
+/* POSIX cksum. PCLMUL isn't guaranteed by x86-64-v3. */
+int cksum_fast(void) {
+    half a = 1, b, c = 0, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    return (c >> 1) & 1;
+}
+
+/* Each pair of multipliers is x^n and x^(n+64) modulo x^32 + 0x04c11db7.
+ * Shift both halves of the old block forward by n bits and add the next block. */
+__attribute__((target("pclmul")))
+static inline __m128i cksum_shift(__m128i v, __m128i powers) {
+    return _mm_xor_si128(_mm_clmulepi64_si128(v, powers, 0), _mm_clmulepi64_si128(v, powers, 17));
+}
+
+static inline __m128i cksum_load(const byte *p) {
+    return _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)p), _mm_set_epi8(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15));
+}
+
+/* At least one group of 64 bytes. Leave the tail and the length for the caller. */
+__attribute__((target("pclmul")))
+half cksum_fold(half crc, const byte *p, word n) {
+    const __m128i step = _mm_set_epi64x(0x8833794c, 0xe6228b11); /* n = 512 */
+    const __m128i join = _mm_set_epi64x(0xc5b9cd4c, 0xe8a45605); /* n = 128 */
+    __m128i a = _mm_xor_si128(cksum_load(p), _mm_set_epi32(crc, 0, 0, 0));
+    __m128i b = cksum_load(p + 16), c = cksum_load(p + 32), d = cksum_load(p + 48);
+    for (word i = 64; i + 64 <= n; i += 64) {
+        a = _mm_xor_si128(cksum_shift(a, step), cksum_load(p + i));
+        b = _mm_xor_si128(cksum_shift(b, step), cksum_load(p + i + 16));
+        c = _mm_xor_si128(cksum_shift(c, step), cksum_load(p + i + 32));
+        d = _mm_xor_si128(cksum_shift(d, step), cksum_load(p + i + 48));
+    }
+    b = _mm_xor_si128(cksum_shift(a, join), b);
+    c = _mm_xor_si128(cksum_shift(b, join), c);
+    d = _mm_xor_si128(cksum_shift(c, join), d);
+
+    /* Append 32 zero bits, fold the upper 32 of 96 bits back by x^64,
+     * then divide using the polynomial quotient of x^64 by the generator. */
+    __m128i v = cksum_shift(d, _mm_set_epi64x(0xf200aa66, 0x04c11db7));
+    v = _mm_xor_si128(v, _mm_clmulepi64_si128(v, _mm_cvtsi64_si128(0x490d678d), 1));
+    const __m128i div = _mm_set_epi64x(0x104c11db7, 0x104d101df);
+    __m128i q = _mm_clmulepi64_si128(_mm_srli_epi64(v, 32), div, 0);
+    return _mm_cvtsi128_si32(_mm_xor_si128(v, _mm_clmulepi64_si128(_mm_srli_epi64(q, 32), div, 16)));
+}
+
 /* Reading ahead. A second thread fills two blocks in turns. It makes its system calls itself and uses nothing of the C
  * library, whose variables are made for one thread here. */
 

@@ -37,7 +37,7 @@ The static x86-64 binary built with blibc has SHA-256 `6cacf65b4e605204518b09a5e
 
 ### Does the checksum speedup hold on a second VM?
 
-A second Boat VM ran the same input pattern, six warmups and 60 interleaved calls, rotating four binaries on one CPU. All four printed the same sums. Median microseconds per call include process startup. The previous build used a single lookup per byte. The two experimental builds process 16 bytes together. The current build allocates the larger table only when a read reaches 2,048 bytes.
+A second Boat VM ran the same input pattern, six warmups and 60 interleaved calls, rotating four binaries on one CPU. All four printed the same sums. Median microseconds per call include process startup. The previous build used a single lookup per byte. The two experimental builds process 16 bytes together. The build labelled Current bcore in this table allocated the larger table only when a read reached 2,048 bytes.
 
 | Bytes | Previous bcore | Fixed-size table | Current bcore | GNU |
 |---:|---:|---:|---:|---:|
@@ -46,6 +46,25 @@ A second Boat VM ran the same input pattern, six warmups and 60 interleaved call
 | 16,777,216 | 34,070 | 7,783 | 7,588 | 3,961 |
 
 The 3.75 MiB call took about a quarter of its previous time. GNU still led on both large inputs here. The small input was slower than the previous build despite skipping the large table. [Previous eight calls](https://github.com/maria-rcks/bcore/blob/66e528fc29302d1250525605dfdd277b9f8760ca/docs/numbers.md#bos-tool-calls)
+
+### POSIX cksum with carry-less multiplication
+
+On December 28, 2026, two focused builds included only the `cksum` dispatch entry. Both used Blood 0.0.23, clang 19 and musl. The baseline was `897a5fb`. The new build uses PCLMULQDQ to process groups of 64 bytes when available and keeps the table implementation on other CPUs. Both executables were 206,536 bytes. The text size grew by 760 bytes.
+
+Each cell gives the median microseconds from launch through exit for two runs on CPU 1 of an AMD EPYC 7B13 at nice level 15. Python rotated the three programs for six warmups and 60 measured rounds (300 for one 960-byte file), reversing order in the second run. All used the C locale and matched GNU before timing. Timed output went to `/dev/null`. Files used the warm input pattern above. The pipe carried 513 repetitions of bytes 0 through 255 followed by `x`.
+
+| Input | Baseline | PCLMULQDQ | GNU 9.7 |
+|---|---:|---:|---:|
+| 960 bytes | 386 / 348 | 375 / 366 | 2,398 / 2,139 |
+| 2,047 bytes | 366 / 356 | 363 / 360 | 2,232 / 2,102 |
+| 2,048 bytes | 417 / 367 | 392 / 368 | 2,463 / 2,131 |
+| 2,049 bytes | 400 / 379 | 359 / 366 | 2,262 / 2,140 |
+| 3.75 MiB | 2,971 / 2,892 | 1,302 / 1,233 | 3,575 / 3,403 |
+| 16 MiB | 12,643 / 12,863 | 5,380 / 5,355 | 7,472 / 7,572 |
+| 960 bytes repeated 128 times in one call | 1,500 / 1,510 | 1,180 / 1,224 | 3,563 / 3,650 |
+| Pipe, 131,329 bytes | 770 / 729 | 687 / 662 | 2,765 / 2,561 |
+
+Both large files took 56–58% less time. The 128-file call improved by 19–21%. A single 960-byte file was 2.8% faster in one run and 5.2% slower in the other. In a further 1,800 pairs with the starting program shuffled, the median was 370 µs before and 373 µs after. There was no consistent speedup for one small file.
 
 ## Earlier suite
 

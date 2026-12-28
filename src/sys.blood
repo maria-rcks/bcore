@@ -110,6 +110,8 @@ pub shareable extern service Sys {
     fn sys_md5_start(@ptr mut m: [u64]) = "md5_start";
     fn sys_md5_more(@ptr mut m: [u64], data: [u8]) = "md5_more";
     fn sys_md5_finish(@ptr mut m: [u64], @ptr mut sum: [u8]) = "md5_finish";
+    @target(os: "linux") fn sys_cksum_fast() -> i32 = "cksum_fast";
+    @target(os: "linux") fn sys_cksum_fold(crc: u32, data: [u8]) -> u32 = "cksum_fold";
     @target(os: "linux") fn sys_sum_wide() -> i32 = "sum_wide";
     @target(os: "linux") fn sys_sha512_start(@ptr mut m: [u64], short: i32) = "sha512_start";
     @target(os: "linux") fn sys_sha512_more(@ptr mut m: [u64], data: [u8]) = "sha512_more";

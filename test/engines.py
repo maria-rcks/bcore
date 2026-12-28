@@ -95,6 +95,18 @@ def same(tool, args, inp):
 def edges(d):
     for size in range(0, 200): yield f"{size} bytes", edge, (size,)
     for b in range(0, 256, 8): yield f"bytes from {b}", values, (b,)
+    yield "cksum blocks, tails and multiple inputs", cksum_edges, (d,)
+
+def cksum_edges(d):
+    data = random.Random(32).randbytes(131137)
+    bad = []
+    for n in (0, 1, 63, 64, 65, 127, 128, 129, 960, 2047, 2048, 2049, 65535, 65536, 65537, len(data)):
+        bad += same("cksum", [], data[:n])
+    sizes = (65537, 65, 0, 960)
+    names = [f"{d}/crc-{n}" for n in sizes]
+    for name, n in zip(names, sizes):
+        with open(name, "wb") as f: f.write(data[:n])
+    return bad + same("cksum", ["-z", *names, "-", names[0]], data[1:])
 
 def edge(size):
     r = random.Random(size); bad = []

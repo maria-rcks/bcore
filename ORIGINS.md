@@ -77,6 +77,8 @@ It knew the papers, Knuth, the psABI and the processor manuals from before and d
 
 BLAKE2b in `sum.c` follows RFC 7693 and is by the same agent.
 
+The POSIX `cksum` code in `sum.c` uses carry-less multiplication. Its constants came from polynomial division using the generator already in `digest.blood`. Results were checked against the GNU executable.
+
 ## Not part of the program
 
 None of these files puts code of its own into the program.
