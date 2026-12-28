@@ -181,12 +181,15 @@ priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option
     let inside = from.len() > 0 && names_inside(boundary, from)
     let path = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.new()
-    // Quiet -e skips missing operands, but never suppresses a bad reference path.
-    let skip_missing = !r.loud && (must == .All || must == .LexicalAll || must == .LogicalAll)
-    let missing = false
+    // Quiet -e can skip failed operands. Reference paths must always resolve.
+    let quiet_existing = !r.loud && (must == .All || must == .LexicalAll || must == .LogicalAll)
+    let skipped = false
     for name in names {
         let code = names_resolve(name, must, here, mut path, mut buf)
-        if skip_missing && code == ENOENT && name.len() > 0 { missing = true; continue }
+        if quiet_existing && name.len() > 0 && (code == ENOENT || code == ENOTDIR) {
+            skipped = true
+            continue
+        }
         if code != 0 { return false }
         let start = out.len()
         if inside && names_inside(boundary, path) { names_relative(mut out, from, path) }
@@ -195,7 +198,7 @@ priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option
         out.push_byte(r.end ?? '\n')
         if out.len() > 16 * 1024 * 1024 { return false }
     }
-    if missing { c.status = 1 }
+    if skipped { c.status = 1 }
     c.put(out)
     true
 }
