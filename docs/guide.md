@@ -40,6 +40,8 @@ If your coreutils isn't 9.7, a few answers can differ between what bcore does it
 
 By default, the final component may be missing. With `-e`, both reference paths must be existing directories and each operand must exist. If any path fails to resolve, bcore passes the whole command to the original before printing anything.
 
+Use `-m` (`--canonicalize-missing`) for paths that a build will create. For example, `realpath -m --relative-to=build/obj build/gen/../bin/app` prints `../bin/app` even before `build` exists. This also works with `--relative-base`. Existing symbolic links are still followed.
+
 ## File system space
 
 `df` lists mounted file systems in KiB. Use `df -h` for human-readable sizes. Separate tmpfs devices get separate rows even if their labels match. When several paths share the same device, source and file system type, the shortest path represents the device. Ties go to the first path in mount order. The list skips virtual control file systems and mounts with no capacity.

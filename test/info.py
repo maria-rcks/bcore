@@ -62,12 +62,27 @@ def relative_paths(cwd):
     check("realpath", ["--relative-base=missing", "missing", "src"], cwd)
     check("realpath", ["--relative-base=src/file", "alias", "src"], cwd)
     check("realpath", ["--relative-base=/", "/", str(cwd)], Path("/"))
-    for args in (["-L", "src/link/.."], ["-s", "alias"], ["-m", "missing/dir"],
+    # Generated paths can cross a missing parent and resume following links.
+    (cwd / "out").symlink_to("build/gen")
+    generated = ["build", "build/gen", "build/obj/../bin/app", "build-old/lib", "build/../src/link/x",
+                 "missing/../project/lib/new", "out/../lib", "src/file/child", "new dir/sub", "loop/new"]
+    check("realpath", ["--relative-base=src", "-m", "missing/dir"], cwd)
+    check("realpath", ["--relative-to=.", "-m", "missing/dir"], cwd)
+    for start in (".", "build/gen", "build/tmp/../gen", "build-old", "out", "project/link/../obj"):
+        check("realpath", ["-m", "--relative-to=" + start, *generated], cwd)
+        check("realpath", ["-mPz", "--relative-base=build", "--relative-to", start, *generated], cwd)
+        check("realpath", ["--canonicalize-missing", "--relative-base", start, *generated], cwd)
+    check("realpath", ["-em", "--relative-to=build/obj", "--relative-base=out/..", *generated], cwd)
+    for args in (["-mL", "missing/dir"], ["-ms", "out"], ["-me", "missing/dir"],
+                 ["-m", "--relative-base=", "out"], ["-m", "build/app", ""],
+                 ["-mz", "x" * 4100], ["-m"] + ["x" * 200] * 400 + [""]):
+        check("realpath", ["--relative-to=.", *args], cwd, handover=True)
+    for args in (["-L", "src/link/.."], ["-s", "alias"],
                  ["-e", "--relative-base=src/file", "alias"], ["--relative-base=loop", "src"],
                  ["--relative-to=missing/dir", "src"], ["src/file", "src-old", "loop"],
                  ["-qe", "src", "missing"], ["x" * 200] * 400 + ["missing/dir"]):
         check("realpath", ["--relative-base=src", *args], cwd, handover=True)
-    for args in (["-L", "src/link/.."], ["-s", "alias"], ["-m", "missing/dir"],
+    for args in (["-L", "src/link/.."], ["-s", "alias"],
                  ["-e", "--relative-to=src/file", "src"],
                  ["--relative-to=missing/dir", "src"], ["src", "missing/dir"], ["src", "loop"],
                  ["-qe", "src", "missing"], ["-z", "src", "src/file/child"], ["x" * 200] * 400 + ["loop"]):

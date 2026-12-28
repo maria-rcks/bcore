@@ -159,7 +159,6 @@ priv fn names_inside(boundary: [u8], path: [u8]) -> bool {
 
 /// Leave the entire invocation to the original if any path needs a diagnostic.
 priv fn names_relative_all(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option<std.bytes.Bytes>, base: Option<std.bytes.Bytes>, must: Must, end: u8) -> bool needs { Sys, std.os.Libc } {
-    if must == .Nothing { return false }
     let .Some(here) = names_cwd() else { return false }
     if here.len() == 1 { here.clear() }
     let buf = std.bytes.Bytes.zeroed(256)
