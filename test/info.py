@@ -163,6 +163,17 @@ def relative_paths(cwd):
         for bad in ("loop", "src/file/", ""):
             check("realpath", [*flags, *batch, bad], cwd, handover=True)
     check("realpath", ["-qsez", "missing"] + ["src"] * 2000 + ["loop"], cwd, handover=True)
+    # Physical resolution follows src/link before .. and skips only missing operands.
+    for flags in (["-qe"], ["-qPe"], ["--quiet", "--physical", "--canonicalize-existing", "--zero"]):
+        batch = ["src/link/..", "src/new", "alias"]
+        for option in ("--relative-to=.", "--relative-base=."):
+            check("realpath", [*flags, option, *batch], cwd)
+            check("realpath", [*flags, option, "out", "missing/dir"], cwd)
+            for bad in ("", "src/file/", "loop"):
+                check("realpath", [*flags, option, *batch, bad], cwd, handover=True)
+        check("realpath", [*flags, "--relative-base=src", "--relative-to=project", *batch], cwd)
+        for option in ("--relative-to=missing", "--relative-base=alias"):
+            check("realpath", [*flags, option, *batch], cwd, handover=True)
     for args in (["-mL"], ["-mL", "--relative-to=", "src"], ["-mL", "src", "x" * 4096],
                  ["-mLz"] + ["x" * 200] * 400 + [""], ["-ms"],
                  ["-ms", "--relative-base=", "src"], ["-ms", "--relative-to=", "src"],
@@ -203,12 +214,12 @@ def relative_paths(cwd):
     for args in (["-L", "missing/../src"], ["-s", "alias/"],
                  ["-e", "--relative-base=src/file", "alias"], ["--relative-base=loop", "src"],
                  ["--relative-to=missing/dir", "src"], ["src/file", "src-old", "loop"],
-                 ["-qe", "src", "missing"], ["x" * 200] * 400 + ["missing/dir"]):
+                 ["x" * 200] * 400 + ["missing/dir"]):
         check("realpath", ["--relative-base=src", *args], cwd, handover=True)
     for args in (["-L", "missing/../src"], ["-s", "alias/"],
                  ["-e", "--relative-to=src/file", "src"],
                  ["--relative-to=missing/dir", "src"], ["src", "missing/dir"], ["src", "loop"],
-                 ["-qe", "src", "missing"], ["-z", "src", "src/file/child"], ["x" * 200] * 400 + ["loop"]):
+                 ["-z", "src", "src/file/child"], ["x" * 200] * 400 + ["loop"]):
         check("realpath", ["--relative-to=.", *args], cwd, handover=True)
 
 with tempfile.TemporaryDirectory(prefix="bt-info-") as temp, open("/dev/full", "wb") as sink:

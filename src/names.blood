@@ -182,7 +182,7 @@ priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option
     let path = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.new()
     // Quiet -e skips missing operands, but never suppresses a bad reference path.
-    let skip_missing = !r.loud && (must == .LogicalAll || must == .LexicalAll)
+    let skip_missing = !r.loud && (must == .All || must == .LexicalAll || must == .LogicalAll)
     let missing = false
     for name in names {
         let code = names_resolve(name, must, here, mut path, mut buf)

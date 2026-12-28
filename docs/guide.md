@@ -38,7 +38,7 @@ If your coreutils isn't 9.7, a few answers can differ between what bcore does it
 
 `realpath --relative-base=src src src/file src-old` prints `.`, `file` and the absolute path to the sibling directory `src-old`. With both options, `--relative-to` sets the starting directory. Only paths inside `--relative-base` get relative names. If the starting directory resolves outside the base, every result is absolute.
 
-By default, the final component may be missing. With `-e`, both reference paths must be existing directories and each operand must exist. With `-qLe` or `-qse`, bcore skips missing operands, prints the others in order and exits with status 1 if any were missing. An invalid reference path still produces a diagnostic. For other resolution errors in these modes, bcore passes the whole command to the original before printing anything.
+By default, the final component may be missing. With `-e`, both reference paths must be existing directories and each operand must exist. With `-qe` in physical, logical or no-symlink mode, bcore skips missing operands, prints the others in order and exits with status 1 if any were missing. An invalid reference path still produces a diagnostic. With either relative option, bcore passes other resolution errors to the original before printing anything.
 
 Use `-m` (`--canonicalize-missing`) for paths that a build will create. For example, `realpath -m --relative-to=build/obj build/gen/../bin/app` prints `../bin/app` even before `build` exists. This also works with `--relative-base`. Existing symbolic links are still followed.
 
