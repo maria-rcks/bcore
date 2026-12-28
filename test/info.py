@@ -30,11 +30,13 @@ def check(tool, args, cwd, extra=None, locale="C.UTF-8", full=False, handover=Fa
 
 def relative_paths(cwd):
     (cwd / "src").mkdir()
+    (cwd / "src/lib").mkdir()
     (cwd / "src-old").mkdir()
     (cwd / "src/file").touch()
     (cwd / "my dir/sub").mkdir(parents=True)
     (cwd / "my dir/line\nbreak").touch()
     (cwd / "src/link").symlink_to("../my dir/sub")
+    (cwd / "project").symlink_to("src")
     (cwd / "alias").symlink_to(cwd / "src/file")
     (cwd / "loop").symlink_to("loop")
     paths = [".", "src", "src-old", "src/file", "alias", "src/link/..", "my dir/line\nbreak", "/"]
@@ -46,8 +48,27 @@ def relative_paths(cwd):
     check("realpath", ["src", "--relative-to=src", "--relative-to=.", "src/file"], cwd)
     check("realpath", ["--relative-to=/", "/", str(cwd)], Path("/"))
     check("realpath", ["--relative-to=.", "src"], cwd, full=True)
+    # Use resolved components for both the boundary and the starting point.
+    # The alias points inside src, while src/link points outside it.
+    mixed = paths + ["project", "project/lib", "src/link", "my dir/sub"]
+    for base in (".", "src", "./src//", "project", "src/link", "my dir", str(cwd / "src"), "/"):
+        check("realpath", ["--relative-base=" + base, *mixed], cwd)
+        check("realpath", ["-ePz", "--relative-base", base, *mixed], cwd)
+    for start in ("src", "project/lib", "src/lib/..", "src-old", "src/link", ".", "/"):
+        check("realpath", ["--relative-base=src", "--relative-to=" + start, *mixed], cwd)
+        check("realpath", ["-z", "--relative-to", start, "--relative-base=project", *mixed], cwd)
+    check("realpath", ["--relative-to=.", "--relative-base=.", "src"], cwd)
+    check("realpath", ["--relative-base=src", "--relative-base=src-old", *mixed], cwd)
+    check("realpath", ["--relative-base=missing", "missing", "src"], cwd)
+    check("realpath", ["--relative-base=src/file", "alias", "src"], cwd)
+    check("realpath", ["--relative-base=/", "/", str(cwd)], Path("/"))
     for args in (["-L", "src/link/.."], ["-s", "alias"], ["-m", "missing/dir"],
-                 ["--relative-base=.", "src"], ["-e", "--relative-to=src/file", "src"],
+                 ["-e", "--relative-base=src/file", "alias"], ["--relative-base=loop", "src"],
+                 ["--relative-to=missing/dir", "src"], ["src/file", "src-old", "loop"],
+                 ["-qe", "src", "missing"], ["x" * 200] * 400 + ["missing/dir"]):
+        check("realpath", ["--relative-base=src", *args], cwd, handover=True)
+    for args in (["-L", "src/link/.."], ["-s", "alias"], ["-m", "missing/dir"],
+                 ["-e", "--relative-to=src/file", "src"],
                  ["--relative-to=missing/dir", "src"], ["src", "missing/dir"], ["src", "loop"],
                  ["-qe", "src", "missing"], ["-z", "src", "src/file/child"], ["x" * 200] * 400 + ["loop"]):
         check("realpath", ["--relative-to=.", *args], cwd, handover=True)

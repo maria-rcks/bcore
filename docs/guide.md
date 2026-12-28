@@ -36,7 +36,9 @@ If your coreutils isn't 9.7, a few answers can differ between what bcore does it
 
 `realpath --relative-to=src src tests/file` prints `.` and `../tests/file` when `src` and `tests` are sibling directories. The default physical mode (`-P`) follows symbolic links in both the base and the operands before comparing path components. Use `-z` to separate names with NUL bytes.
 
-By default, the final component may be missing. With `-e`, the base must be an existing directory and each operand must exist. If any path fails to resolve, bcore passes the whole command to the original before printing anything.
+`realpath --relative-base=src src src/file src-old` prints `.`, `file` and the absolute path to the sibling directory `src-old`. With both options, `--relative-to` sets the starting directory. Only paths inside `--relative-base` get relative names. If the starting directory resolves outside the base, every result is absolute.
+
+By default, the final component may be missing. With `-e`, both reference paths must be existing directories and each operand must exist. If any path fails to resolve, bcore passes the whole command to the original before printing anything.
 
 ## File system space
 

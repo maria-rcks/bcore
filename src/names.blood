@@ -120,6 +120,7 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let .Some(p) = parse(c.words, 1, b"emLPqsz", longs) else { return false }
     let must: Must = .Parents
     let relative: Option<std.bytes.Bytes> = .None
+    let base: Option<std.bytes.Bytes> = .None
     let r = NameRun { end: .Some('\n'), loud: true }
     for h in p.hits {
         match h.id {
@@ -127,37 +128,56 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             'm' => { must = .Nothing }
             'P' => {}
             'q' => { r.loud = false }
-            'r' => {
+            'r' | 'b' => {
                 let .Some(v) = h.value else { return false }
-                relative = .Some(v.clone())
+                if h.id == 'r' { relative = .Some(v.clone()) } else { base = .Some(v.clone()) }
             }
             'z' => { r.end = .Some(0) }
             _ => return false
         }
     }
     if p.rest.len() == 0 { return false }
-    if relative is .Some(base) { return names_relative_all(mut c, p.rest, base, must, r.end ?? '\n') }
+    if relative is .Some(_) || base is .Some(_) {
+        return names_relative_all(mut c, p.rest, relative, base, must, r.end ?? '\n')
+    }
     names_resolve_all(mut c, p.rest, must, mut r, false)
 }
 
+/// Only -e requires the reference path to be an existing directory.
+priv fn names_reference(name: [u8], must: Must, here: [u8], mut path: std.bytes.Bytes, mut buf: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    if names_resolve(name, must, here, mut path, mut buf) != 0 { return false }
+    if must != .All { return true }
+    let .Some(info) = path_info(path) else { return false }
+    info.mode >> 12 == 4
+}
+
+/// A missing boundary or the root includes every canonical path.
+priv fn names_inside(boundary: [u8], path: [u8]) -> bool {
+    boundary.len() <= 1 || (std.bytes.starts_with(path, boundary) &&
+        (path.len() == boundary.len() || path[boundary.len()] == '/'))
+}
+
 /// Leave the entire invocation to the original if any path needs a diagnostic.
-priv fn names_relative_all(mut c: Ctx, names: Vec<std.bytes.Bytes>, base: [u8], must: Must, end: u8) -> bool needs { Sys, std.os.Libc } {
+priv fn names_relative_all(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option<std.bytes.Bytes>, base: Option<std.bytes.Bytes>, must: Must, end: u8) -> bool needs { Sys, std.os.Libc } {
     if must == .Nothing { return false }
     let .Some(here) = names_cwd() else { return false }
     if here.len() == 1 { here.clear() }
     let buf = std.bytes.Bytes.zeroed(256)
+    let boundary = std.bytes.Bytes.new()
+    if base is .Some(b) && !names_reference(b, must, here, mut boundary, mut buf) { return false }
     let from = std.bytes.Bytes.new()
-    if names_resolve(base, must, here, mut from, mut buf) != 0 { return false }
-    if must == .All {
-        let .Some(info) = path_info(from) else { return false }
-        if info.mode >> 12 != 4 { return false }
-    }
+    if relative is .Some(dir) {
+        if !names_reference(dir, must, here, mut from, mut buf) { return false }
+    } else { from = boundary.clone() }
+    // When --relative-to resolves outside --relative-base every result is absolute.
+    let inside = names_inside(boundary, from)
     let path = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.new()
     for name in names {
         if names_resolve(name, must, here, mut path, mut buf) != 0 { return false }
         let start = out.len()
-        names_relative(mut out, from, path)
+        if inside && names_inside(boundary, path) { names_relative(mut out, from, path) }
+        else { out.push_bytes(path) }
         if out.len() - start >= 4096 { return false }
         out.push_byte(end)
         if out.len() > 16 * 1024 * 1024 { return false }
