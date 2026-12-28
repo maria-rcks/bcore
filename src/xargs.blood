@@ -11,11 +11,12 @@ priv struct XargsBatch {
 
 pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if c.words.len() == 2 && std.bytes.eq(c.words[1], b"--help") && !original_there(c.tool) {
-        c.out.push_str("Usage: xargs [-0r] [-n COUNT] [-P 1] [COMMAND [ARG]...]\nAppend input words to COMMAND (default echo). Use -0 for NUL-separated items,\n-r to skip empty input and -n to limit items per invocation.\n-P 1 or --max-procs=1 runs one command at a time (the default).\n")
+        c.out.push_str("Usage: xargs [-0r] [-n COUNT] [-P 1] [COMMAND [ARG]...]\nAppend input words to COMMAND (default echo). Use -0, -d '\\0' or --delimiter='\\0'\nfor NUL-separated items, -r to skip empty input and -n to limit items per invocation.\n-P 1 or --max-procs=1 runs one command at a time (the default).\n")
         return true
     }
     let longs = [
         Long { name: "null", takes: .Nothing, id: '0' },
+        Long { name: "delimiter", takes: .Value, id: 'd' },
         Long { name: "no-run-if-empty", takes: .Nothing, id: 'r' },
         Long { name: "max-args", takes: .Value, id: 'n' },
         Long { name: "max-procs", takes: .Value, id: 'P' },
@@ -23,7 +24,7 @@ pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "max-lines", takes: .Value, id: 0 },
         Long { name: "max-chars", takes: .Value, id: 0 },
     ]
-    let shorts: [u8] = b"+0rn:P:"
+    let shorts: [u8] = b"+0rd:n:P:"
     let missing = false
     let p = if parse(c.words, 1, shorts, longs) is .Some(opts) { move opts } else {
         // Supply a final value only to identify an incomplete -n or --max-args.
@@ -35,12 +36,22 @@ pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         missing = true
         move opts
     }
-    // Check every -P before issuing diagnostics. Even a later -P1 must
-    // leave a request for parallel execution entirely to the original.
+    // Hand over unsupported values before any diagnostics, even if a later
+    // -P1 or -0 would override them.
     for h in p.hits {
-        if h.id != 'P' { continue }
-        let .Some(v) = h.value else { return false }
-        if (count_of(v) ?? 0) != 1 { return false }
+        if h.id == 'P' {
+            let .Some(v) = h.value else { return false }
+            if (count_of(v) ?? 0) != 1 { return false }
+        } else if h.id == 'd' {
+            // Only octal and hexadecimal escapes made of zero digits mean
+            // NUL here. A literal 0 selects the printable character.
+            let .Some(v) = h.value else { return false }
+            let d = v.view_of()
+            if d.len() < 2 || d[0] != '\\' { return false }
+            let first: u64 = if d[1] == 'x' { 2 } else { 1 }
+            if first == d.len() { return false }
+            for digit in d[first..] { if digit != '0' { return false } }
+        }
     }
     let null = false
     let skip = false
@@ -49,7 +60,7 @@ pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     for k in 0..p.hits.len() {
         let h = p.hits[k]
         match h.id {
-            '0' => null = true
+            '0' | 'd' => null = true
             'r' => skip = true
             'P' => {}
             'n' => {

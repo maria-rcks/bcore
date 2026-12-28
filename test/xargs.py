@@ -67,6 +67,14 @@ with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
     for data in (b"", b"\0", b"a\0\0b\0", b"\0x", b"one two\0b\nc\0'\"\\\0\xff", b"x" * 4095 + b"\0\0y"):
         for flags in (["-0"], ["-0rn1"], ["--null", "--max-args", "2"]):
             check(flags + printer, data)
+    # Escaped NUL is equivalent to -0. Empty items still count with -r.
+    for flags in (["-d", r"\0"], [r"-d\0"], [r"--delimiter=\0"], ["--delimiter", r"\000"],
+                  [r"-0d\00"], [r"-d\0", "-0"], [r"-rd\x00"], [r"--del=\x0"], [r"-d\0000", r"-d\x000"]):
+        check(flags + printer, b"")
+        check(flags + ["-r", "-n1"] + printer, b"")
+        check(flags + ["-rn2"] + printer, b"one two\0\0line\n'\"\\\0last", pipe=True)
+    check([r"-d\0", "-n"], b"unread\0")
+    check([r"-d\0", "-n1"] + printer + ["-d,"], b"x" * 4095 + b"\0\0y")
     for args in ([], ["-n1"], ["-n", "01"], ["-n+1"], ["-n1", "-n2"], ["--", "echo", "-n1"],
                  ["-r"], ["-n0"], ["-n", "-1"], ["--max-args=0"], ["-n", "bad"], ["-n", "1k"],
                  ["./plain"], ["./plain/file"], ["."], ["nosuchprogram"], ["no such"], [""], ["./script"],
@@ -106,7 +114,7 @@ with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
     # Print each batch before exiting with the status in its first item.
     child = ["/bin/sh", "-c", printer[2] + '; exit "$1"', "_"]
     for flags in (["-0rn2"], ["-r", "-0", "-n", "2"], ["--null", "--no-run-if-empty", "--max-args=2"],
-                  ["-0rP1", "-n2"], ["--max-procs=1", "-0rn2"]):
+                  ["-0rP1", "-n2"], ["--max-procs=1", "-0rn2"], [r"-rd\0", "-n2"]):
         for code, status in ((b"0", 0), (b"1", 123), (b"126", 123), (b"127", 123), (b"254", 123), (b"255", 124)):
             data = b"\0".join([b"0", b"two words", code, b"", b"0", b"last\nitem", b""])
             rc, out, err = check(flags + child, data, pipe=True)
@@ -128,6 +136,9 @@ with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
                      sep.join([b"x" * 65533, b"y" * 65533, b"z"])):
             check(flags + ["echo"], data)
     for args in (["-I{}", "echo", "arg={}"], ["-d,", "echo"], ["-L1", "echo"], ["-s50", "echo"],
+                 ["-d"], ["--delimiter"], ["--delimiter="], ["-d0"], [r"-d\n"], [r"-d\01"], [r"-d\08"],
+                 [r"--delimiter=\x01"], [r"-d\X00"], [r"-d\0junk"], ["-d,", "-0"], ["-0", "-d,"],
+                 [r"-d\0", "-d,"], ["-d,", r"--delimiter=\0"], ["-n0", "-d,"],
                  ["-P0", "echo"], ["-P", "2", "echo"], ["--max-procs=2", "echo"], ["-0rP2", "-P1", "echo"],
                  ["-P1", "-P0", "echo"], ["-n0", "-P2"], ["-P"], ["-P-1"], ["-P1k"], ["--max-procs="],
                  ["--max"], ["--max=1", "echo"], ["--max-lines"],

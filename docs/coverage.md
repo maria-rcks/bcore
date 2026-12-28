@@ -23,7 +23,7 @@
 | `nproc` | no usable kernel count or OpenMP setting |
 | `printenv` | only the general cases below |
 | [`which`](guide.md#finding-commands) | Only general restrictions such as an unsupported locale or a closed standard descriptor. Option errors are handled locally as in debianutils |
-| [`xargs`](guide.md#batching-arguments) | Options beyond `-0rn`, `-P 1`, their long forms and `--`, a missing process count or any value other than one, fixed arguments filling the 128 KiB buffer, insufficient stack or environment space, or failure to prepare child file actions |
+| [`xargs`](guide.md#batching-arguments) | Options beyond `-0rn`, `-P 1`, `-d '\0'`, their long forms and `--`, a missing process count or any value other than one, a missing delimiter or any delimiter outside the supported NUL escapes, fixed arguments filling the 128 KiB buffer, insufficient stack or environment space, or failure to prepare child file actions |
 | `env` `timeout` `nice` `sleep` `true` `false` | `env -S`, negative levels of `nice` |
 | `mkdir` `touch` `mktemp` `tee` `ln` `chmod` | most options besides `mkdir -p`, `touch -c`, `mktemp -d`, `tee -a` and `ln -sfn` |
 | [`chown`](guide.md#numeric-ownership-changes) | Names, ambiguous numeric IDs, options beyond `--`, directories, symlinks, special files or too few descriptors for all operands |
