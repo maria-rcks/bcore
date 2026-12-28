@@ -11,19 +11,19 @@ priv struct XargsBatch {
 
 pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if c.words.len() == 2 && std.bytes.eq(c.words[1], b"--help") && !original_there(c.tool) {
-        c.out.push_str("Usage: xargs [-0r] [-n COUNT] [COMMAND [ARG]...]\nAppend input words to COMMAND (default echo). Use -0 for NUL-separated items,\n-r to skip empty input and -n to limit items per invocation.\n")
+        c.out.push_str("Usage: xargs [-0r] [-n COUNT] [-P 1] [COMMAND [ARG]...]\nAppend input words to COMMAND (default echo). Use -0 for NUL-separated items,\n-r to skip empty input and -n to limit items per invocation.\n-P 1 or --max-procs=1 runs one command at a time (the default).\n")
         return true
     }
     let longs = [
         Long { name: "null", takes: .Nothing, id: '0' },
         Long { name: "no-run-if-empty", takes: .Nothing, id: 'r' },
         Long { name: "max-args", takes: .Value, id: 'n' },
+        Long { name: "max-procs", takes: .Value, id: 'P' },
         // These make --max ambiguous.
         Long { name: "max-lines", takes: .Value, id: 0 },
-        Long { name: "max-procs", takes: .Value, id: 0 },
         Long { name: "max-chars", takes: .Value, id: 0 },
     ]
-    let shorts: [u8] = b"+0rn:"
+    let shorts: [u8] = b"+0rn:P:"
     let missing = false
     let p = if parse(c.words, 1, shorts, longs) is .Some(opts) { move opts } else {
         // Supply a final value only to identify an incomplete -n or --max-args.
@@ -35,6 +35,13 @@ pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         missing = true
         move opts
     }
+    // Check every -P before issuing diagnostics. Even a later -P1 must
+    // leave a request for parallel execution entirely to the original.
+    for h in p.hits {
+        if h.id != 'P' { continue }
+        let .Some(v) = h.value else { return false }
+        if (count_of(v) ?? 0) != 1 { return false }
+    }
     let null = false
     let skip = false
     let limit = std.u64.MAX
@@ -44,6 +51,7 @@ pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         match h.id {
             '0' => null = true
             'r' => skip = true
+            'P' => {}
             'n' => {
                 if missing && k + 1 == p.hits.len() {
                     let long = std.bytes.starts_with(c.words[c.words.len() - 1], b"--")

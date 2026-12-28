@@ -18,7 +18,10 @@ def check(args, data=b"", *, path="/bin:/sbin", locale="C.UTF-8", pipe=False, di
         if native:
             executable = None
             # Trace the parent alone. Block replacement of xargs, allow spawning its children.
-            command = [trace, "-qq", "-o", str(log), "-e", "trace=execve,execveat", "-E", "LD_LIBRARY_PATH"]
+            events = "execve,execveat"
+            if handover:
+                events += ",read,readv,lseek,clone,clone3,fork,vfork"
+            command = [trace, "-qq", "-o", str(log), "-e", "trace=" + events, "-E", "LD_LIBRARY_PATH"]
             if not handover:
                 command += ["-e", "inject=execve:error=ENOENT:when=1+", "-e", "inject=execveat:error=ENOENT"]
             command += argv
@@ -38,6 +41,9 @@ def check(args, data=b"", *, path="/bin:/sbin", locale="C.UTF-8", pipe=False, di
     assert calls.count("execve(") == 1 + handover and "execveat(" not in calls, (args, calls)
     if handover:
         assert 'execve("/usr/bin/xargs"' in calls, calls
+        before = calls.split('execve("/usr/bin/xargs"', 1)[0]
+        assert not any(line.startswith(("read(0,", "readv(0,", "lseek(0,", "clone(", "clone3(", "fork(", "vfork("))
+                       for line in before.splitlines()), (args, before)
     assert results[0] == results[1], (args, data[:50], [(rc, len(out), out[:80], err, at) for rc, out, err, at in results])
     counts["handovers" if handover else "native"] += 1
     return results[1][:3]
@@ -77,6 +83,14 @@ with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
     # Option-looking words after the command belong to the child.
     check(["-0rn1"] + printer + ["-n"], b"one\0two\0")
     check(["--"] + printer + ["--max-args"], b"three\n")
+    check(["-P1", "-n1"] + printer + ["-P2"], b"one two")
+    for args in (["-P1", "echo"], ["-P1", "-n"], ["-P", "1", "-n0"], ["--max-procs=1", "nosuchprogram"],
+                 ["-P1", "-n1", "./plain"], ["-P1", "-n1"] + printer):
+        check(args, b"one,two\nthree\n")
+    for flags in (["-0rP1"], ["-P", "1", "-0r"], ["--max-procs=1", "-0r"], ["-0r", "--max-procs", "1"],
+                  ["-0r", "--max-p=1"], ["-0rP01"], ["-0rP+1"], ["-0rP", " 1"], ["-0rP1", "-P1"]):
+        for data in (b"", b"one two\0\0three\nfour\0last"):
+            check(flags + ["-n2"] + printer, data)
     check(["echo", "directory-test"], directory=True)
     check(["-0r", "echo", "directory-test"], directory=True)
     check([], b"hello", path=".")
@@ -88,9 +102,11 @@ with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
           b"one\ntwo\n" + b"z" * 8192 + b"\n", pipe=True)
     for action in ("exit 1", "exit 123", "exit 126", "exit 127", "exit 254", "exit 255", "kill -TERM $$"):
         check(["-n1", "/bin/sh", "-c", 'echo "$1"; if [ "$1" = b ]; then ' + action + '; fi', "_"], b"a b c d\n")
+    check(["-P1", "-n1", "/bin/sh", "-c", 'echo "$1"; kill -TERM $$', "_"], b"first next\n")
     # Print each batch before exiting with the status in its first item.
     child = ["/bin/sh", "-c", printer[2] + '; exit "$1"', "_"]
-    for flags in (["-0rn2"], ["-r", "-0", "-n", "2"], ["--null", "--no-run-if-empty", "--max-args=2"]):
+    for flags in (["-0rn2"], ["-r", "-0", "-n", "2"], ["--null", "--no-run-if-empty", "--max-args=2"],
+                  ["-0rP1", "-n2"], ["--max-procs=1", "-0rn2"]):
         for code, status in ((b"0", 0), (b"1", 123), (b"126", 123), (b"127", 123), (b"254", 123), (b"255", 124)):
             data = b"\0".join([b"0", b"two words", code, b"", b"0", b"last\nitem", b""])
             rc, out, err = check(flags + child, data, pipe=True)
@@ -101,7 +117,8 @@ with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
     # Compare the seekable input position as well as argv and diagnostics.
     # An earlier child or the one still running can determine the final status.
     for flags, sep, bad in [(["-rn2"], b" ", b"'bad\nunread\n"),
-                            (["-0rn2"], b"\0", b"x" * 131072 + b"\0unread\0")]:
+                            (["-0rn2"], b"\0", b"x" * 131072 + b"\0unread\0"),
+                            (["-P", "1", "-rn2"], b" ", b"'bad\nunread\n")]:
         for prefix in ([b"0"], [b"1"], [b"1", b"0"], [b"0", b"254"], [b"255"], [b"1", b"255"]):
             data = b"".join(code + sep + b"item" + sep for code in prefix)
             check(flags + child, data + bad)
@@ -111,7 +128,9 @@ with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
                      sep.join([b"x" * 65533, b"y" * 65533, b"z"])):
             check(flags + ["echo"], data)
     for args in (["-I{}", "echo", "arg={}"], ["-d,", "echo"], ["-L1", "echo"], ["-s50", "echo"],
-                 ["-P1", "echo"], ["-P1", "-n"], ["--max"], ["--max=1", "echo"], ["--max-lines"],
+                 ["-P0", "echo"], ["-P", "2", "echo"], ["--max-procs=2", "echo"], ["-0rP2", "-P1", "echo"],
+                 ["-P1", "-P0", "echo"], ["-n0", "-P2"], ["-P"], ["-P-1"], ["-P1k"], ["--max-procs="],
+                 ["--max"], ["--max=1", "echo"], ["--max-lines"],
                  ["--max-procs"], ["--max-chars"], ["--unknown", "-0rn"], ["--help"]):
         check(args, b"one,two\nthree\n", handover=True)
 print(dict(counts))
