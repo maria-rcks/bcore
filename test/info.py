@@ -149,6 +149,21 @@ def relative_paths(cwd):
         for bad in ("src/file", "alias", "missing/../src", "loop"):
             check("realpath", ["-eL", option, bad, "src"], cwd, handover=True)
     check("realpath", ["-eLz"] + ["src/link"] * 2000 + ["missing/.."], cwd, handover=True)
+    # An absent leaf is valid by default. A failed parent affects only its own operand.
+    for flags in (["-q"], ["--quiet", "--physical", "--zero"], ["-qL"], ["-qs"]):
+        batch = ["src/file", "src/file/child", "alias", "missing"]
+        for option in ("--relative-to=.", "--relative-base=src"):
+            check("realpath", [*flags, option, *batch], cwd)
+            check("realpath", [*flags, option, "src/new", "missing/"], cwd)
+            for bad in ("loop", ""):
+                check("realpath", [*flags, option, *batch, bad], cwd, handover=True)
+        check("realpath", [*flags, "--relative-to=src/file/sub", *batch], cwd, handover=True)
+    for flags in (["-q"], ["-qLz"]):
+        check("realpath", [*flags, "--relative-to=.", "src/link/..", "missing/dir", "src/new", "out"], cwd)
+        check("realpath", [*flags, "--relative-base=src", "missing/../src", "src/new"], cwd)
+        check("realpath", [*flags, "--relative-to=missing/dir", "src"], cwd, handover=True)
+    check("realpath", ["-qs", "--relative-to=.", "src", "missing/dir"], cwd, handover=True)
+    check("realpath", ["-qz", "--relative-to=.", "missing/dir"] + ["x" * 200] * 400 + ["loop"], cwd, handover=True)
     # Quiet -e keeps successful names in order and reports skipped operands through status 1.
     for flags, lexical_only in ((["-qLe"], False), (["-qse"], True), (["--quiet", "--logical", "-ez"], False),
                                 (["--quiet", "--no-symlinks", "--canonicalize-existing", "--zero"], True)):

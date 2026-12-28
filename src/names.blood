@@ -181,12 +181,12 @@ priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option
     let inside = from.len() > 0 && names_inside(boundary, from)
     let path = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.new()
-    // Quiet -e can skip failed operands. Reference paths must always resolve.
-    let quiet_existing = !r.loud && (must == .All || must == .LexicalAll || must == .LogicalAll)
+    // With plain -s, GNU can still print a path with a missing parent.
+    let skip_missing = must != .LexicalParents
     let skipped = false
     for name in names {
         let code = names_resolve(name, must, here, mut path, mut buf)
-        if quiet_existing && name.len() > 0 && (code == ENOENT || code == ENOTDIR) {
+        if !r.loud && name.len() > 0 && (code == ENOTDIR || (code == ENOENT && skip_missing)) {
             skipped = true
             continue
         }
