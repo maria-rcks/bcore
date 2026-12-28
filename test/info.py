@@ -125,7 +125,19 @@ def relative_paths(cwd):
                            "--relative-to", start, *mixed, *generated], cwd, no_links=True)
     check("realpath", ["-ms", "--relative-base=src", "src", "out"], cwd, no_links=True)
     check("realpath", ["-ms", "--relative-to=.", "out"], cwd, no_links=True)
-    for args in (["-msL", "src/link/.."], ["-ms"],
+    # -mL cancels .. in operands before following links, but not in a link's own target.
+    (cwd / "nested").symlink_to("src/link/..")
+    logical = ["src/link/..", "src/link/new", "project/link/../file", "nested", "nested/..",
+               "missing/dir", "missing/../project/link/new", str(cwd) + "/src/link/../new", *generated]
+    for flags in (["-mL"], ["-Lm"], ["-msL"], ["-emPL"], ["--logical", "--canonicalize-missing", "--zero"]):
+        check("realpath", [*flags, *logical], cwd)
+        check("realpath", [*flags, "--relative-to=.", *logical], cwd)
+        check("realpath", [*flags, "-z", "--relative-base=src", "--relative-to=src/link/..", *logical], cwd)
+    check("realpath", ["-mL", "--relative-base=build", "--relative-to=out", *logical], cwd)
+    check("realpath", ["-mLP", *logical], cwd)
+    check("realpath", ["-mLs", *logical], cwd, no_links=True)
+    for args in (["-Lme", "src"], ["-mL"], ["-mL", "--relative-to=", "src"], ["-mL", "src", "x" * 4096],
+                 ["-mLz"] + ["x" * 200] * 400 + [""], ["-ms"],
                  ["-ms", "--relative-base=", "src"], ["-ms", "--relative-to=", "src"],
                  ["-msz", "--relative-to=."] + ["x" * 200] * 400 + ["x" * 4096],
                  ["-ms", "--relative-base=src", "src", ""], ["-ms", "src", "", "out"],
@@ -144,7 +156,7 @@ def relative_paths(cwd):
         check("realpath", [*flags, "--relative-to=.", "src/link/..", "alias"], cwd, handover=True)
     check("realpath", ["-LP", "--relative-to=.", "src", "loop"], cwd, handover=True)
     check("realpath", ["-sP", "--relative-base=src", "src", "missing/dir"], cwd, handover=True)
-    for args in (["-mL", "missing/dir"], ["-me", "missing/dir"],
+    for args in (["-me", "missing/dir"],
                  ["-m", "--relative-base=", "out"], ["-m", "build/app", ""],
                  ["-mz", "x" * 4100], ["-m"] + ["x" * 200] * 400 + [""]):
         check("realpath", ["--relative-to=.", *args], cwd, handover=True)
