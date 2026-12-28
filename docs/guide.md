@@ -95,7 +95,7 @@ Widths up to 256 and left alignment with `-` work except on `%N` and times. Nume
 
 ## Comparing files
 
-`cmp FILE1 FILE2` compares bytes and reports the first difference with its byte and line numbers. When one input ends first, the diagnostic goes to standard error. Use `-` for standard input or omit the second file. Add `-b` to show the two differing bytes or `-n LIMIT` to compare at most that many bytes.
+`cmp FILE1 FILE2` compares bytes and reports the first difference with its byte and line numbers. When one input ends first, the diagnostic goes to standard error. Use `-` for standard input or omit the second file. Add `-b` to show the two differing bytes or `-n LIMIT` to compare at most that many bytes. A leading zero selects octal, so `-n 010` compares at most eight bytes. If you give several limits, the smallest applies.
 
 `cmp -s sample.txt sample_copy.txt` returns 0 for equal files, 1 for different files and 2 for trouble. `-s`, `--quiet` and `--silent` suppress difference reports and file opening errors. Read errors still produce a message. Check the exit status to distinguish missing files from different contents.
 

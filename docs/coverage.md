@@ -5,7 +5,7 @@
 | `cat` `head` `tail` `nl` | `tail -f`, `nl -bpREGEX` |
 | `cut` `wc` `uniq` `tr` | `wc -L`, `uniq -w` in UTF-8, some sets of `tr` such as `[=x=]` |
 | `sort` | `-o`, `-g`, `-R`; `-m` on 64 MB or more, and `-f`, `-d` or `-i` on 128 MB or more; whatever would take more than 500 MB of memory, or more than three quarters of what the system, the process or its container has left. If the container's limit is the tightest, the original gets a `-S` that fits, because it doesn't look at that one itself. Of a pipe it then gets what was read already as a file, and after it the pipe with the rest. Where the system refuses memory in the middle, it goes to the original as well |
-| [`cmp`](guide.md#comparing-files) | `-l`, `-i`, skip operands, limits outside 0 to 2⁶³−1 or written with leading zeros, signs or suffixes, unrecognized options, unknown message locales or unusual input block sizes (over 1 MiB or neither divides the other) |
+| [`cmp`](guide.md#comparing-files) | `-l`, `-i`, skip operands, limits outside 0 to 2⁶³−1, invalid octal digits, signs, suffixes or prefixes other than a leading zero, unrecognized options, unknown message locales or unusual input block sizes (over 1 MiB or neither divides the other) |
 | `cksum` | Options other than `-z` and `--zero` |
 | `od` | Multiple format specs, `-t f` (floats), `z` suffix, `-S` (`--strings`), `--traditional` or offset operands, `-w` not a multiple of the unit size or over 4096 |
 | `rmdir` | Options other than `--ignore-fail-on-non-empty` |

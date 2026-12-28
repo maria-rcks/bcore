@@ -24,9 +24,9 @@ pub fn cmp_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             'b' => opt.bytes = true
             'n' => {
                 let .Some(v) = h.value else { return false }
-                // Keep suffixes, octal and hexadecimal limits with the original.
-                if v.len() > 1 && v.byte(0) == '0' { return false }
-                let .Some(n) = od_parse_dec(v) else { return false }
+                // A leading zero selects octal. Leave signs, other prefixes and suffixes to the original.
+                for b in v.view_of() { if b < '0' || b > '9' { return false } }
+                let .Some(n) = od_parse_bytes(v) else { return false }
                 if n > 0x7fff_ffff_ffff_ffff { return false }
                 if n < opt.limit { opt.limit = n }
             }

@@ -16,7 +16,8 @@ def check(args, data=b"", locale="C.UTF-8", source=None, start=0, sink=None, fal
         executable = "/usr/bin/cmp"
         if native:
             executable = None
-            command = [trace, "-qq", "-o", str(log), "-e", "trace=execve", "-E", "LD_LIBRARY_PATH"]
+            command = [trace, "-qq", "-o", str(log), "-e", "trace=execve,execveat,read,write,writev",
+                       "-E", "LD_LIBRARY_PATH"]
             if not fallback:
                 command += ["-e", "inject=execve:error=ENOENT:when=1+"]
             command += argv
@@ -27,8 +28,11 @@ def check(args, data=b"", locale="C.UTF-8", source=None, start=0, sink=None, fal
                                stdin=file if source else None, input=None if source else data,
                                stdout=sink or subprocess.PIPE, stderr=subprocess.PIPE)
             results.append((p.returncode, p.stdout, p.stderr, file.tell()))
-    calls = log.read_text(errors="replace").count("execve(")
-    assert calls == (2 if fallback else 1), (args, log.read_text())
+    calls = log.read_text(errors="replace")
+    assert calls.count("execve(") == (2 if fallback else 1) and "execveat(" not in calls, (args, calls)
+    if fallback:
+        before, found, _ = calls.partition('execve("/usr/bin/cmp"')
+        assert found and "read(0," not in before and "write(" not in before and "writev(" not in before, (args, calls)
     assert results[0] == results[1], (args, locale, source, start, results)
     counts["handover" if fallback else "native"] += 1
 
@@ -79,6 +83,21 @@ with tempfile.TemporaryDirectory(prefix="bt-cmp-") as temp:
                  ["-", "dir"], ["dir", "-"], ["-s", "empty"], ["-n", "4097", "right"]):
         for start in (0, 7):
             check(args, source="left", start=start)
+    # Byte nine differs. A leading zero selects octal and the smallest repeated limit wins.
+    for flags in (["-n", "010"], ["-bn011"], ["--bytes=00010"], ["-sn010"], ["-n011", "-n010"],
+                  ["-n9", "--bytes=010"], ["-n010", "-n9"], ["-n010", "-n7"]):
+        check([*flags, "longer"], b"hello\nmoXe")
+    # Compare the stdin position too, including zero, block boundaries and the largest signed limit.
+    for limit in ("00", "0" * 40 + "10", "07777", "010000", "010001", "0" + "7" * 21):
+        check(["-n", limit, "right"], source="left")
+        check(["--bytes=" + limit, "-", "right"], source="left", start=7)
+    for flags in (["-n010", "-n9"], ["-n9", "-n010"], ["-n010", "-n7"]):
+        check([*flags, "right"], source="left")
+    # Even a zero limit cannot hide a later invalid or unsupported value.
+    for limit in ("", "08", "009", "010K", "010b", "0x10", "0b10", "+010", "-010", " 010",
+                  "01" + "0" * 21, "0" + "7" * 22):
+        check(["-n", limit, "right"], source="left", start=7, fallback=True)
+        check(["-n00", "--bytes=" + limit, "right"], source="left", fallback=True)
     for device in ("/dev/null", "/dev/full"):
         with open(device, "wb") as sink:
             check(["prefix", "sample.txt"], sink=sink)
