@@ -119,6 +119,7 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "relative-base", takes: .Value, id: 'b' }, Long { name: "zero", takes: .Nothing, id: 'z' }]
     let .Some(p) = parse(c.words, 1, b"emLPqsz", longs) else { return false }
     let must: Must = .Parents
+    let physical = true
     let relative: Option<std.bytes.Bytes> = .None
     let base: Option<std.bytes.Bytes> = .None
     let r = NameRun { end: .Some('\n'), loud: true }
@@ -126,7 +127,7 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         match h.id {
             'e' => { must = .All }
             'm' => { must = .Nothing }
-            'P' => {}
+            'P' | 'L' | 's' => physical = h.id == 'P'
             'q' => { r.loud = false }
             'r' | 'b' => {
                 let .Some(v) = h.value else { return false }
@@ -136,7 +137,7 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             _ => return false
         }
     }
-    if p.rest.len() == 0 { return false }
+    if !physical || p.rest.len() == 0 { return false }
     if relative is .Some(_) || base is .Some(_) {
         return names_relative_all(mut c, p.rest, relative, base, must, r.end ?? '\n')
     }

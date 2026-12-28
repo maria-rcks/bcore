@@ -73,6 +73,17 @@ def relative_paths(cwd):
         check("realpath", ["-mPz", "--relative-base=build", "--relative-to", start, *generated], cwd)
         check("realpath", ["--canonicalize-missing", "--relative-base", start, *generated], cwd)
     check("realpath", ["-em", "--relative-to=build/obj", "--relative-base=out/..", *generated], cwd)
+    # A final -P restores physical resolution, even after -L or -s.
+    for flags in (["-LP"], ["-sP"], ["--logical", "--physical"], ["--strip", "-P"],
+                  ["--no-symlinks", "-LP"], ["-PLsP"]):
+        check("realpath", [*flags, "src/link/..", "project", "alias"], cwd)
+        check("realpath", [*flags, "-ez", "--relative-to=src/link", *mixed], cwd)
+        check("realpath", [*flags, "-mz", "--relative-base=build", "--relative-to=out", *generated], cwd)
+    check("realpath", ["-L", "src/link/..", "--physical"], cwd)
+    for flags in (["-PL"], ["-Ps"], ["-LPs"], ["-sPL"], ["--physical", "--no-symlinks"]):
+        check("realpath", [*flags, "--relative-to=.", "src/link/..", "alias"], cwd, handover=True)
+    check("realpath", ["-LP", "--relative-to=.", "src", "loop"], cwd, handover=True)
+    check("realpath", ["-sP", "--relative-base=src", "src", "missing/dir"], cwd, handover=True)
     for args in (["-mL", "missing/dir"], ["-ms", "out"], ["-me", "missing/dir"],
                  ["-m", "--relative-base=", "out"], ["-m", "build/app", ""],
                  ["-mz", "x" * 4100], ["-m"] + ["x" * 200] * 400 + [""]):
