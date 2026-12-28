@@ -73,6 +73,42 @@ def no_room(name, args, data, d, status):
     want = (status, b"", f"{args[0]}: cannot keep the input: File too large\n".encode())
     return ([f"want {want}\n  got  {r}"] if r != want else []) + (["the original ran on a part of the input"] if handed else []) + ([f"left behind: {seen}"] if seen else [])
 
+# Another reader inherits the same stdin after base64 exits.
+
+def decode_stdin(name, args, data, d, pipe):
+    results = []
+    for path in (original("base64"), OURS):
+        if pipe:
+            r, w = os.pipe()
+            source = os.fdopen(r, "rb", buffering=0)
+            with os.fdopen(w, "wb") as writer:
+                if fcntl.fcntl(w, fcntl.F_GETPIPE_SZ) < len(data):
+                    fcntl.fcntl(w, fcntl.F_SETPIPE_SZ, len(data))
+                writer.write(data)
+        else:
+            source = tempfile.TemporaryFile(dir=d, buffering=0)
+            source.write(b"skip" + data)
+            source.seek(4)
+        with source:
+            p = subprocess.run(args, executable=path, stdin=source, capture_output=True, env=ENV, timeout=5)
+            results.append((p.returncode, p.stdout, p.stderr, source.read()))
+    if results[0] == results[1]: return []
+    return [f"{who} status {rc}, stdout {short(out)}, stderr {err}, left {short(rest)}"
+            for who, (rc, out, err, rest) in zip(("gnu", "ours"), results)]
+
+def decode_cases():
+    for mode, data in [("-d", b"QUJD!AAA" + b"TWFu" * 3000),
+                       ("-d", b"TWFu" * 1024 + b"!AAA" + b"TWFu" * 2000),
+                       ("-d", b"\n" + b"A" * 4094 + b"!" + b"TWFu" * 2000),
+                       ("-di", b"=AAA" + b"TWFu" * 3000),
+                       ("-di", b"!!=AAA" + b"TWFu" * 3000),
+                       ("-di", b"TWFu" * 1024 + b"=A !AA" + b"TWFu" * 2000),
+                       ("-d", b"TWFu\n" * 2000 + b"QQ==\n"),
+                       ("-di", b"T!W F\tu" * 1500 + b"QQ==\n")]:
+        for pipe in (False, True):
+            kind = "pipe" if pipe else "file"
+            yield f"base64 {mode}, {kind}, {len(data)} bytes", decode_stdin, (["base64", mode], data), {"pipe": pipe}
+
 # Long lines.
 
 def packets(path, args, data, seed):
@@ -138,6 +174,7 @@ def filling(name, args, d, limit):
     return [f"gnu  {res[0]}\n  ours {res[1]}"] if res[0] != res[1] else []
 
 def cases():
+    yield from decode_cases()
     big, huge = text(1, 130 << 20), text(2, 250 << 20); many = SUM * 5000; r = random.Random(3)
     yield "sort -f, 130 MB from a pipe", give_back, (["sort", "-f"], big), {}
     yield "sort -k2, 250 MB from a pipe", give_back, (["sort", "-k2"], huge), {}

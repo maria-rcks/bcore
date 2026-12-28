@@ -91,8 +91,9 @@ priv fn base64_lay(text: [u8], wrap: u64, mut col: u64, mut out: [u8]) -> u64 {
 /// Decodes `fd`. Line ends are dropped first, and with `lax` everything else that isn't base64, so that the
 /// rest falls into groups of four. `have` counts the characters waiting in `text`, `full` the bytes of a read begun.
 priv fn base64_back(mut c: Ctx, fd: i32, most: u64, plain: bool, lax: bool) needs { Sys, std.os.Libc } fails { std.os.Errno } {
-    // From a pipe the original takes 4096 bytes at a time, which shows in what a failed run leaves there.
-    let step = if plain { most } else { 4096 }
+    // A second reader of stdin can see how far the decoder read before an
+    // error. Match GNU's 4096-byte blocks there, even for a regular file.
+    let step = if plain && fd != 0 { most } else { 4096 }
     let raw = std.bytes.Bytes.with_capacity(step)
     let size = step * (if lax { 2 } else { 1 }) + 40
     let text = std.bytes.Bytes.zeroed(size)
@@ -102,6 +103,7 @@ priv fn base64_back(mut c: Ctx, fd: i32, most: u64, plain: bool, lax: bool) need
     let total: u64 = 0
     let line_end = false
     loop {
+        let pending = have
         let got = fill(mut raw, fd, step - full)?
         if got > 0 {
             full = (full + got) % step
@@ -122,7 +124,25 @@ priv fn base64_back(mut c: Ctx, fd: i32, most: u64, plain: bool, lax: bool) need
             std.Malformed { .. } => base64_groups(text.view_range(0, whole), mut data.slice_mut(0, size), mut good)
         }
         if n > 0 { c.put(data.view_range(0, n)) }
-        if !good { c.complain("invalid input", 0); return }
+        if !good {
+            // With -i, GNU fills a block with 4096 useful characters and
+            // returns any read-ahead to a seekable input. Locate that boundary
+            // only on failure, keeping bulk reads even for runs of garbage.
+            if fd == 0 && plain && lax && have >= step {
+                let needed = step - pending
+                for i in 0..got {
+                    let b = raw.byte(i)
+                    if b != '=' && base64_digit(b) >= 64 { continue }
+                    needed -= 1
+                    if needed == 0 {
+                        if i + 1 < got { let _ = seek(fd, (i + 1).to_i64() - got.to_i64(), 1) }
+                        break
+                    }
+                }
+            }
+            c.complain("invalid input", 0)
+            return
+        }
         have -= whole
         if have > 0 { text.copy_within(0, whole, have) }
         if got == 0 { break }

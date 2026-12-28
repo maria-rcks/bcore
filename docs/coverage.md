@@ -35,8 +35,6 @@ Command line errors, `--help` and `--version` generally go to the original. When
 
 ## Known differences
 
-After bad input, `base64 -d` has read further ahead in standard input than the original. The error and the status are the same.
-
 When standard input is a pipe that doesn't block, and it pauses, `tail` and `shasum` report an error. The originals take the pause for the end, and `shasum` then prints the checksum of only a part without a word.
 
 The originals write whole pieces of 4096 bytes, bcore also other lengths. Nobody sees that in an ordinary pipe, nor in one that keeps packets apart from the start. But if another program turns a pipe into one of those (`O_DIRECT`) in the middle of the output, less than one packet can get lost.

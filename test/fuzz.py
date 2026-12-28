@@ -195,8 +195,6 @@ def work(a):
             for _ in range(40):
                 t = r.choice(tools); args = GEN[t](r); t = {"handover": "printf"}.get(t, t); inp = data["sums"] if t.startswith("sha") and r.random() < .7 else data["f2"][:1 << 20]; env = r.choice(LOCALES); mode = r.choice(["file", "pipe"]); inp = data["f2"][:1 << 20]
                 full = r.random() < .06 and t not in ("nice", "timeout"); as_ = r.choice([t, t, "/usr/bin/" + t, "./x/" + t]); g = one(original(orig, t), as_, args, d, inp, mode, env, full); o = one(ours, as_, args, d, inp, mode, env, full); n[t] += 1
-                # After bad input the original's stdio seeks a file back to wherever its buffer began.
-                if t == "base64" and mode == "file" and g[0] == o[0] == 1: g, o = g[:3], o[:3]
                 # How far `sort -c` or a failed read got into a file is nobody's business.
                 if t == "sort" or full: g, o = g[:3], o[:3]
                 # Whether a foreign locale is installed decides how later messages spell a name past ASCII.
