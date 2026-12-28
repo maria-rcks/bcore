@@ -72,7 +72,7 @@ priv fn names_last(d: [u8]) -> [u8] {
 
 /// All, Parents and Nothing follow links. The lexical modes keep links in the path text.
 @derive(Copy, Eq)
-priv enum Must { All, Parents, Nothing, Lexical, LexicalParents }
+priv enum Must { All, Parents, Nothing, Lexical, LexicalParents, LexicalAll }
 
 pub fn readlink(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs: Vec<Long> = [
@@ -139,12 +139,11 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     if mode == 'L' || p.rest.len() == 0 { return false }
     if mode == 's' {
-        if must == .All { return false }
         // Let the original diagnose empty names before any earlier result is printed.
         for name in p.rest { if name.len() == 0 { return false } }
-        must = if must == .Parents { .LexicalParents } else { .Lexical }
+        must = match must { .All => .LexicalAll, .Parents => .LexicalParents, _ => .Lexical }
     }
-    if must == .LexicalParents || relative is .Some(_) || base is .Some(_) {
+    if must == .LexicalParents || must == .LexicalAll || relative is .Some(_) || base is .Some(_) {
         return names_buffered(mut c, p.rest, relative, base, must, r.end ?? '\n')
     }
     names_resolve_all(mut c, p.rest, must, mut r, false)
@@ -153,7 +152,7 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
 /// Only -e requires the reference path to be an existing directory.
 priv fn names_reference(name: [u8], must: Must, here: [u8], mut path: std.bytes.Bytes, mut buf: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
     if names_resolve(name, must, here, mut path, mut buf) != 0 { return false }
-    if must != .All { return true }
+    if must != .All && must != .LexicalAll { return true }
     let .Some(info) = path_info(path) else { return false }
     info.mode >> 12 == 4
 }
@@ -318,14 +317,14 @@ priv fn names_resolve(name: [u8], must: Must, here: [u8], mut path: std.bytes.By
         path.push_byte('/')
         path.push_bytes(rest.view_range(at, e))
         if must == .Lexical { at = e; continue() }
-        if must == .LexicalParents {
+        if must == .LexicalParents || must == .LexicalAll {
             // Check directories before .. can remove them, without replacing the link text.
             let end = path.len()
             if e < rest.len() { path.push_byte('/') }
             path.push_byte(0)
             let code: i32 = try { let _ = Sys.sys_access_at(std.os.AT_FDCWD, path.view_of(), 0, AS_WORKING)?; 0 } catch { std.os.Errno { code } => code }
             path.truncate(end)
-            if code != 0 && (code != ENOENT || names_skip(rest, e) < rest.len()) { return code }
+            if code != 0 && (must == .LexicalAll || code != ENOENT || names_skip(rest, e) < rest.len()) { return code }
             at = e
             continue()
         }

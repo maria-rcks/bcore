@@ -44,6 +44,8 @@ Use `-m` (`--canonicalize-missing`) for paths that a build will create. For exam
 
 Use `realpath -s` (`--no-symlinks` or `--strip`) to keep symbolic links in the path. If `src/link` points to a directory, `realpath -s src/link/../new` prints the absolute path to `src/new`, even if `new` does not exist. A trailing slash on an existing regular file is an error. If a parent is missing or a check fails, bcore passes the whole command to the original before printing anything.
 
+Use `realpath -se` to require every component to exist while keeping link names. A final link must have an existing target. With `--relative-to` or `--relative-base`, each reference must point to a directory. For example, `realpath -se --relative-to=src src/link` prints `link` if its target exists.
+
 Use `realpath -ms` (`--canonicalize-missing --no-symlinks`) to simplify paths without following links. For example, `realpath -ms src/link/../file` prints the absolute path to `src/file` even if `src/link` points outside `src`. The same rule applies to both reference paths, so `realpath -ms --relative-base=src --relative-to=src/link src/file` prints `../file`.
 
 ## File system space

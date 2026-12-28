@@ -92,6 +92,21 @@ def relative_paths(cwd):
     check("realpath", ["-s", "--relative-base=src", "src", "missing/.."], cwd, handover=True)
     check("realpath", ["-sem", "missing/dir", "src/file/.."], cwd, no_links=True)
     check("realpath", ["-sme", "src", "src/new"], cwd, handover=True)
+    # -se keeps the link name but requires its target to exist.
+    existing = mixed + ["src/", "src/link///", "src/link/../file", "project/link/.."]
+    for flags in (["-se"], ["-esz"], ["-mse"], ["--strip", "-e"],
+                  ["--no-symlinks", "--canonicalize-existing", "--zero"]):
+        check("realpath", [*flags, *existing], cwd, no_links=True)
+        check("realpath", [*flags, "--relative-to=src/link", *existing], cwd, no_links=True)
+        check("realpath", [*flags, "--relative-base=project", *existing], cwd, no_links=True)
+        check("realpath", [*flags, "--relative-base=src", "--relative-to=src/link", *existing], cwd, no_links=True)
+    check("realpath", ["-sez", "--relative-base=src", "--relative-to=src-old", *existing], cwd, no_links=True)
+    for bad in ("out", "out/", "loop", "missing", "missing/..", "src/file/", "alias/", ""):
+        check("realpath", ["-se", "src", bad, "alias"], cwd, handover=True)
+    for option in ("--relative-to", "--relative-base"):
+        for bad in ("out", "alias", "src/file", "missing"):
+            check("realpath", ["-se", option, bad, "src"], cwd, handover=True)
+    check("realpath", ["-sez"] + ["src/link"] * 2000 + ["out"], cwd, handover=True)
     # -ms removes dot components without following even an existing link.
     lexical = ["src/link/..", "project/lib", "out", "loop/child", "src/link/..",
                str(cwd) + "//src/link/../file", "///", "/../../a/..", "../a//b/./../", "..."]
@@ -110,7 +125,7 @@ def relative_paths(cwd):
                            "--relative-to", start, *mixed, *generated], cwd, no_links=True)
     check("realpath", ["-ms", "--relative-base=src", "src", "out"], cwd, no_links=True)
     check("realpath", ["-ms", "--relative-to=.", "out"], cwd, no_links=True)
-    for args in (["-se", "src"], ["-mse", "src"], ["-msL", "src/link/.."], ["-ms"],
+    for args in (["-msL", "src/link/.."], ["-ms"],
                  ["-ms", "--relative-base=", "src"], ["-ms", "--relative-to=", "src"],
                  ["-msz", "--relative-to=."] + ["x" * 200] * 400 + ["x" * 4096],
                  ["-ms", "--relative-base=src", "src", ""], ["-ms", "src", "", "out"],
