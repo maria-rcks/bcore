@@ -119,6 +119,7 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "relative-base", takes: .Value, id: 'b' }, Long { name: "zero", takes: .Nothing, id: 'z' }]
     let .Some(p) = parse(c.words, 1, b"emLPqsz", longs) else { return false }
     let must: Must = .Parents
+    let relative: Option<std.bytes.Bytes> = .None
     let r = NameRun { end: .Some('\n'), loud: true }
     for h in p.hits {
         match h.id {
@@ -126,12 +127,64 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             'm' => { must = .Nothing }
             'P' => {}
             'q' => { r.loud = false }
+            'r' => {
+                let .Some(v) = h.value else { return false }
+                relative = .Some(v.clone())
+            }
             'z' => { r.end = .Some(0) }
             _ => return false
         }
     }
     if p.rest.len() == 0 { return false }
+    if relative is .Some(base) { return names_relative_all(mut c, p.rest, base, must, r.end ?? '\n') }
     names_resolve_all(mut c, p.rest, must, mut r, false)
+}
+
+/// Leave the entire invocation to the original if any path needs a diagnostic.
+priv fn names_relative_all(mut c: Ctx, names: Vec<std.bytes.Bytes>, base: [u8], must: Must, end: u8) -> bool needs { Sys, std.os.Libc } {
+    if must == .Nothing { return false }
+    let .Some(here) = names_cwd() else { return false }
+    if here.len() == 1 { here.clear() }
+    let buf = std.bytes.Bytes.zeroed(256)
+    let from = std.bytes.Bytes.new()
+    if names_resolve(base, must, here, mut from, mut buf) != 0 { return false }
+    if must == .All {
+        let .Some(info) = path_info(from) else { return false }
+        if info.mode >> 12 != 4 { return false }
+    }
+    let path = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    for name in names {
+        if names_resolve(name, must, here, mut path, mut buf) != 0 { return false }
+        let start = out.len()
+        names_relative(mut out, from, path)
+        if out.len() - start >= 4096 { return false }
+        out.push_byte(end)
+        if out.len() > 16 * 1024 * 1024 { return false }
+    }
+    c.put(out)
+    true
+}
+
+/// Both paths are absolute and canonical. Only whole components can be
+/// shared: /src and /src-old are siblings.
+priv fn names_relative(mut out: std.bytes.Bytes, from: [u8], path: [u8]) {
+    let at: u64 = 1
+    while at < from.len() && at < path.len() {
+        let a = std.bytes.find_byte(from, at, from.len(), '/')
+        let b = std.bytes.find_byte(path, at, path.len(), '/')
+        if !std.bytes.eq(from[at..a], path[at..b]) { break }
+        at = a + 1
+    }
+    let start = out.len()
+    let part = at
+    while part < from.len() {
+        out.push_str("../")
+        part = std.bytes.find_byte(from, part, from.len(), '/') + 1
+    }
+    if at < path.len() { out.push_bytes(path[at..]) }
+    else if out.len() == start { out.push_byte('.') }
+    else { out.truncate(out.len() - 1) }
 }
 
 /// `end` follows each name; `loud` says whether failures are reported, and `said` whether one was.

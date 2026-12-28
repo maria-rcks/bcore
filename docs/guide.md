@@ -32,6 +32,12 @@ Leave the programs in `/usr/bin` where they are, because bcore needs them. Where
 
 If your coreutils isn't 9.7, a few answers can differ between what bcore does itself and what it hands over. On a processor without AVX2 the original does everything.
 
+## Relative paths
+
+`realpath --relative-to=src src tests/file` prints `.` and `../tests/file` when `src` and `tests` are sibling directories. The default physical mode (`-P`) follows symbolic links in both the base and the operands before comparing path components. Use `-z` to separate names with NUL bytes.
+
+By default, the final component may be missing. With `-e`, the base must be an existing directory and each operand must exist. If any path fails to resolve, bcore passes the whole command to the original before printing anything.
+
 ## File system space
 
 `df` lists mounted file systems in KiB. Use `df -h` for human-readable sizes. Separate tmpfs devices get separate rows even if their labels match. When several paths share the same device, source and file system type, the shortest path represents the device. Ties go to the first path in mount order. The list skips virtual control file systems and mounts with no capacity.

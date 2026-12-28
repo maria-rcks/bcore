@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check external pwd, uname and id with GNU 9.7, local accounts and strace."""
+"""Check external pwd, realpath, readlink, uname and id with GNU 9.7 and strace."""
 import collections, os, pwd, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -7,20 +7,50 @@ binary = Path(sys.argv[1]).resolve()
 trace = shutil.which("strace")
 counts = collections.Counter()
 
-def check(tool, args, cwd, extra=None, locale="C.UTF-8", full=False):
+def check(tool, args, cwd, extra=None, locale="C.UTF-8", full=False, handover=False):
     # Use the same argv[0] for both. Even the path in an option error must match.
     argv = [str(root / tool), *args]
     env = {"LC_ALL": locale, "PATH": "/usr/bin:/bin", **(extra or {})}
     options = dict(cwd=cwd, stdin=subprocess.DEVNULL, stdout=sink if full else subprocess.PIPE,
                    stderr=subprocess.PIPE, timeout=5)
     gnu = subprocess.run(argv, executable="/usr/bin/" + tool, env=env, **options)
-    ours = subprocess.run([trace, "-qq", "-o", str(log), "-e", "trace=execve",
-                           "-e", "inject=execve:error=ENOENT:when=1+", "-E", "LD_LIBRARY_PATH", *argv],
+    command = [trace, "-qq", "-o", str(log), "-e", "trace=execve,execveat,write,writev", "-E", "LD_LIBRARY_PATH"]
+    if not handover:
+        command += ["-e", "inject=execve:error=ENOENT:when=1+", "-e", "inject=execveat:error=ENOENT"]
+    ours = subprocess.run([*command, *argv],
                           env=dict(env, LD_LIBRARY_PATH=os.environ.get("LD_LIBRARY_PATH", "")), **options)
-    assert log.read_text(errors="replace").count("execve(") == 1, (argv, log.read_text())
+    calls = log.read_text(errors="replace")
+    assert calls.count("execve(") == 1 + handover and "execveat(" not in calls, (argv, calls)
+    if handover:
+        before, found, _ = calls.partition(f'execve("/usr/bin/{tool}"')
+        assert found and "write(" not in before and "writev(" not in before, (argv, calls)
     result = lambda p: (p.returncode, p.stdout, p.stderr)
     assert result(ours) == result(gnu), (argv, env, result(ours), result(gnu))
-    counts[tool] += 1
+    counts[tool + (" handover" if handover else "")] += 1
+
+def relative_paths(cwd):
+    (cwd / "src").mkdir()
+    (cwd / "src-old").mkdir()
+    (cwd / "src/file").touch()
+    (cwd / "my dir/sub").mkdir(parents=True)
+    (cwd / "my dir/line\nbreak").touch()
+    (cwd / "src/link").symlink_to("../my dir/sub")
+    (cwd / "alias").symlink_to(cwd / "src/file")
+    (cwd / "loop").symlink_to("loop")
+    paths = [".", "src", "src-old", "src/file", "alias", "src/link/..", "my dir/line\nbreak", "/"]
+    for base in (".", "src", "./src//", "src/link", "my dir/sub", str(cwd), "/"):
+        check("realpath", ["--relative-to=" + base, *paths], cwd)
+        check("realpath", ["-ePz", "--relative-to", base, *paths], cwd)
+    check("realpath", ["--relative-to=src/file", "alias", "new"], cwd)
+    check("realpath", ["--relative-to=missing", "src", "missing"], cwd)
+    check("realpath", ["src", "--relative-to=src", "--relative-to=.", "src/file"], cwd)
+    check("realpath", ["--relative-to=/", "/", str(cwd)], Path("/"))
+    check("realpath", ["--relative-to=.", "src"], cwd, full=True)
+    for args in (["-L", "src/link/.."], ["-s", "alias"], ["-m", "missing/dir"],
+                 ["--relative-base=.", "src"], ["-e", "--relative-to=src/file", "src"],
+                 ["--relative-to=missing/dir", "src"], ["src", "missing/dir"], ["src", "loop"],
+                 ["-qe", "src", "missing"], ["-z", "src", "src/file/child"], ["x" * 200] * 400 + ["loop"]):
+        check("realpath", ["--relative-to=.", *args], cwd, handover=True)
 
 with tempfile.TemporaryDirectory(prefix="bt-info-") as temp, open("/dev/full", "wb") as sink:
     root = Path(temp)
@@ -31,6 +61,7 @@ with tempfile.TemporaryDirectory(prefix="bt-info-") as temp, open("/dev/full", "
     logical.symlink_to(physical)
     for tool in ("pwd", "uname", "id", "realpath", "readlink"):
         (root / tool).symlink_to(binary)
+    relative_paths(physical)
     for tool in ("pwd", "uname", "id"):
         for args in ([], ["--"], ["-x"], ["--invalid"], ["--unknown=1"]):
             check(tool, args, physical)
@@ -70,4 +101,4 @@ with tempfile.TemporaryDirectory(prefix="bt-info-") as temp, open("/dev/full", "
     for args in (["-Zx"], ["--context", "--bad"], ["root", "-u"], ["--name", "--real", "-u"], ["--zero", "--group", "root", "0"],
                  ["-Gz", "root", "+0"], ["--", "-u"], ["-u", "missing user"], ["-Gz", "root", "missing user"]):
         check("id", args, root)
-print("GNU matches without fallback", dict(counts))
+print("GNU matches", dict(counts))

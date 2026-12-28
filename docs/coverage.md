@@ -10,7 +10,8 @@
 | `od` | Multiple format specs, `-t f` (floats), `z` suffix, `-S` (`--strings`), `--traditional` or offset operands, `-w` not a multiple of the unit size or over 4096 |
 | `rmdir` | Options other than `--ignore-fail-on-non-empty` |
 | `sha1sum` `sha256sum` `sha384sum` `sha512sum` `md5sum` `b2sum` `shasum` | `sha384sum` and `sha512sum` of files over 1 MB on a processor without AVX-512; `-c` unless every line is plain and matches |
-| `basename` `dirname` `readlink` `realpath` `base64` `seq` | `realpath --relative-to`, `seq` with fractions or `-f`, and a long one onto an output that doesn't block |
+| `basename` `dirname` `readlink` `base64` `seq` | `seq` with fractions or `-f`, and a long one onto an output that doesn't block |
+| [`realpath`](guide.md#relative-paths) | `-L`, `-s`, `--relative-base` and their aliases. With `--relative-to`, also `-m`, resolution errors, an unavailable working directory, relative paths of 4,096 bytes or more, or over 16 MiB of buffered output |
 | `expr` | numbers past 64 bits; patterns with `\\|`, `\1`, `\w` and the like, repeated groups or `[.x.]`, and wrong ones; the order of texts in `en_US.UTF-8` |
 | `date` | `-d` with anything but `@SECONDS`, setting the clock |
 | [`df`](guide.md#file-system-space) | Options beyond `-h`, `--human-readable`, `-k` and `--`, custom block-size variables, unknown character locales, block devices, escaped or non-ASCII mount labels, ambiguous proc mounts, unavailable mount data or unsupported space counts. With no operands, also stacked targets, conflicting sources or types for one device, over 4,096 mounts or file systems outside the [supported list](guide.md#file-system-space) |
