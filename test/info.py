@@ -73,6 +73,20 @@ def relative_paths(cwd):
         check("realpath", ["-mPz", "--relative-base=build", "--relative-to", start, *generated], cwd)
         check("realpath", ["--canonicalize-missing", "--relative-base", start, *generated], cwd)
     check("realpath", ["-em", "--relative-to=build/obj", "--relative-base=out/..", *generated], cwd)
+    # -ms removes dot components without following even an existing link.
+    lexical = ["src/link/..", "project/lib", "out", "loop/child", "src/link/..",
+               str(cwd) + "//src/link/../file", "///", "/../../a/..", "../a//b/./../", "..."]
+    for flags in (["-ms"], ["-smz"], ["--canonicalize-missing", "--no-symlinks", "--zero"],
+                  ["--strip", "-m"], ["-emPLs"], ["-smP", "-s"]):
+        check("realpath", [*flags, *lexical, *generated], cwd)
+    check("realpath", ["-m", "src/link/..", "-s", "--", "-P", "line\nbreak", b"\xff"], cwd)
+    check("realpath", ["-ms", ".", "..", "a/../../b", "///x/.."], Path("/"))
+    check("realpath", ["-msP", "src/link/..", "project/lib", "out"], cwd)
+    check("realpath", ["-ms", "out"], cwd, full=True)
+    for args in (["-s", "src"], ["-mse", "src"], ["-msL", "src/link/.."], ["-ms"],
+                 ["-ms", "--relative-base=src", "src", "out"], ["-ms", "src", "", "out"],
+                 ["-ms"] + ["x" * 200] * 400 + [""]):
+        check("realpath", args, cwd, handover=True)
     # A final -P restores physical resolution, even after -L or -s.
     for flags in (["-LP"], ["-sP"], ["--logical", "--physical"], ["--strip", "-P"],
                   ["--no-symlinks", "-LP"], ["-PLsP"]):

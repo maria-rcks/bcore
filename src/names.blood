@@ -70,9 +70,9 @@ priv fn names_last(d: [u8]) -> [u8] {
     d[from..to]
 }
 
-/// What has to exist: everything, everything but the last part, or nothing.
+/// All, Parents and Nothing follow links. Lexical needs no component to exist and skips link lookups.
 @derive(Copy, Eq)
-priv enum Must { All, Parents, Nothing }
+priv enum Must { All, Parents, Nothing, Lexical }
 
 pub fn readlink(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs: Vec<Long> = [
@@ -119,7 +119,7 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "relative-base", takes: .Value, id: 'b' }, Long { name: "zero", takes: .Nothing, id: 'z' }]
     let .Some(p) = parse(c.words, 1, b"emLPqsz", longs) else { return false }
     let must: Must = .Parents
-    let physical = true
+    let mode: u8 = 'P'
     let relative: Option<std.bytes.Bytes> = .None
     let base: Option<std.bytes.Bytes> = .None
     let r = NameRun { end: .Some('\n'), loud: true }
@@ -127,7 +127,7 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         match h.id {
             'e' => { must = .All }
             'm' => { must = .Nothing }
-            'P' | 'L' | 's' => physical = h.id == 'P'
+            'P' | 'L' | 's' => mode = h.id
             'q' => { r.loud = false }
             'r' | 'b' => {
                 let .Some(v) = h.value else { return false }
@@ -137,8 +137,13 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             _ => return false
         }
     }
-    if !physical || p.rest.len() == 0 { return false }
-    if relative is .Some(_) || base is .Some(_) {
+    if mode == 'L' || p.rest.len() == 0 { return false }
+    if mode == 's' {
+        if must != .Nothing || relative is .Some(_) || base is .Some(_) { return false }
+        // Let the original diagnose empty names before any earlier result is printed.
+        for name in p.rest { if name.len() == 0 { return false } }
+        must = .Lexical
+    } else if relative is .Some(_) || base is .Some(_) {
         return names_relative_all(mut c, p.rest, relative, base, must, r.end ?? '\n')
     }
     names_resolve_all(mut c, p.rest, must, mut r, false)
@@ -311,6 +316,7 @@ priv fn names_resolve(name: [u8], must: Must, here: [u8], mut path: std.bytes.By
         }
         path.push_byte('/')
         path.push_bytes(rest.view_range(at, e))
+        if must == .Lexical { at = e; continue() }
         path.push_byte(0)
         let n = names_link(path, mut buf)
         path.truncate(path.len() - 1)
