@@ -138,14 +138,15 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         }
     }
     if p.rest.len() == 0 { return false }
+    let empty = false
     if mode == 'L' {
         must = match must { .All => .LogicalAll, .Parents => .LogicalParents, _ => .LogicalMissing }
     } else if mode == 's' {
-        // Let the original diagnose empty names before any earlier result is printed.
-        for name in p.rest { if name.len() == 0 { return false } }
+        // Buffer even -ms with empty operands so a later failure can still hand over.
+        for name in p.rest { if name.len() == 0 { empty = true; break } }
         must = match must { .All => .LexicalAll, .Parents => .LexicalLast, _ => .Lexical }
     }
-    if mode == 'L' || must == .LexicalLast || must == .LexicalAll ||
+    if empty || mode == 'L' || must == .LexicalLast || must == .LexicalAll ||
         relative is .Some(_) || base is .Some(_) {
         return names_buffered(mut c, p.rest, relative, base, must, r)
     }
@@ -184,7 +185,7 @@ priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option
     let skipped = false
     for name in names {
         let code = names_resolve(name, must, here, mut path, mut buf)
-        if !r.loud && name.len() > 0 && (code == ENOTDIR || code == ENOENT || code == ELOOP) {
+        if !r.loud && (code == ENOTDIR || code == ENOENT || code == ELOOP) {
             skipped = true
             continue
         }

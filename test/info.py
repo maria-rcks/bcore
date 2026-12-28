@@ -161,6 +161,18 @@ def relative_paths(cwd):
         check("realpath", [flags, "--relative-to=.", "loop", "pair"], cwd, no_links="s" in flags)
         for option in ("--relative-to=loop", "--relative-base=pair"):
             check("realpath", [flags, option, *batch], cwd, handover=True)
+    # Quiet mode skips empty operands, even with -m. Empty references still need a diagnostic.
+    for flags in ("-qs", "-qse", "-qsm", "-qm", "-qLm"):
+        batch = ["src/file", "", "alias"]
+        check("realpath", [flags, "--relative-to=.", *batch], cwd, no_links="s" in flags)
+        check("realpath", [flags, "-z", "--relative-base=src", "", *batch, ""], cwd, no_links="s" in flags)
+        check("realpath", [flags, "--relative-to=.", "", ""], cwd, no_links="s" in flags)
+        for option in ("--relative-to=", "--relative-base="):
+            check("realpath", [flags, option, *batch], cwd, handover=True)
+    for flags in ("-qs", "-qse", "-qsm"):
+        batch = [flags, "-z", ""] + ["src"] * 2000 + ["", "alias"]
+        check("realpath", batch, cwd, no_links=True)
+        check("realpath", [*batch, "x" * 4096], cwd, handover=True)
     # An absent leaf is valid by default. A failed parent affects only its own operand.
     for flags in (["-q"], ["--quiet", "--physical", "--zero"], ["-qL"], ["-qs"]):
         batch = ["src/file", "src/file/child", "alias", "missing"]
@@ -168,7 +180,7 @@ def relative_paths(cwd):
             check("realpath", [*flags, option, *batch], cwd)
             check("realpath", [*flags, option, "src/new", "missing/"], cwd)
             check("realpath", [*flags, option, *batch, "loop"], cwd)
-            check("realpath", [*flags, option, *batch, ""], cwd, handover=True)
+            check("realpath", [*flags, option, *batch, ""], cwd)
         check("realpath", [*flags, "--relative-to=src/file/sub", *batch], cwd, handover=True)
     for flags in (["-q"], ["-qLz"]):
         check("realpath", [*flags, "--relative-to=.", "src/link/..", "missing/dir", "src/new", "out"], cwd)
@@ -189,9 +201,9 @@ def relative_paths(cwd):
               handover=not quiet, no_links=quiet)
         for option in ("--relative-to=missing/dir/.", "--relative-base=missing/../src"):
             check("realpath", [*flags, option, *siblings], cwd, handover=True)
-        check("realpath", [*flags, *siblings, "loop"], cwd, handover=not quiet, no_links=quiet)
-        for bad in ("", "x" * 4096):
-            check("realpath", [*flags, *siblings, bad], cwd, handover=True)
+        for bad in ("loop", ""):
+            check("realpath", [*flags, *siblings, bad], cwd, handover=not quiet, no_links=quiet)
+        check("realpath", [*flags, *siblings, "x" * 4096], cwd, handover=True)
     # Even after a skipped loop and many good names, a later limit must hand over before output.
     for flags in (["-qsz"], ["-qLz"], ["-qz", "--relative-to=."]):
         batch = [*flags, "loop"] + ["x" * 200] * 400 + ["loop", "src"]
@@ -210,8 +222,8 @@ def relative_paths(cwd):
         check("realpath", [*flags, "--relative-to=.", *batch, "src/file/", "alias/..", "project"], cwd)
         for option in ("--relative-to=missing", "--relative-base=src/file", "--relative-to=src/file/sub"):
             check("realpath", [*flags, option, *batch], cwd, handover=True)
-        check("realpath", [*flags, *batch, "src/file/", "loop"], cwd, no_links=lexical_only)
-        check("realpath", [*flags, *batch, "src/file/", ""], cwd, handover=True)
+        for bad in ("loop", ""):
+            check("realpath", [*flags, *batch, "src/file/", bad], cwd, no_links=lexical_only)
     check("realpath", ["-qsez", "missing"] + ["src"] * 2000 + ["loop"], cwd, no_links=True)
     # Physical resolution follows src/link before .. and resolves aliases on both sides of a failure.
     for flags in (["-qe"], ["-qPe"], ["--quiet", "--physical", "--canonicalize-existing", "--zero"]):
@@ -221,8 +233,8 @@ def relative_paths(cwd):
             check("realpath", [*flags, option, "out", "missing/dir"], cwd)
             check("realpath", [*flags, option, "alias", "src/file/sub", "project"], cwd)
             check("realpath", [*flags, option, *batch, "src/file/", "alias/..", "project"], cwd)
-            check("realpath", [*flags, option, *batch, "src/file/", "loop"], cwd)
-            check("realpath", [*flags, option, *batch, "src/file/", ""], cwd, handover=True)
+            for bad in ("loop", ""):
+                check("realpath", [*flags, option, *batch, "src/file/", bad], cwd)
         check("realpath", [*flags, "--relative-base=src", "--relative-to=project", *batch], cwd)
         for option in ("--relative-to=missing", "--relative-base=alias", "--relative-base=src/file/sub"):
             check("realpath", [*flags, option, *batch], cwd, handover=True)
