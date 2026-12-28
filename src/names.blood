@@ -72,7 +72,7 @@ priv fn names_last(d: [u8]) -> [u8] {
 
 /// All, Parents and Nothing follow links. The lexical modes keep links in the path text.
 @derive(Copy, Eq)
-priv enum Must { All, Parents, Nothing, Lexical, LexicalParents, LexicalAll, LogicalMissing }
+priv enum Must { All, Parents, Nothing, Lexical, LexicalParents, LexicalAll, LogicalMissing, LogicalAll }
 
 pub fn readlink(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs: Vec<Long> = [
@@ -139,14 +139,14 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     if p.rest.len() == 0 { return false }
     if mode == 'L' {
-        if must != .Nothing { return false }
-        must = .LogicalMissing
+        if must == .Parents { return false }
+        must = if must == .All { .LogicalAll } else { .LogicalMissing }
     } else if mode == 's' {
         // Let the original diagnose empty names before any earlier result is printed.
         for name in p.rest { if name.len() == 0 { return false } }
         must = match must { .All => .LexicalAll, .Parents => .LexicalParents, _ => .Lexical }
     }
-    if must == .LogicalMissing || must == .LexicalParents || must == .LexicalAll ||
+    if mode == 'L' || must == .LexicalParents || must == .LexicalAll ||
         relative is .Some(_) || base is .Some(_) {
         return names_buffered(mut c, p.rest, relative, base, must, r.end ?? '\n')
     }
@@ -156,7 +156,7 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
 /// Only -e requires the reference path to be an existing directory.
 priv fn names_reference(name: [u8], must: Must, here: [u8], mut path: std.bytes.Bytes, mut buf: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
     if names_resolve(name, must, here, mut path, mut buf) != 0 { return false }
-    if must != .All && must != .LexicalAll { return true }
+    if must != .All && must != .LexicalAll && must != .LogicalAll { return true }
     let .Some(info) = path_info(path) else { return false }
     info.mode >> 12 == 4
 }
@@ -299,12 +299,14 @@ priv const MOST_LINKS: u64 = 4000
 /// Puts the full name behind `name` into `path` and returns 0, or returns the error. `rest` is what is
 /// still to be walked; a link's text takes the place of its name there.
 priv fn names_resolve(name: [u8], must: Must, here: [u8], mut path: std.bytes.Bytes, mut buf: std.bytes.Bytes) -> i32 needs { Sys, std.os.Libc } {
-    if must == .LogicalMissing {
-        // Remove .. in the operand first. A link's own target still resolves physically.
+    if must == .LogicalMissing || must == .LogicalAll {
+        // With -e, check even directories that .. removes before we follow links.
+        let lexical: Must = if must == .LogicalAll { .LexicalAll } else { .Lexical }
+        let physical: Must = if must == .LogicalAll { .All } else { .Nothing }
         let clean = std.bytes.Bytes.new()
-        let code = names_resolve(name, .Lexical, here, mut clean, mut buf)
+        let code = names_resolve(name, lexical, here, mut clean, mut buf)
         if code != 0 { return code }
-        return names_resolve(clean, .Nothing, here, mut path, mut buf)
+        return names_resolve(clean, physical, here, mut path, mut buf)
     }
     path.clear()
     if name.len() == 0 { return ENOENT }

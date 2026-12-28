@@ -136,7 +136,20 @@ def relative_paths(cwd):
     check("realpath", ["-mL", "--relative-base=build", "--relative-to=out", *logical], cwd)
     check("realpath", ["-mLP", *logical], cwd)
     check("realpath", ["-mLs", *logical], cwd, no_links=True)
-    for args in (["-Lme", "src"], ["-mL"], ["-mL", "--relative-to=", "src"], ["-mL", "src", "x" * 4096],
+    # -eL verifies directories before .. removes them, then follows the remaining links.
+    for flags in (["-Le"], ["-eLz"], ["-Lme"], ["-ePL"], ["--logical", "--canonicalize-existing", "--zero"]):
+        check("realpath", [*flags, *existing, "nested", "nested/.."], cwd)
+        check("realpath", [*flags, "--relative-to=src/link/..", "--relative-base=src", *existing], cwd)
+        check("realpath", [*flags, "--relative-base=src", "--relative-to=src/link", *existing], cwd)
+    check("realpath", ["-eLP", "--relative-to=.", "src/link/.."], cwd)
+    check("realpath", ["-eLs", "--relative-to=.", "src/link"], cwd, no_links=True)
+    for bad in ("missing", "missing/../src", "out/..", "loop", "loop/..", "src/file/", "alias/..", ""):
+        check("realpath", ["-Le", "src", bad, "alias"], cwd, handover=True)
+    for option in ("--relative-to", "--relative-base"):
+        for bad in ("src/file", "alias", "missing/../src", "loop"):
+            check("realpath", ["-eL", option, bad, "src"], cwd, handover=True)
+    check("realpath", ["-eLz"] + ["src/link"] * 2000 + ["missing/.."], cwd, handover=True)
+    for args in (["-mL"], ["-mL", "--relative-to=", "src"], ["-mL", "src", "x" * 4096],
                  ["-mLz"] + ["x" * 200] * 400 + [""], ["-ms"],
                  ["-ms", "--relative-base=", "src"], ["-ms", "--relative-to=", "src"],
                  ["-msz", "--relative-to=."] + ["x" * 200] * 400 + ["x" * 4096],
