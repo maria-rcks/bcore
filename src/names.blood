@@ -70,9 +70,9 @@ priv fn names_last(d: [u8]) -> [u8] {
     d[from..to]
 }
 
-/// All, Parents and Nothing follow links. Lexical needs no component to exist and skips link lookups.
+/// All, Parents and Nothing follow links. The lexical modes keep links in the path text.
 @derive(Copy, Eq)
-priv enum Must { All, Parents, Nothing, Lexical }
+priv enum Must { All, Parents, Nothing, Lexical, LexicalParents }
 
 pub fn readlink(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs: Vec<Long> = [
@@ -139,13 +139,13 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     if mode == 'L' || p.rest.len() == 0 { return false }
     if mode == 's' {
-        if must != .Nothing { return false }
+        if must == .All { return false }
         // Let the original diagnose empty names before any earlier result is printed.
         for name in p.rest { if name.len() == 0 { return false } }
-        must = .Lexical
+        must = if must == .Parents { .LexicalParents } else { .Lexical }
     }
-    if relative is .Some(_) || base is .Some(_) {
-        return names_relative_all(mut c, p.rest, relative, base, must, r.end ?? '\n')
+    if must == .LexicalParents || relative is .Some(_) || base is .Some(_) {
+        return names_buffered(mut c, p.rest, relative, base, must, r.end ?? '\n')
     }
     names_resolve_all(mut c, p.rest, must, mut r, false)
 }
@@ -165,7 +165,7 @@ priv fn names_inside(boundary: [u8], path: [u8]) -> bool {
 }
 
 /// Leave the entire invocation to the original if any path needs a diagnostic.
-priv fn names_relative_all(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option<std.bytes.Bytes>, base: Option<std.bytes.Bytes>, must: Must, end: u8) -> bool needs { Sys, std.os.Libc } {
+priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option<std.bytes.Bytes>, base: Option<std.bytes.Bytes>, must: Must, end: u8) -> bool needs { Sys, std.os.Libc } {
     let .Some(here) = names_cwd() else { return false }
     if here.len() == 1 { here.clear() }
     let buf = std.bytes.Bytes.zeroed(256)
@@ -175,8 +175,8 @@ priv fn names_relative_all(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Op
     if relative is .Some(dir) {
         if !names_reference(dir, must, here, mut from, mut buf) { return false }
     } else { from = boundary.clone() }
-    // When --relative-to resolves outside --relative-base every result is absolute.
-    let inside = names_inside(boundary, from)
+    // Keep absolute paths without a reference or when the start is outside the boundary.
+    let inside = from.len() > 0 && names_inside(boundary, from)
     let path = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.new()
     for name in names {
@@ -318,6 +318,17 @@ priv fn names_resolve(name: [u8], must: Must, here: [u8], mut path: std.bytes.By
         path.push_byte('/')
         path.push_bytes(rest.view_range(at, e))
         if must == .Lexical { at = e; continue() }
+        if must == .LexicalParents {
+            // Check directories before .. can remove them, without replacing the link text.
+            let end = path.len()
+            if e < rest.len() { path.push_byte('/') }
+            path.push_byte(0)
+            let code: i32 = try { let _ = Sys.sys_access_at(std.os.AT_FDCWD, path.view_of(), 0, AS_WORKING)?; 0 } catch { std.os.Errno { code } => code }
+            path.truncate(end)
+            if code != 0 && (code != ENOENT || names_skip(rest, e) < rest.len()) { return code }
+            at = e
+            continue()
+        }
         path.push_byte(0)
         let n = names_link(path, mut buf)
         path.truncate(path.len() - 1)

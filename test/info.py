@@ -75,6 +75,23 @@ def relative_paths(cwd):
         check("realpath", ["-mPz", "--relative-base=build", "--relative-to", start, *generated], cwd)
         check("realpath", ["--canonicalize-missing", "--relative-base", start, *generated], cwd)
     check("realpath", ["-em", "--relative-to=build/obj", "--relative-base=out/..", *generated], cwd)
+    # -s checks the parent before dropping it from the path, including a link to a directory.
+    checked = ["src", "src/", "src/file", "src/new", "src/new///", "src/link/..", "src/link/./../file",
+               "project/lib/new", "alias", "out", str(cwd / "src/link") + "/../new", ".", "/"]
+    for flags in (["-s"], ["--strip", "-z"], ["--no-symlinks"], ["-Pqs"]):
+        check("realpath", [*flags, *checked], cwd, no_links=True)
+        check("realpath", [*flags, "--relative-to=src/link", *checked], cwd, no_links=True)
+        check("realpath", [*flags, "--relative-base=src", *checked], cwd, no_links=True)
+    check("realpath", ["-s", "--relative-to=src/link/..", "--relative-base=src", *checked], cwd, no_links=True)
+    check("realpath", ["-s", "src/new"], cwd, full=True)
+    for bad in ("missing/dir", "missing/.", "missing/..", "src/file/x", "src/file/", "src/file/..",
+                "alias/", "out/..", "loop", ""):
+        check("realpath", ["-s", "src/file", bad, "src/new"], cwd, handover=True)
+    check("realpath", ["-sz"] + ["x" * 200] * 400 + ["src/file/"], cwd, handover=True)
+    check("realpath", ["-s", "--relative-to=missing/dir", "src"], cwd, handover=True)
+    check("realpath", ["-s", "--relative-base=src", "src", "missing/.."], cwd, handover=True)
+    check("realpath", ["-sem", "missing/dir", "src/file/.."], cwd, no_links=True)
+    check("realpath", ["-sme", "src", "src/new"], cwd, handover=True)
     # -ms removes dot components without following even an existing link.
     lexical = ["src/link/..", "project/lib", "out", "loop/child", "src/link/..",
                str(cwd) + "//src/link/../file", "///", "/../../a/..", "../a//b/./../", "..."]
@@ -93,7 +110,7 @@ def relative_paths(cwd):
                            "--relative-to", start, *mixed, *generated], cwd, no_links=True)
     check("realpath", ["-ms", "--relative-base=src", "src", "out"], cwd, no_links=True)
     check("realpath", ["-ms", "--relative-to=.", "out"], cwd, no_links=True)
-    for args in (["-s", "src"], ["-mse", "src"], ["-msL", "src/link/.."], ["-ms"],
+    for args in (["-se", "src"], ["-mse", "src"], ["-msL", "src/link/.."], ["-ms"],
                  ["-ms", "--relative-base=", "src"], ["-ms", "--relative-to=", "src"],
                  ["-msz", "--relative-to=."] + ["x" * 200] * 400 + ["x" * 4096],
                  ["-ms", "--relative-base=src", "src", ""], ["-ms", "src", "", "out"],
@@ -106,7 +123,9 @@ def relative_paths(cwd):
         check("realpath", [*flags, "-ez", "--relative-to=src/link", *mixed], cwd)
         check("realpath", [*flags, "-mz", "--relative-base=build", "--relative-to=out", *generated], cwd)
     check("realpath", ["-L", "src/link/..", "--physical"], cwd)
-    for flags in (["-PL"], ["-Ps"], ["-LPs"], ["-sPL"], ["--physical", "--no-symlinks"]):
+    for flags in (["-Ps"], ["-LPs"], ["--physical", "--no-symlinks"]):
+        check("realpath", [*flags, "--relative-to=.", "src/link/..", "alias"], cwd, no_links=True)
+    for flags in (["-PL"], ["-sPL"]):
         check("realpath", [*flags, "--relative-to=.", "src/link/..", "alias"], cwd, handover=True)
     check("realpath", ["-LP", "--relative-to=.", "src", "loop"], cwd, handover=True)
     check("realpath", ["-sP", "--relative-base=src", "src", "missing/dir"], cwd, handover=True)
@@ -114,12 +133,12 @@ def relative_paths(cwd):
                  ["-m", "--relative-base=", "out"], ["-m", "build/app", ""],
                  ["-mz", "x" * 4100], ["-m"] + ["x" * 200] * 400 + [""]):
         check("realpath", ["--relative-to=.", *args], cwd, handover=True)
-    for args in (["-L", "src/link/.."], ["-s", "alias"],
+    for args in (["-L", "src/link/.."], ["-s", "alias/"],
                  ["-e", "--relative-base=src/file", "alias"], ["--relative-base=loop", "src"],
                  ["--relative-to=missing/dir", "src"], ["src/file", "src-old", "loop"],
                  ["-qe", "src", "missing"], ["x" * 200] * 400 + ["missing/dir"]):
         check("realpath", ["--relative-base=src", *args], cwd, handover=True)
-    for args in (["-L", "src/link/.."], ["-s", "alias"],
+    for args in (["-L", "src/link/.."], ["-s", "alias/"],
                  ["-e", "--relative-to=src/file", "src"],
                  ["--relative-to=missing/dir", "src"], ["src", "missing/dir"], ["src", "loop"],
                  ["-qe", "src", "missing"], ["-z", "src", "src/file/child"], ["x" * 200] * 400 + ["loop"]):
