@@ -40,15 +40,15 @@ If your coreutils isn't 9.7, a few answers can differ between what bcore does it
 
 By default, the final component may be missing. With `-e`, both reference paths must be existing directories and each operand must exist. With `-q` (`--quiet`), bcore skips operands with missing required components or a file used as a directory. It prints the remaining paths in order and exits with status 1 if it skipped any. For example, if `src/file` is a regular file, `realpath -q --relative-to=. src/file/child src/new` prints `src/new` even if `new` is missing. An invalid reference path still produces a diagnostic.
 
-With `-qs`, a missing parent can be part of the result. For example, `realpath -qs --relative-to=. missing/dir/` prints `missing/dir` even if `missing` does not exist. A final `.` or a `..` step requires the preceding directory to exist, so the same command skips `missing/dir/.` and `missing/dir/..` and exits with status 1. These checks also apply to reference paths. With plain `-s`, bcore still passes missing parents to the original.
-
 Use `-m` (`--canonicalize-missing`) for paths that a build will create. For example, `realpath -m --relative-to=build/obj build/gen/../bin/app` prints `../bin/app` even before `build` exists. This also works with `--relative-base`. Existing symbolic links are still followed.
 
 Use `realpath -L` (`--logical`) to simplify `..` in the input before following symbolic links. If `src/link` points to an existing directory `../other/lib`, `realpath -L --relative-to=. src/link/../new src/link/new` prints `src/new` and `other/lib/new` even when both final names are missing. This order also applies to the reference paths. Use `-mL` to allow missing parents too.
 
 Use `realpath -Le` to require every component to exist, including directories removed by `..`. In the same example, `realpath -Le --relative-to=. src/link/..` prints `src` if the link points to an existing directory. A missing directory in `missing/../src` is an error.
 
-Use `realpath -s` (`--no-symlinks` or `--strip`) to keep symbolic links in the path. If `src/link` points to a directory, `realpath -s src/link/../new` prints the absolute path to `src/new`, even if `new` does not exist. A trailing slash on an existing regular file is an error. If a parent is missing or a check fails, bcore passes the whole command to the original before printing anything.
+Use `realpath -s` (`--no-symlinks` or `--strip`) to keep symbolic links in the path. If `src/link` points to a directory, `realpath -s src/link/../new` prints the absolute path to `src/new`, even if `new` does not exist. A trailing slash on an existing regular file is an error.
+
+With `-s`, a missing parent can be part of the result. For example, `realpath -s --relative-to=. missing/dir/` prints `missing/dir` even if `missing` does not exist. A final `.` or a `..` step requires the preceding directory to exist, so `missing/dir/.` and `missing/dir/..` fail in this example. These checks also apply to reference paths. If a diagnostic is needed, bcore passes the whole command to the original before printing anything.
 
 Use `realpath -se` to require every component to exist while keeping link names. A final link must have an existing target. With `--relative-to` or `--relative-base`, each reference must point to a directory. For example, `realpath -se --relative-to=src src/link` prints `link` if its target exists.
 

@@ -72,7 +72,7 @@ priv fn names_last(d: [u8]) -> [u8] {
 
 /// All, Parents and Nothing follow links. The lexical modes keep links in the path text.
 @derive(Copy, Eq)
-priv enum Must { All, Parents, Nothing, Lexical, LexicalParents, LexicalQuiet, LexicalAll, LogicalMissing, LogicalParents, LogicalAll }
+priv enum Must { All, Parents, Nothing, Lexical, LexicalParents, LexicalLast, LexicalAll, LogicalMissing, LogicalParents, LogicalAll }
 
 pub fn readlink(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs: Vec<Long> = [
@@ -143,9 +143,9 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     } else if mode == 's' {
         // Let the original diagnose empty names before any earlier result is printed.
         for name in p.rest { if name.len() == 0 { return false } }
-        must = match must { .All => .LexicalAll, .Parents => .LexicalParents, _ => .Lexical }
+        must = match must { .All => .LexicalAll, .Parents => .LexicalLast, _ => .Lexical }
     }
-    if mode == 'L' || must == .LexicalParents || must == .LexicalAll ||
+    if mode == 'L' || must == .LexicalLast || must == .LexicalAll ||
         relative is .Some(_) || base is .Some(_) {
         return names_buffered(mut c, p.rest, relative, base, must, r)
     }
@@ -167,8 +167,7 @@ priv fn names_inside(boundary: [u8], path: [u8]) -> bool {
 }
 
 /// Leave the entire invocation to the original if any path needs a diagnostic.
-priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option<std.bytes.Bytes>, base: Option<std.bytes.Bytes>, rule: Must, r: NameRun) -> bool needs { Sys, std.os.Libc } {
-    let must: Must = if !r.loud && rule == .LexicalParents { .LexicalQuiet } else { rule }
+priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option<std.bytes.Bytes>, base: Option<std.bytes.Bytes>, must: Must, r: NameRun) -> bool needs { Sys, std.os.Libc } {
     let .Some(here) = names_cwd() else { return false }
     if here.len() == 1 { here.clear() }
     let buf = std.bytes.Bytes.zeroed(256)
@@ -337,10 +336,10 @@ priv fn names_resolve(name: [u8], must: Must, here: [u8], mut path: std.bytes.By
         path.push_byte('/')
         path.push_bytes(rest.view_range(at, e))
         if must == .Lexical { at = e; continue() }
-        if must == .LexicalParents || must == .LexicalQuiet || must == .LexicalAll {
-            // For -qs, check the last component and directories before a parent step.
+        if must == .LexicalParents || must == .LexicalLast || must == .LexicalAll {
+            // For -s, check the last component and directories before a parent step.
             // An intervening . can be skipped, but a final . requires a directory.
-            if must == .LexicalQuiet {
+            if must == .LexicalLast {
                 let next = names_skip(rest, e)
                 while names_dots(rest, next, 1) { next = names_skip(rest, next + 1) }
                 if next < rest.len() && !names_dots(rest, next, 2) { at = next; continue() }
