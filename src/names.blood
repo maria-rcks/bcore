@@ -139,11 +139,12 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     if mode == 'L' || p.rest.len() == 0 { return false }
     if mode == 's' {
-        if must != .Nothing || relative is .Some(_) || base is .Some(_) { return false }
+        if must != .Nothing { return false }
         // Let the original diagnose empty names before any earlier result is printed.
         for name in p.rest { if name.len() == 0 { return false } }
         must = .Lexical
-    } else if relative is .Some(_) || base is .Some(_) {
+    }
+    if relative is .Some(_) || base is .Some(_) {
         return names_relative_all(mut c, p.rest, relative, base, must, r.end ?? '\n')
     }
     names_resolve_all(mut c, p.rest, must, mut r, false)

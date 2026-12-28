@@ -42,7 +42,7 @@ By default, the final component may be missing. With `-e`, both reference paths 
 
 Use `-m` (`--canonicalize-missing`) for paths that a build will create. For example, `realpath -m --relative-to=build/obj build/gen/../bin/app` prints `../bin/app` even before `build` exists. This also works with `--relative-base`. Existing symbolic links are still followed.
 
-Use `realpath -ms` (`--canonicalize-missing --no-symlinks`) to simplify paths without following links. For example, `realpath -ms src/link/../file` prints the absolute path to `src/file` even if `src/link` points outside `src`. The original handles this mode with `--relative-to`, `--relative-base` or an empty operand.
+Use `realpath -ms` (`--canonicalize-missing --no-symlinks`) to simplify paths without following links. For example, `realpath -ms src/link/../file` prints the absolute path to `src/file` even if `src/link` points outside `src`. The same rule applies to both reference paths, so `realpath -ms --relative-base=src --relative-to=src/link src/file` prints `../file`.
 
 ## File system space
 

@@ -7,20 +7,22 @@ binary = Path(sys.argv[1]).resolve()
 trace = shutil.which("strace")
 counts = collections.Counter()
 
-def check(tool, args, cwd, extra=None, locale="C.UTF-8", full=False, handover=False):
+def check(tool, args, cwd, extra=None, locale="C.UTF-8", full=False, handover=False, no_links=False):
     # Use the same argv[0] for both. Even the path in an option error must match.
     argv = [str(root / tool), *args]
     env = {"LC_ALL": locale, "PATH": "/usr/bin:/bin", **(extra or {})}
     options = dict(cwd=cwd, stdin=subprocess.DEVNULL, stdout=sink if full else subprocess.PIPE,
                    stderr=subprocess.PIPE, timeout=5)
     gnu = subprocess.run(argv, executable="/usr/bin/" + tool, env=env, **options)
-    command = [trace, "-qq", "-o", str(log), "-e", "trace=execve,execveat,write,writev", "-E", "LD_LIBRARY_PATH"]
+    command = [trace, "-qq", "-o", str(log), "-e", "trace=execve,execveat,write,writev,readlink,readlinkat", "-E", "LD_LIBRARY_PATH"]
     if not handover:
         command += ["-e", "inject=execve:error=ENOENT:when=1+", "-e", "inject=execveat:error=ENOENT"]
     ours = subprocess.run([*command, *argv],
                           env=dict(env, LD_LIBRARY_PATH=os.environ.get("LD_LIBRARY_PATH", "")), **options)
     calls = log.read_text(errors="replace")
     assert calls.count("execve(") == 1 + handover and "execveat(" not in calls, (argv, calls)
+    if no_links:
+        assert "readlink(" not in calls and "readlinkat(" not in calls, (argv, calls)
     if handover:
         before, found, _ = calls.partition(f'execve("/usr/bin/{tool}"')
         assert found and "write(" not in before and "writev(" not in before, (argv, calls)
@@ -83,8 +85,18 @@ def relative_paths(cwd):
     check("realpath", ["-ms", ".", "..", "a/../../b", "///x/.."], Path("/"))
     check("realpath", ["-msP", "src/link/..", "project/lib", "out"], cwd)
     check("realpath", ["-ms", "out"], cwd, full=True)
+    # Neither the starting point nor the boundary follows links in -ms mode.
+    for start in ("src/link", "src/link/../obj", "src-old", "out", "build/tmp/../gen"):
+        check("realpath", ["-ms", "--relative-to=" + start, *lexical, *generated], cwd, no_links=True)
+        check("realpath", ["-msz", "--relative-base=" + start, *mixed, *generated], cwd, no_links=True)
+        check("realpath", ["--canonicalize-missing", "--no-symlinks", "--zero", "--relative-base=src",
+                           "--relative-to", start, *mixed, *generated], cwd, no_links=True)
+    check("realpath", ["-ms", "--relative-base=src", "src", "out"], cwd, no_links=True)
+    check("realpath", ["-ms", "--relative-to=.", "out"], cwd, no_links=True)
     for args in (["-s", "src"], ["-mse", "src"], ["-msL", "src/link/.."], ["-ms"],
-                 ["-ms", "--relative-base=src", "src", "out"], ["-ms", "src", "", "out"],
+                 ["-ms", "--relative-base=", "src"], ["-ms", "--relative-to=", "src"],
+                 ["-msz", "--relative-to=."] + ["x" * 200] * 400 + ["x" * 4096],
+                 ["-ms", "--relative-base=src", "src", ""], ["-ms", "src", "", "out"],
                  ["-ms"] + ["x" * 200] * 400 + [""]):
         check("realpath", args, cwd, handover=True)
     # A final -P restores physical resolution, even after -L or -s.
@@ -98,7 +110,7 @@ def relative_paths(cwd):
         check("realpath", [*flags, "--relative-to=.", "src/link/..", "alias"], cwd, handover=True)
     check("realpath", ["-LP", "--relative-to=.", "src", "loop"], cwd, handover=True)
     check("realpath", ["-sP", "--relative-base=src", "src", "missing/dir"], cwd, handover=True)
-    for args in (["-mL", "missing/dir"], ["-ms", "out"], ["-me", "missing/dir"],
+    for args in (["-mL", "missing/dir"], ["-me", "missing/dir"],
                  ["-m", "--relative-base=", "out"], ["-m", "build/app", ""],
                  ["-mz", "x" * 4100], ["-m"] + ["x" * 200] * 400 + [""]):
         check("realpath", ["--relative-to=.", *args], cwd, handover=True)
