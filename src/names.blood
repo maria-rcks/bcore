@@ -184,7 +184,7 @@ priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option
     let skipped = false
     for name in names {
         let code = names_resolve(name, must, here, mut path, mut buf)
-        if !r.loud && name.len() > 0 && (code == ENOTDIR || code == ENOENT) {
+        if !r.loud && name.len() > 0 && (code == ENOTDIR || code == ENOENT || code == ELOOP) {
             skipped = true
             continue
         }
