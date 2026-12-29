@@ -99,6 +99,36 @@ On the version list, median CPU time fell from 190 to 177 ms. Both builds used 2
 
 Plain `sort` took 149 / 143 ms before and 150 / 143 after on the standard file, 247 / 238 before and 256 / 236 after on `--other`. For `sort -k2` those numbers were 659 / 643 and 664 / 655, then 356 / 376 and 380 / 373. Median paired slowdowns were at most 6 ms, smaller than the variation between duplicate calls to the new build. Peak memory changed by less than 0.1 MiB on each control.
 
+### Sort memory
+
+A second comparison on December 29 used `57ff011` as the baseline and the same inputs, toolchain and CPU as above. Both full bcore executables were 1,038,040 bytes. The text size reported by `size` fell from 1,034,416 to 1,032,688 bytes. GNU 9.7's standalone `sort` was 121,552 bytes.
+
+The 500 MiB limit lets two 32-bit offsets locate the key. The prefix and line position still have 64 bits each. That brings a record down from 32 to 24 bytes. Radix passes now alternate between the records and one temporary array. On `--other` the largest record allocation fell from 33.0 to 24.7 MiB and two 16.5 MiB temporary arrays became one of 24.7 MiB. The standard file needed no temporary array for `-V`. Both builds kept a private copy of the input.
+
+Peak RSS comes from Linux `VmHWM` at process exit in a separate run. Wall times are round medians in milliseconds, with two shuffled calls per program in each repetition. The version sort used the same repetition counts as above. The controls used two repetitions per round on each large input and three on the version list. CPU times combine both rounds and give median user plus system milliseconds. Slower pairs count calls taking longer than the corresponding baseline call.
+
+| Input | Sort | Peak MiB before → after | Wall ms before | Wall ms after | CPU ms before → after | Slower pairs |
+|---|---|---:|---:|---:|---:|---:|
+| Standard | `-V` | 302.5 → 275.0 | 338 / 329 | 325 / 322 | 324 → 315 | 1/8 |
+| `--other` | `-V` | 139.4 → 122.9 | 614 / 670 | 575 / 652 | 641 → 581 | 2/8 |
+| Versions | `-V` | 25.2 → 20.5 | 166 / 177 | 165 / 169 | 166 → 165 | 7/16 |
+| Standard | Plain | 302.6 → 275.0 | 167 / 163 | 155 / 155 | 162 → 151 | 0/8 |
+| `--other` | Plain | 139.8 → 123.2 | 271 / 254 | 236 / 230 | 260 → 232 | 0/8 |
+| Versions | Plain | 25.2 → 20.6 | 48 / 49 | 40 / 41 | 48 → 39 | 0/12 |
+| Standard | `-k2` | 412.3 → 357.3 | 610 / 640 | 577 / 560 | 604 → 552 | 0/8 |
+| `--other` | `-k2` | 139.7 → 123.2 | 389 / 388 | 350 / 355 | 381 → 349 | 0/8 |
+| Versions | `-k2` | 25.2 → 20.6 | 69 / 70 | 57 / 60 | 68 → 57 | 0/12 |
+
+| GNU 9.7 `sort -V` | Peak MiB | Wall ms | CPU ms |
+|---|---:|---:|---:|
+| Standard | 358.2 | 5,086 / 5,062 | 4,962 |
+| `--other` | 123.7 | 5,522 / 5,852 | 5,579 |
+| Versions | 21.6 | 861 / 877 | 862 |
+
+The new `-V` finished ahead of GNU in all 32 pairs. Its peak was within about 1 MiB of GNU on the two smaller inputs. Against `57ff011`, the median paired savings were 12.2, 37.7 and 1.4 ms respectively. Each was smaller than the median absolute difference between duplicate calls to the new build (20.5, 44.9 and 5.8 ms). These runs show lower memory use with no clear change in version sort speed.
+
+Output bytes and status matched GNU with fallback blocked on all nine workloads. The version list also matched with `-Vs`, `-Vu` and `-Vr`. Separate checks covered ties, keys with 131,072 digits, restricted address space and overwriting the input after the first 64 output bytes.
+
 ## Finding the last 20 lines
 
 On December 29, 2026, `tail -n 20 t` ran on CPU 1 of an AMD EPYC 7B13 at nice level 15. Both full bcore builds used Blood 0.0.23, clang 19 and musl. Each round shuffled two copies of each command 110 times, with the input from `test/speed.py` in tmpfs and output to `/dev/null`. The table gives median wall time in microseconds from launch through exit for each round. Output and status matched GNU 9.7 with fallback blocked. Toybox was unavailable.

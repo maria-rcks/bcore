@@ -94,7 +94,7 @@ def _(w):
 def _(w):
     write("e", b"\n" * 115200); write("h", b"".join(b"%d a%d\n" % (i * 7919 % 99991, i % 77) for i in range(150000))); got = []
     for kb in range(5600, 16000, 400):
-        for words in (["sort", "-u", "e"], ["sort", "-k2", "h"], ["sort", "h"]):
+        for words in (["sort", "-u", "e"], ["sort", "-k2", "h"], ["sort", "-V", "h"], ["sort", "h"]):
             if run("gnu", words, limits(AS=kb))[0] == 0: got.append((kb, words, run(w, words, limits(AS=kb))))
     return got
 @example("sums of files over 1 MB with little memory")

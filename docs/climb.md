@@ -76,7 +76,7 @@ The rows that aren't won are in [all numbers](numbers.md). Four reasons are left
 
 - **`cat` and `tail` of a large file into a pipe** stay behind uutils, see `splice` above. Three threads that prepare large pages come closest without it, and would only catch up with a reader that is itself the limit.
 - **`timeout true` and `nice true`** stay behind toybox, which starts no program.
-- **`sort`** needs the text once, 32 bytes for each line, and 32 more while it puts lines in order. Leaving the text in the file and only mapping it would save most of that, but then `sort f | (sleep 1; cat > f)` would lose the file.
+- **`sort`** keeps a copy of the text and [24 bytes per line](numbers.md#sort-memory). Radix passes use up to 24 more bytes per line. Keeping the copy lets `sort f | (sleep 1; cat > f)` finish printing even if the reader truncates the file.
 - **A new large file** from `cp`, `tee` or `>` takes the kernel the same time for everyone.
 
 ## What limits the rest

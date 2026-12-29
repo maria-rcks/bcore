@@ -92,8 +92,8 @@ pub fn sort(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         return true
     }
     if count is .None { count = .Some(std.bytes.count_byte(d, p.eol)) }
-    // The records, and the two lists that order them, are filled to the last byte. Nothing larger is taken in advance.
-    if d.len() >= SORT_THREADS && std.os.linux() { Sys.sys_memory_ahead(((count ?? 0) + 1) * 32) }
+    // Reserve the records and one temporary list of the same size.
+    if d.len() >= SORT_THREADS && std.os.linux() { Sys.sys_memory_ahead(((count ?? 0) + 1) * 24) }
     let recs = split_lines(d, p.eol, count)
     let n = recs.len()
     if p.keys.len() == 0 { sort_text(mut recs, d, 0, n) } else { sort_level(mut recs, d, p, 0, n, 0) }
@@ -366,7 +366,7 @@ priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, bare: bo
         for k in p.keys { if k.translated() { text = d.len() * 2 } }
         let lines = if count is .Some(n) { n + 1 } else { std.bytes.count_byte(d, p.eol) }
         count = .Some(lines)
-        if text + lines * 64 > (if limit < SORT_MEMORY { limit } else { SORT_MEMORY }) { good = false }
+        if text + lines * 48 > (if limit < SORT_MEMORY { limit } else { SORT_MEMORY }) { good = false }
     }
     if good { return true }
     if c.read_in { sort_unread(mut c, p, bare, d.view_range(had_from, had_to), began) }
@@ -575,23 +575,23 @@ priv fn sort_level(mut recs: Vec<Rec>, d: [u8], p: SortPlan, lo: u64, hi: u64, l
     let k = p.keys[level]
     for i in lo..hi {
         let r = recs[i]
-        let end = if level == 0 { r.to } else { std.bytes.find_byte(d, r.line, d.len(), p.eol) }
+        let end = if level == 0 { r.to.to_u64() } else { std.bytes.find_byte(d, r.line, d.len(), p.eol) }
         let (from, to) = sort_span(d, r.line, end, k, p.sep)
-        recs[i].from = from
-        recs[i].to = to
+        recs[i].from = from.to_u32()
+        recs[i].to = to.to_u32()
     }
     if k.translated() {
         // The keys as they compare, one after the other.
         let size: u64 = 0
-        for i in lo..hi { size += recs[i].to - recs[i].from }
+        for i in lo..hi { size += recs[i].to.to_u64() - recs[i].from.to_u64() }
         let room = size + 64
         let side = std.bytes.Bytes.zeroed(room)
         let n: u64 = 0
         for i in lo..hi {
             let from = n
-            n = p.changes[level].take(d, recs[i].from, recs[i].to, mut side.slice_mut(0, room), n)
-            recs[i].from = from
-            recs[i].to = n
+            n = p.changes[level].take(d, recs[i].from.to_u64(), recs[i].to.to_u64(), mut side.slice_mut(0, room), n)
+            recs[i].from = from.to_u32()
+            recs[i].to = n.to_u32()
         }
         if p.changes[level].up is .Some(m) { m.apply(mut side.slice_mut(0, n)) }
         sort_keyed(mut recs, d, side, p, lo, hi, level)
@@ -625,7 +625,7 @@ priv fn sort_keyed(mut recs: Vec<Rec>, d: [u8], t: [u8], p: SortPlan, lo: u64, h
         while i < hi {
             let j = i + 1
             while j < hi && recs[j].pre == recs[i].pre { j += 1 }
-            if j - i > 1 { std.slice.sort_by(mut recs.items.slice_mut(i, j)) { (a: Rec, b: Rec) -> Ordering => sort_compare(t[a.from..a.to], t[b.from..b.to], k) } }
+            if j - i > 1 { std.slice.sort_by(mut recs.items.slice_mut(i, j)) { (a: Rec, b: Rec) -> Ordering => sort_compare(t[a.from.to_u64()..a.to.to_u64()], t[b.from.to_u64()..b.to.to_u64()], k) } }
             i = j
         }
     }
@@ -649,17 +649,17 @@ priv fn sort_keyed(mut recs: Vec<Rec>, d: [u8], t: [u8], p: SortPlan, lo: u64, h
 priv fn sort_near(recs: Vec<Rec>, t: [u8], from: u64, hi: u64) -> u64 {
     let to = if hi - from < 32 { hi } else { from + 32 }
     let sum: u64 = 0
-    for i in from..to { if recs[i].from < t.len() { sum = sum ^ t[recs[i].from].to_u64() } }
+    for i in from..to { if recs[i].from.to_u64() < t.len() { sum = sum ^ t[recs[i].from.to_u64()].to_u64() } }
     let _ = sum.black_box()
     to
 }
 
 @inline
 priv fn sort_same(t: [u8], a: Rec, b: Rec, k: SortKey) -> bool {
-    if k.kind == .Text { return a.pre == b.pre && a.to - a.from == b.to - b.from && std.bytes.eq(t[a.from..a.to], t[b.from..b.to]) }
+    if k.kind == .Text { return a.pre == b.pre && a.to - a.from == b.to - b.from && std.bytes.eq(t[a.from.to_u64()..a.to.to_u64()], t[b.from.to_u64()..b.to.to_u64()]) }
     // Equal versions stay together through every prefix split. Different groups can reuse a
     // prefix, so a match still needs the full comparison.
-    a.pre == b.pre && sort_compare(t[a.from..a.to], t[b.from..b.to], k) is .Equal
+    a.pre == b.pre && sort_compare(t[a.from.to_u64()..a.to.to_u64()], t[b.from.to_u64()..b.to.to_u64()], k) is .Equal
 }
 
 /// Lines that no key tells apart.
@@ -679,8 +679,8 @@ priv fn sort_last(mut recs: Vec<Rec>, d: [u8], p: SortPlan, lo: u64, hi: u64) {
         return
     }
     for i in lo..hi {
-        recs[i].from = recs[i].line
-        recs[i].to = std.bytes.find_byte(d, recs[i].line, d.len(), p.eol)
+        recs[i].from = recs[i].line.to_u32()
+        recs[i].to = std.bytes.find_byte(d, recs[i].line, d.len(), p.eol).to_u32()
     }
     sort_text(mut recs, d, lo, hi)
     if p.reverse { sort_turn(mut recs, lo, hi) }
@@ -720,9 +720,9 @@ priv fn sort_print(mut c: Ctx, p: SortPlan, d: [u8], recs: Vec<Rec>) needs { Sys
         if whole && p.unique && i > 0 {
             let b = if p.reverse { recs[n - i] } else { recs[i - 1] }
             // `sort_text` gives equal lines equal numbers.
-            if b.pre == r.pre && b.to - b.from == r.to - r.from && std.bytes.eq(d[b.from..b.to], d[r.from..r.to]) { continue }
+            if b.pre == r.pre && b.to - b.from == r.to - r.from && std.bytes.eq(d[b.from.to_u64()..b.to.to_u64()], d[r.from.to_u64()..r.to.to_u64()]) { continue }
         }
-        let end = if whole { r.to } else { std.bytes.find_byte(d, r.line, d.len(), p.eol) }
+        let end = if whole { r.to.to_u64() } else { std.bytes.find_byte(d, r.line, d.len(), p.eol) }
         c.put(d[r.line..end + 1])
         size = end + 1 - r.line
     }
@@ -980,19 +980,19 @@ priv fn sort_prime(mut recs: Vec<Rec>, t: [u8], lo: u64, hi: u64, k: SortKey) ->
     let flip: u64 = if k.reverse { std.u64.MAX } else { 0 }
     let exact = true
     if k.kind == .Month {
-        for i in lo..hi { recs[i].pre = sort_month(t[recs[i].from..recs[i].to]) ^ flip }
+        for i in lo..hi { recs[i].pre = sort_month(t[recs[i].from.to_u64()..recs[i].to.to_u64()]) ^ flip }
         return true
     }
     // Whole numbers as they are take the fewest passes.
     let whole = true
     for i in lo..hi {
-        let .Some(v) = sort_whole(t, recs[i].from, recs[i].to, k) else { whole = false; break }
+        let .Some(v) = sort_whole(t, recs[i].from.to_u64(), recs[i].to.to_u64(), k) else { whole = false; break }
         recs[i].pre = v ^ flip
     }
     if whole { return true }
     for i in lo..hi {
-        let n = sort_number(t[recs[i].from..recs[i].to], k)
-        recs[i].pre = sort_scaled(t[recs[i].from..recs[i].to], n, mut exact) ^ flip
+        let n = sort_number(t[recs[i].from.to_u64()..recs[i].to.to_u64()], k)
+        recs[i].pre = sort_scaled(t[recs[i].from.to_u64()..recs[i].to.to_u64()], n, mut exact) ^ flip
     }
     exact
 }
@@ -1203,18 +1203,18 @@ priv fn sort_version_group(mut recs: Vec<Rec>, t: [u8], lo: u64, hi: u64, k: Sor
     if hi - lo < 2 { return }
     if hi - lo >= 24 && round < 32 {
         let a = recs[lo]
-        let class = sort_version_class(t[a.from..a.to])
-        let same = sort_stem(t[a.from..a.to])
+        let class = sort_version_class(t[a.from.to_u64()..a.to.to_u64()])
+        let same = sort_stem(t[a.from.to_u64()..a.to.to_u64()])
         for i in lo + 1..hi {
-            let b: [u8] = t[recs[i].from..recs[i].to]
+            let b: [u8] = t[recs[i].from.to_u64()..recs[i].to.to_u64()]
             if same == 0 || sort_version_class(b) != class { same = 0; break }
             let stem = sort_stem(b)
-            same = std.bytes.common_prefix_len(t[a.from..a.from + same], b[..stem])
+            same = std.bytes.common_prefix_len(t[a.from.to_u64()..a.from.to_u64() + same], b[..stem])
         }
         // A number counts as a whole.
-        while same > 0 && sort_digit(t[a.from + same - 1]) { same -= 1 }
+        while same > 0 && sort_digit(t[a.from.to_u64() + same - 1]) { same -= 1 }
         let flip: u64 = if k.reverse { std.u64.MAX } else { 0 }
-        for i in lo..hi { recs[i].pre = sort_version_pre(t[recs[i].from..recs[i].to], same) ^ flip }
+        for i in lo..hi { recs[i].pre = sort_version_pre(t[recs[i].from.to_u64()..recs[i].to.to_u64()], same) ^ flip }
         sort_by_pre(mut recs, lo, hi)
         if recs[lo].pre != recs[hi - 1].pre {
             let i = lo
@@ -1227,7 +1227,7 @@ priv fn sort_version_group(mut recs: Vec<Rec>, t: [u8], lo: u64, hi: u64, k: Sor
             return
         }
     }
-    std.slice.sort_by(mut recs.items.slice_mut(lo, hi)) { (a: Rec, b: Rec) -> Ordering => sort_compare(t[a.from..a.to], t[b.from..b.to], k) }
+    std.slice.sort_by(mut recs.items.slice_mut(lo, hi)) { (a: Rec, b: Rec) -> Ordering => sort_compare(t[a.from.to_u64()..a.to.to_u64()], t[b.from.to_u64()..b.to.to_u64()], k) }
 }
 
 /// The class and as much of the text before the suffix as fits, from `skip` on: nine bits for a rank, and for a
