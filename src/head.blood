@@ -281,13 +281,14 @@ pub fn lines_cut(mut c: Ctx, fd: i32, span: LinesSpan, count: u64, eol: u8, mut 
         let piece = if size < LINES_LOOK { size } else { LINES_LOOK }
         // Of the first piece nothing has to be left. The original takes that for a file which ends there.
         if !first && from + buf.len() + piece <= to { gone = true }
-        first = false
         // The end of the last line starts no other line. After a cut that is another line than it was.
         let len = if last && buf.len() > 0 { buf.len() - 1 } else { buf.len() }
         if buf.len() > 0 { last = false }
         if lines_back(buf.view_range(0, len), mut left, eol) is .Some(k) { return LinesCut { start: from + k, block: from, gone } }
         to = from
-        size = 131072
+        // A short suffix often needs just one more block. Read farther back only for longer searches.
+        size = if first { LINES_LOOK } else { 131072 }
+        first = false
     }
     LinesCut { start: span.at, block: to, gone }
 }

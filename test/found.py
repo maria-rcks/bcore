@@ -18,6 +18,17 @@ def run(who, words, before=None, env=ENV, **k):
 def write(name, data):
     with open(name, "wb") as f: f.write(data)
 
+@example("head and tail find the last 20 lines across an 8 KiB boundary")
+def _(w):
+    got = []
+    for cut in (262143, 262144, 262145):
+        for end in (b"", b"\n"):
+            # The separator just before the suffix falls in either the second or third read from the end.
+            write("suffix", b"p" * (cut - 1) + b"\n" + b"x" * 8192 + b"\n" + b"y\n" * 18 + b"z" + end)
+            for tool, count in (("tail", "20"), ("head", "-20")):
+                got.append(run(w, [tool, "-n", count, "suffix"]))
+    return got
+
 # A file that changes while it is read.
 
 def cut(who, words, name, size, to, wait=.15):

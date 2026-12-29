@@ -81,6 +81,19 @@ Each cell gives the median microseconds from launch through exit for two runs on
 
 Both large files took 56–58% less time. The 128-file call improved by 19–21%. A single 960-byte file was 2.8% faster in one run and 5.2% slower in the other. In a further 1,800 pairs with the starting program shuffled, the median was 370 µs before and 373 µs after. There was no consistent speedup for one small file.
 
+## Finding the last 20 lines
+
+On December 29, 2026, `tail -n 20 t` ran on CPU 1 of an AMD EPYC 7B13 at nice level 15. Both full bcore builds used Blood 0.0.23, clang 19 and musl. Each round shuffled two copies of each command 110 times, with the input from `test/speed.py` in tmpfs and output to `/dev/null`. The table gives median wall time in microseconds from launch through exit for each round. Output and status matched GNU 9.7 with fallback blocked. Toybox was unavailable.
+
+| Input | Before (`573c52d`) | Smaller second read | GNU 9.7 |
+|---|---:|---:|---:|
+| `--big` | 388 / 387 | 280 / 277 | 1,107 / 1,106 |
+| `--big --other` | 276 / 265 | 272 / 266 | 1,096 / 1,058 |
+| Small | 269 / 264 | 266 / 266 | 1,073 / 1,077 |
+| Small `--other` | 267 / 271 | 269 / 266 | 1,069 / 1,085 |
+
+The standard large file ends 288 bytes into a block. Finding the last 1,118 bytes took another 8 KiB read in place of 128 KiB. Median minor faults fell from 45 to 13 and CPU time from 297 to 189 µs. The median paired saving of 110 µs exceeded the 25 µs median absolute gap between duplicate calls. All three other inputs fit the requested lines in the first read. Longer searches still use 128 KiB blocks after the second read and can need an extra seek.
+
 ## Copying from line 100 into a pipe
 
 On December 28, 2026, a focused build of `41208b5` dispatched only `cat` and `tail`. The writer and reader shared CPU 1 of an AMD EPYC 7B13 at nice level 15. These are median milliseconds for nine shuffled rounds using the `--big` inputs, 64 KiB pipe reader and output checks from `test/speed.py`, with the files in tmpfs. Both outputs matched GNU 9.7.
