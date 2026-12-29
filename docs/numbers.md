@@ -129,6 +129,27 @@ The new `-V` finished ahead of GNU in all 32 pairs. Its peak was within about 1 
 
 Output bytes and status matched GNU with fallback blocked on all nine workloads. The version list also matched with `-Vs`, `-Vu` and `-Vr`. Separate checks covered ties, keys with 131,072 digits, restricted address space and overwriting the input after the first 64 output bytes.
 
+## Counting lines
+
+On December 29, 2026, `wc -l t` at `f20e76f` took 40.9 ms against GNU 9.7's 44.2 ms on the standard large file and 15.2 against 17.2 ms on `--other` (24 calls each). Both read 256 KiB at a time. On the standard file bcore spent a median 37.4 ms in the kernel and 2.9 ms in user space, which includes scanning the bytes. On `--other` the split was 13.1 and 1.5 ms. These are separate medians from `wait4`. uutils was unavailable, so this comparison cannot settle the earlier three-way tie.
+
+A trial reduced reads to 32 KiB only for line counts with or without byte counts. Both full bcore builds used Blood 0.0.23, clang 19 and musl and were 1,038,040 bytes each. GNU's standalone `wc` was 68,048 bytes. The files came from `test/speed.py` in tmpfs, one at a time. All calls ran on CPU 1 of an AMD EPYC 7B13 at nice level 15 with `LC_ALL=C.UTF-8` and output to `/dev/null`. The first round shuffled two calls per program 12 times for large line counts, 3 times for large controls and 50 times for small inputs. The second round repeated each shuffle in reverse order.
+
+The table gives median wall times in milliseconds for each round. CPU time and peak RSS list the original build, trial and GNU in that order. CPU time combines both rounds. Peak RSS came from `VmHWM` at exit in a separate call. Slower pairs count trial calls that took longer than the original build.
+
+| `wc -l t` | 256 KiB | 32 KiB | GNU 9.7 | CPU ms | Peak KiB | Slower pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| `--big` | 45.49 / 46.54 | 48.32 / 48.28 | 48.51 / 49.16 | 45.06 / 47.38 / 47.77 | 388 / 148 / 2,428 | 43/48 |
+| `--big --other` | 17.36 / 17.40 | 18.02 / 18.04 | 19.36 / 19.58 | 16.86 / 17.49 / 18.93 | 388 / 144 / 2,432 | 40/48 |
+| Small | 0.294 / 0.273 | 0.290 / 0.279 | 1.549 / 1.434 | 0.182 / 0.184 / 1.349 | 148 / 144 / 2,392 | 113/200 |
+| Small `--other` | 0.288 / 0.290 | 0.292 / 0.298 | 1.568 / 1.519 | 0.188 / 0.190 / 1.402 | 148 / 140 / 2,532 | 96/200 |
+
+On the two large files the trial raised the number of data reads from 768 to 6,141 and from 291 to 2,328. Median paired slowdowns were 2.41 and 0.63 ms, larger than the median absolute gaps between duplicate calls to either build (at most 1.10 and 0.42 ms). The original build lost 2 and 0 pairs to GNU. The trial lost 16 and 2. On the small files median paired differences were under 8 µs with duplicate gaps of 26–37 µs.
+
+Plain `wc` still used 256 KiB reads. It went from 59.0 to 60.6 ms and 162.4 to 167.6 ms on the two large files, slower in 9 and 8 of 12 pairs. `wc -m` went from 45.6 to 45.4 ms and 24.1 to 24.0 ms, slower in 6 of 12 pairs each. On the small files the median paired difference for either control was under 5 µs. Output bytes, diagnostics and status matched GNU with fallback blocked on all twelve workloads. The 256 KiB reads stayed in place.
+
+Both builds also matched GNU with fallback blocked in 214 checks covering interrupted reads, fragmented pipes, stdin offsets, binary data, missing final newlines and counts across block boundaries. The retained build passed all 11 `wc` calls in `test/forms.txt` on generated inputs.
+
 ## Finding the last 20 lines
 
 On December 29, 2026, `tail -n 20 t` ran on CPU 1 of an AMD EPYC 7B13 at nice level 15. Both full bcore builds used Blood 0.0.23, clang 19 and musl. Each round shuffled two copies of each command 110 times, with the input from `test/speed.py` in tmpfs and output to `/dev/null`. The table gives median wall time in microseconds from launch through exit for each round. Output and status matched GNU 9.7 with fallback blocked. Toybox was unavailable.
