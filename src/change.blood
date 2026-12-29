@@ -559,7 +559,7 @@ priv fn cp_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
 }
 
 @derive(Copy, Eq)
-priv enum CpStep { Clone, Copy, Read, Write, Extend }
+priv enum CpStep { Clone, Copy, Read, Write, Extend, SeekSource, SeekTarget }
 
 priv struct CpFailure { step: CpStep, code: i32 }
 
@@ -578,12 +578,11 @@ priv fn cp_one(mut c: Ctx, from: [u8], dir: i32, to: [u8], last: [u8]) -> bool n
     if dst < 0 { let _ = Sys.sys_close(src); return false }
     let clone: i32 = try { Sys.sys_ioctl(dst, 0x40049409, src.to_u64())? } catch { std.os.Errno { code } => code }
     let failed = CpFailure { step: .Clone, code: 0 }
-    let done = true
     // A clone can fail because the disk can't share data, or because it can't store it.
     if clone == 5 || clone == 28 || clone == 122 { failed.code = clone }
     else if clone != 0 {
-        done = try { cp_data(src, dst, a.i)? } catch {
-            CpFailure { step, code } => { failed = CpFailure { step, code }; true }
+        try { cp_data(src, dst, a.i)? } catch {
+            CpFailure { step, code } => { failed = CpFailure { step, code } }
         }
     }
     // Linux releases the descriptor even on EINTR. Report it once (musl hides it).
@@ -610,6 +609,9 @@ priv fn cp_one(mut c: Ctx, from: [u8], dir: i32, to: [u8], last: [u8]) -> bool n
                 m.push_bytes(quoted(from, true))
                 m.push_str(" to ")
                 m.push_bytes(quoted(target, true))
+            } else if failed.step == .SeekSource || failed.step == .SeekTarget {
+                m.push_str("cannot lseek ")
+                m.push_bytes(quoted(if failed.step == .SeekSource { from } else { target.view_of() }, true))
             } else if failed.step == .Read {
                 m.push_str("error reading ")
                 m.push_bytes(quoted(from, true))
@@ -624,16 +626,13 @@ priv fn cp_one(mut c: Ctx, from: [u8], dir: i32, to: [u8], last: [u8]) -> bool n
             m.push_bytes(quoted(target, true))
             c.complain(m, closed)
         }
-        done = true
     }
     if source_closed != 0 {
         let m = own(b"failed to close ")
         m.push_bytes(quoted(from, true))
         c.complain(m, source_closed)
-        done = true
     }
-    if !done && fresh { let _ = files_unlink(dir, cpath(to), 0) }
-    done
+    true
 }
 
 /// A negative result asks the caller to use reads and writes. Once any bytes of this
@@ -657,37 +656,83 @@ priv fn cp_block(src: i32, dst: i32, mut buf: std.bytes.Bytes, size: u64) -> u64
 }
 
 /// Copies the file, using a buffer where the kernel can't copy it directly.
-priv fn cp_data(src: i32, dst: i32, i: Info) -> bool needs { Sys, std.os.Libc } fails { CpFailure } {
-    if !i.full { if cp_holes(src, dst, i.size)? is .Some(done) { return done } }
+priv fn cp_data(src: i32, dst: i32, i: Info) needs { Sys, std.os.Libc } fails { CpFailure } {
+    if !i.full { cp_holes(src, dst, i.size)?; return }
     let done: u64 = 0
     // Files in `/proc` say they are empty, and only reading shows what they hold.
     while i.size > 0 {
         let n = cp_range(src, dst, 1 << 30, done == 0)?
-        if n == 0 && done >= i.size { return true }
+        if n == 0 && done >= i.size { return }
         if n <= 0 { break }
         done += n.to_u64()
     }
     let buf = std.bytes.Bytes.with_capacity(262144)
     while cp_block(src, dst, mut buf, 262144)? > 0 {}
-    true
 }
 
-/// Copies a file that takes less room than it is long: what holds data, with the same holes between. `None` if the
-/// disk can't tell where they are, and then nothing has been copied.
-priv fn cp_holes(src: i32, dst: i32, size: u64) -> Option<bool> needs { Sys, std.os.Libc } fails { CpFailure } {
+/// Skips a hole between two runs of data in the output.
+priv fn cp_skip(dst: i32, amount: u64) needs { Sys, std.os.Libc } fails { CpFailure } {
+    try { let _ = Sys.sys_lseek(dst, amount.to_i64(), std.os.SEEK_CUR)? } catch {
+        std.os.Errno { code } => fail CpFailure { step: .SeekTarget, code }
+    }
+}
+
+/// Seeking past the end alone doesn't extend a file.
+priv fn cp_extend(dst: i32, size: u64) needs { Sys, std.os.Libc } fails { CpFailure } {
+    try { let _ = Sys.sys_ftruncate(dst, size.to_i64())? } catch { std.os.Errno { code } => fail CpFailure { step: .Extend, code } }
+}
+
+/// Without SEEK_DATA, skip runs of zero blocks. A hole may span several buffers.
+priv fn cp_scan(src: i32, dst: i32) needs { Sys, std.os.Libc } fails { CpFailure } {
+    let block: u64 = if file_info(dst) is .Some(i) && i.block <= 262144 { i.block } else { 4096 }
+    let zeros = std.bytes.Bytes.zeroed(block)
+    let buf = std.bytes.Bytes.with_capacity(262144)
+    let total: u64 = 0
+    let skip: u64 = 0
+    loop {
+        let n = try { fill(mut buf, src, 262144)? } catch { std.os.Errno { code } => fail CpFailure { step: .Read, code } }
+        if n == 0 { break }
+        let start: u64 = 0
+        let at: u64 = 0
+        while at <= n {
+            let end = if n - at < block { n } else { at + block }
+            if at == n || std.bytes.eq(buf.view_range(at, end), zeros.view_range(0, end - at)) {
+                if start < at {
+                    if skip != 0 { cp_skip(dst, skip)?; skip = 0 }
+                    try { write_all(dst, buf.view_range(start, at))? } catch { std.os.Errno { code } => fail CpFailure { step: .Write, code } }
+                }
+                skip += end - at
+                start = end
+            }
+            if at == n { break }
+            at = end
+        }
+        total += n
+        continue()
+    }
+    if skip != 0 { cp_skip(dst, skip)?; cp_extend(dst, total)? }
+}
+
+/// Copies the extents of a sparse file, leaving the same holes between them.
+priv fn cp_holes(src: i32, dst: i32, size: u64) needs { Sys, std.os.Libc } fails { CpFailure } {
     let buf = std.bytes.Bytes.new()
     let at: u64 = 0
-    while at < size {
-        // 3 and 4 are SEEK_DATA and SEEK_HOLE.
-        let failed: i32 = 0
-        let from: i64 = try { Sys.sys_lseek(src, at.to_i64(), 3)? } catch { std.os.Errno { code } => { failed = code; -1 } }
-        // ENXIO: only a hole is left.
-        if failed == 6 { break }
-        if failed != 0 { return if at == 0 { .None } else { .Some(false) } }
-        let to = seek(src, from, 4) ?? size
-        if to <= from.to_u64() { return .Some(false) }
-        if seek(src, from, std.os.SEEK_SET) is .None { return .Some(false) }
-        if seek(dst, from, std.os.SEEK_SET) is .None { return .Some(false) }
+    while at <= size {
+        // ENXIO means there is no more data (SEEK_DATA), or no more holes (SEEK_HOLE).
+        let from = try { Sys.sys_lseek(src, at.to_i64(), 3)? } catch {
+            std.os.Errno { code } if code == 6 => break
+            std.os.Errno { code } if at == 0 && (code == 22 || code == 95) => { cp_scan(src, dst)?; return }
+            std.os.Errno { code } => fail CpFailure { step: .SeekSource, code }
+        }
+        let to = try { Sys.sys_lseek(src, from, 4)?.to_u64() } catch {
+            std.os.Errno { code } if code == 6 => size
+            std.os.Errno { code } => fail CpFailure { step: .SeekSource, code }
+        }
+        if from.to_u64() < at || to <= from.to_u64() { fail CpFailure { step: .SeekSource, code: 5 } }
+        try { let _ = Sys.sys_lseek(src, from, std.os.SEEK_SET)? } catch {
+            std.os.Errno { code } => fail CpFailure { step: .SeekSource, code }
+        }
+        if from.to_u64() > at { cp_skip(dst, from.to_u64() - at)? }
         let left = to - from.to_u64()
         let kernel = true
         while left > 0 {
@@ -698,16 +743,13 @@ priv fn cp_holes(src: i32, dst: i32, size: u64) -> Option<bool> needs { Sys, std
                 let got = cp_block(src, dst, mut buf, if left < 262144 { left } else { 262144 })?
                 n = got.to_i64()
                 // The file got shorter meanwhile.
-                if n == 0 { return .Some(true) }
+                if n == 0 { return }
             }
             left -= n.to_u64()
         }
         at = to
     }
-    if at < size {
-        try { let _ = Sys.sys_ftruncate(dst, size.to_i64())? } catch { std.os.Errno { code } => fail CpFailure { step: .Extend, code } }
-    }
-    .Some(true)
+    if at < size { cp_extend(dst, size)? }
 }
 
 priv fn mv_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {

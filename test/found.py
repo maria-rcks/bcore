@@ -120,6 +120,45 @@ def _(w):
                     got.append((existing, op, name, error, p.returncode, p.stdout, p.stderr, first.read(), second.read()))
     return got
 
+@example("cp stops at a failed sparse seek and keeps earlier extents")
+def _(w):
+    got = []
+    for name, when, seek in (
+        ("in", 1, "0, SEEK_DATA"), ("in", 2, "8192, SEEK_HOLE"), ("in", 3, "8192, SEEK_SET"),
+        ("in", 4, "12288, SEEK_DATA"), ("in", 5, "36864, SEEK_HOLE"), ("in", 6, "36864, SEEK_SET"),
+        ("out/in", 1, "8192, SEEK_CUR"), ("out/in", 2, "24576, SEEK_CUR"),
+    ):
+        errors = [("EIO", ""), ("EIO", "+")]
+        if name == "in" and when == 1: errors += [("EINVAL", ""), ("EOPNOTSUPP", "")]
+        if name == "in" and when in (4, 5): errors += [("ENXIO", ""), ("EINVAL", "")]
+        for error, repeat in errors:
+            with tempfile.TemporaryDirectory(dir=top) as d:
+                scan = when == 1 and error in ("EINVAL", "EOPNOTSUPP")
+                with open(d + "/in", "wb") as f:
+                    f.truncate(1 << 20 if scan else 131072)
+                    for offset in (8192, 36864, 110592):
+                        f.seek(offset)
+                        f.write(b"x" * 4096)
+                    if scan:
+                        f.seek(3 << 18)
+                        f.write(b"after a long hole")
+                write(d + "/next", b"second")
+                os.mkdir(d + "/out")
+                if repeat: write(d + "/out/in", b"old")
+                target = d + "/" + name
+                cmd = ["strace", "-f", "-qq", "-y", "-o", "log", "-P", target, "-e", "trace=lseek"]
+                if scan: cmd += ["-P", d + "/out/in"]
+                cmd += ["-e", f"inject=lseek:error={error}:when={when}{repeat}", f"{WHO[w]}/cp", "-f", "in", "next", "out/"]
+                p = subprocess.run(cmd, cwd=d, env=ENV, capture_output=True, timeout=10)
+                with open(d + "/log") as f: lines = list(f)
+                hits = [l for l in lines if "INJECTED" in l]
+                assert len(hits) == 1 and f"<{target}>, {seek})" in hits[0], hits
+                skips = [l.split(">, ")[1].split(",")[0] for l in lines if "SEEK_CUR" in l]
+                with open(d + "/in", "rb") as src, open(d + "/out/in", "rb") as first, open(d + "/out/next", "rb") as second:
+                    got.append((name, when, error, repeat, skips, p.returncode, p.stdout, p.stderr, os.fstat(first.fileno()).st_blocks,
+                                first.read(), second.read(), src.read()))
+    return got
+
 # A file that changes while it is read.
 
 def cut(who, words, name, size, to, wait=.15):
