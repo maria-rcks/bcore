@@ -1,6 +1,6 @@
 /// The commands that change files: `mkdir`, `touch`, `mktemp`, `tee`, `ln`, `chmod`, `cp`, `mv` and `rm`.
 ///
-/// Only the plain path to success is here. At the first surprise the original gets the operand at hand
+/// At the first unhandled case the original gets the operand at hand
 /// and all after it, so every operand is finished, untouched or safe to do again by then. What the
 /// original would remember from earlier operands is checked before anything changes.
 namespace bcore
@@ -542,13 +542,24 @@ priv fn cp_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if n > 2 && files_clash(p.rest) { return false }
     for i in 0..n - 1 {
         let to = if dir == HERE { own(last) } else { files_base(p.rest[i]) }
-        if to.len() == 0 || !cp_one(p.rest[i], dir, to) { return files_hand(mut c, if p.hits.len() > 0 { "-f" } else { "" }, 0, p.rest, i) }
+        if to.len() == 0 || !cp_one(mut c, p.rest[i], dir, to, last) {
+            // If an earlier copy failed, a successful handover must not erase its exit status.
+            if c.status != 0 {
+                let pid = try { Sys.sys_fork()? } catch { std.os.Errno { code } => { c.complain("cannot fork", code); return true } }
+                if pid > 0 {
+                    let status: i32 = 0
+                    let _ = Sys.sys_waitpid(pid, mut status, 0)
+                    return true
+                }
+            }
+            return files_hand(mut c, if p.hits.len() > 0 { "-f" } else { "" }, 0, p.rest, i)
+        }
     }
     true
 }
 
-/// Copies one plain file. Where it fails, the original finds the place as it was, or a file it may empty again.
-priv fn cp_one(from: [u8], dir: i32, to: [u8]) -> bool needs { Sys, std.os.Libc } {
+/// Copies one plain file. A reported transfer error leaves the partial file in place.
+priv fn cp_one(mut c: Ctx, from: [u8], dir: i32, to: [u8], last: [u8]) -> bool needs { Sys, std.os.Libc } {
     let a = files_look(HERE, from, 0)
     if !files_plain(a) { return false }
     let b = files_look(dir, to, 0)
@@ -561,22 +572,64 @@ priv fn cp_one(from: [u8], dir: i32, to: [u8]) -> bool needs { Sys, std.os.Libc 
     let dst: i32 = if same { files_open(dir, to, O_WRONLY | (if fresh { O_CREAT | O_EXCL } else { O_TRUNC }), a.i.mode & ALL) } else { -1 }
     let done = false
     if dst >= 0 {
-        done = cp_data(src, dst, a.i)
+        let clone: i32 = try { Sys.sys_ioctl(dst, 0x40049409, src.to_u64())? } catch { std.os.Errno { code } => code }
+        let failed: i32 = 0
+        // A clone can fail because the disk can't share data, or because it can't store it.
+        let clone_failed = clone == 5 || clone == 28 || clone == 122
+        if clone == 0 { done = true }
+        else if clone_failed { failed = clone }
+        else { done = try { cp_data(src, dst, a.i)? } catch { std.os.Errno { code } => { failed = code; false } } }
         if files_close(dst) != 0 { done = false }
+        if failed != 0 {
+            let target = std.bytes.Bytes.new()
+            if dir != HERE {
+                let end = last.len()
+                while end > 0 && last[end - 1] == '/' { end -= 1 }
+                target.push_bytes(last[..end])
+                target.push_byte('/')
+            }
+            target.push_bytes(to)
+            let m = std.bytes.Bytes.new()
+            if clone_failed {
+                m.push_str("failed to clone ")
+                m.push_bytes(quoted(target, true))
+                m.push_str(" from ")
+                m.push_bytes(quoted(from, true))
+            } else {
+                m.push_str("error copying ")
+                m.push_bytes(quoted(from, true))
+                m.push_str(" to ")
+                m.push_bytes(quoted(target, true))
+            }
+            c.complain(m, failed)
+            done = true
+        }
         if !done && fresh { let _ = files_unlink(dir, cpath(to), 0) }
     }
     let _ = Sys.sys_close(src)
     done
 }
 
-/// Has the file system share the data, or else copy it, and moves the bytes itself only where it does neither.
-priv fn cp_data(src: i32, dst: i32, i: Info) -> bool needs { Sys, std.os.Libc } {
-    if Sys.sys_ioctl(dst, 0x40049409, src.to_u64()) == 0 { return true }
-    if !i.full { if cp_holes(src, dst, i.size) is .Some(done) { return done } }
+/// A negative result asks the caller to use reads and writes. Once any bytes of this
+/// range were copied, only an interrupted call can be retried.
+priv fn cp_range(src: i32, dst: i32, size: u64, first: bool) -> i64 needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    loop {
+        let n = try { Sys.sys_copy_range(src, 0, dst, 0, size, 0)? } catch {
+            std.os.Errno { code } if code == EINTR => continue
+            std.os.Errno { code } if first && (code == 1 || code == 9 || code == 13 || code == 18 || code == 22 || code == 25 || code == 26 || code == 38 || code == 95) => return -1
+            _ => ?
+        }
+        break n
+    }
+}
+
+/// Copies the file, using a buffer where the kernel can't copy it directly.
+priv fn cp_data(src: i32, dst: i32, i: Info) -> bool needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    if !i.full { if cp_holes(src, dst, i.size)? is .Some(done) { return done } }
     let done: u64 = 0
     // Files in `/proc` say they are empty, and only reading shows what they hold.
     while i.size > 0 {
-        let n: i64 = try { Sys.sys_copy_range(src, 0, dst, 0, 1 << 30, 0)? } catch { std.os.Errno { .. } => -1 }
+        let n = cp_range(src, dst, 1 << 30, done == 0)?
         if n == 0 && done >= i.size { return true }
         if n <= 0 { break }
         done += n.to_u64()
@@ -590,7 +643,7 @@ priv fn cp_data(src: i32, dst: i32, i: Info) -> bool needs { Sys, std.os.Libc } 
 
 /// Copies a file that takes less room than it is long: what holds data, with the same holes between. `None` if the
 /// disk can't tell where they are, and then nothing has been copied.
-priv fn cp_holes(src: i32, dst: i32, size: u64) -> Option<bool> needs { Sys, std.os.Libc } {
+priv fn cp_holes(src: i32, dst: i32, size: u64) -> Option<bool> needs { Sys, std.os.Libc } fails { std.os.Errno } {
     let buf = std.bytes.Bytes.new()
     let at: u64 = 0
     while at < size {
@@ -608,7 +661,7 @@ priv fn cp_holes(src: i32, dst: i32, size: u64) -> Option<bool> needs { Sys, std
         let kernel = true
         while left > 0 {
             let n: i64 = -1
-            if kernel { n = try { Sys.sys_copy_range(src, 0, dst, 0, left, 0)? } catch { std.os.Errno { .. } => -1 } }
+            if kernel { n = cp_range(src, dst, left, left == to - from.to_u64())? }
             if n <= 0 {
                 kernel = false
                 n = try {

@@ -149,6 +149,7 @@ chmod
 signal
 bcore.time_of
 bcore.names_link
+bcore.cp_data
 bcore.cp_one
 pthread_sigmask
 bcore.Ctx.pass_file

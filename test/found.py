@@ -6,7 +6,7 @@ found.py OURS ORIGINALS [--only WORDS] [-v]      Needs strace, bash and room in 
 import argparse, fcntl, os, resource, shutil, signal, subprocess, sys, tempfile, time
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument("ours"); ap.add_argument("originals"); ap.add_argument("--only"); ap.add_argument("-v", action="store_true"); a = ap.parse_args()
 top = tempfile.mkdtemp(prefix="bt-found-", dir="/dev/shm"); os.chdir(top); WHO = {"gnu": os.path.abspath(a.originals), "ours": top + "/bin"}; os.mkdir("bin")
-for t in "cat head tail seq sort uniq expr md5sum sha1sum sha256sum sha384sum sha512sum b2sum true".split(): os.symlink(os.path.abspath(a.ours), "bin/" + t)
+for t in "cat cp head tail seq sort uniq expr md5sum sha1sum sha256sum sha384sum sha512sum b2sum true".split(): os.symlink(os.path.abspath(a.ours), "bin/" + t)
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}; EXAMPLES = []; LOCALES = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.lower().replace("-", "").split()
 def example(name): return lambda f: EXAMPLES.append((name, f))
 def limits(**k):
@@ -55,6 +55,39 @@ def _(w):
                                stderr=subprocess.PIPE, env=ENV, preexec_fn=before, timeout=5)
             with open(name, "rb") as result:
                 got.append((p.returncode, p.stderr, src.tell(), dst.tell(), result.read()))
+    return got
+
+@example("cp reports failed transfers and keeps the bytes already copied")
+def _(w):
+    got = []
+    for op, error, when in (("ioctl", "ENOSPC", 1), ("copy_file_range", "EIO", 1),
+                            ("copy_file_range", "EINTR", 1), ("copy_file_range", "EXDEV", 2),
+                            ("copy_file_range", "EIO", 2)):
+        with tempfile.TemporaryDirectory(dir=top) as d:
+            write(d + "/in", bytes(range(256)) * 512)
+            write(d + "/next", b"second")
+            os.mkdir(d + "/out")
+            cmd = ["strace", "-f", "-qq", "-o", "log", "-e", "trace=ioctl,copy_file_range,execve"]
+            if op == "copy_file_range": cmd += ["-e", "inject=ioctl:error=EOPNOTSUPP"]
+            cmd += ["-e", f"inject={op}:error={error}:when={when}", f"{WHO[w]}/cp", "in", "next", "out/"]
+            p = subprocess.run(cmd, cwd=d, env=ENV, capture_output=True, timeout=10)
+            with open(d + "/log") as f: trace = f.read()
+            assert trace.count("execve(") == 1 and any(op + "(" in line and "INJECTED" in line for line in trace.splitlines())
+            with open(d + "/out/in", "rb") as first, open(d + "/out/next", "rb") as second:
+                got.append((op, error, when, p.returncode, p.stdout, p.stderr, first.read(), second.read()))
+    # A real short copy followed by a successful -f handover still has to fail.
+    with tempfile.TemporaryDirectory(dir=top) as d:
+        write(d + "/in", b"x" * 8192)
+        write(d + "/next", b"second")
+        os.mkdir(d + "/out")
+        write(d + "/out/next", b"old")
+        os.chmod(d + "/out/next", 0o444)
+        def before():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            limits(FSIZE=5)()
+        result = run(w, ["cp", "-f", "in", "next", "out"], before, cwd=d)
+        with open(d + "/out/in", "rb") as first, open(d + "/out/next", "rb") as second:
+            got.append((result, first.read(), second.read()))
     return got
 
 # A file that changes while it is read.
