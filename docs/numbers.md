@@ -163,6 +163,25 @@ On December 29, 2026, `tail -n 20 t` ran on CPU 1 of an AMD EPYC 7B13 at nice le
 
 The standard large file ends 288 bytes into a block. Finding the last 1,118 bytes took another 8 KiB read in place of 128 KiB. Median minor faults fell from 45 to 13 and CPU time from 297 to 189 µs. The median paired saving of 110 µs exceeded the 25 µs median absolute gap between duplicate calls. All three other inputs fit the requested lines in the first read. Longer searches still use 128 KiB blocks after the second read and can need an extra seek.
 
+## Copying to a new regular file
+
+On December 29, 2026, `cat t > new` on m64's `/tmp` tmpfs took 141.4 ms at `dec4934` and 141.8 ms with GNU 9.7 on the standard large file. The earlier suite's 61.9 and 56.5 ms were on a different machine. Here both programs transferred the entire file in one `copy_file_range` call and made one more call to check for EOF. No user-space buffer carried the data. Both versions of `cp` used the same calls after tmpfs refused a clone.
+
+The next run included a fix for the offsets that `cat` leaves after checking an append to its own input or failing a buffered write from stdin. The direct copy stayed the same. Both full builds used Blood 0.0.23, clang 19 and musl and were 1,038,040 bytes. GNU's standalone `cat` was 47,592 bytes.
+
+The files came from `test/speed.py`. The parent opened a fresh destination before timing each call from launch to exit on CPU 1 of an AMD EPYC 7B13 at nice level 15 in `C.UTF-8`. Each shuffle included two calls per program. Round one had six shuffles per large input and 50 per small one. Round two reversed each order. Wall times are median milliseconds per round. CPU times are medians over both rounds, and peak RSS comes from separate runs. The last two columns list the baseline, fixed build and GNU in order.
+
+| Input | `dec4934` | Fixed offsets | GNU 9.7 | CPU ms | Peak KiB |
+|---|---:|---:|---:|---:|---:|
+| Standard | 145.85 / 152.25 | 146.12 / 151.03 | 146.68 / 149.16 | 144.97 / 144.79 / 145.17 | 396 / 396 / 1,912 |
+| `--other` | 55.38 / 55.94 | 55.78 / 56.47 | 57.19 / 57.55 | 54.63 / 54.97 / 56.26 | 396 / 396 / 1,912 |
+| Small | 0.255 / 0.245 | 0.249 / 0.243 | 1.063 / 1.037 | 0.180 / 0.177 / 0.950 | 396 / 396 / 1,844 |
+| Small `--other` | 0.248 / 0.248 | 0.252 / 0.246 | 0.993 / 0.999 | 0.175 / 0.176 / 0.905 | 400 / 396 / 1,840 |
+
+On the two large inputs, the fixed build lost 11 and 12 of 24 pairs to the baseline and 12 and 7 to GNU. Median paired changes against the baseline were −0.71 and +0.01 ms, within the 5.23 and 0.89 ms median absolute gaps between duplicate calls to the fixed build. Nearly all CPU time went to the kernel. These runs show no clear speed change.
+
+For the standard and alternate large files, the fixed build lost 4 and 5 of 8 pairs to the baseline writing to a pipe, 5 and 1 to `/dev/null`, and 5 and 4 for `cp t new`. Standard `cp` took 147.4 ms against 145.1 ms before and 146.8 ms for GNU. On small files all four comparisons had median paired changes below 6 µs. File and pipe bytes matched GNU with handover blocked.
+
 ## Copying from line 100 into a pipe
 
 On December 28, 2026, a focused build of `41208b5` dispatched only `cat` and `tail`. The writer and reader shared CPU 1 of an AMD EPYC 7B13 at nice level 15. These are median milliseconds for nine shuffled rounds using the `--big` inputs, 64 KiB pipe reader and output checks from `test/speed.py`, with the files in tmpfs. Both outputs matched GNU 9.7.

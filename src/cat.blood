@@ -59,6 +59,9 @@ pub fn cat(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
                     try {
                         if plain {
                             if target is .Some(_) && cat_copied(mut c, fd)? { c.close(fd); continue }
+                            // If a buffered write fails, the next reader inherits stdin after the
+                            // entire read. Match the original's first block for a regular output.
+                            if fd == 0 && target is .Some(_) { most = block }
                             // Reading goes on below whatever came of this: only that tells the end from an error.
                             if out_is is .Some(o) && o.memory { let _ = c.pass_file(fd, out_is, std.u64.MAX) }
                             while true {
@@ -114,7 +117,8 @@ priv fn cat_grows(fd: i32, target: Info) -> bool needs { Sys, std.os.Libc } {
     if i.ino != target.ino || i.dev != target.dev { return false }
     let from = seek(fd, 0, std.os.SEEK_CUR) ?? 0
     // 3 asks for the flags, and 1024 among them is O_APPEND.
-    let to = if Sys.sys_fd_flags(1, 3) & 1024 != 0 { i.size } else { seek(1, 0, std.os.SEEK_CUR) ?? 0 }
+    // The original leaves an append descriptor at the end even when it refuses the copy.
+    let to = if Sys.sys_fd_flags(1, 3) & 1024 != 0 { seek(1, 0, std.os.SEEK_END) ?? i.size } else { seek(1, 0, std.os.SEEK_CUR) ?? 0 }
     from < to
 }
 

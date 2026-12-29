@@ -37,6 +37,26 @@ def _(w):
                 got.append(run(w, [tool, "-n", count, "suffix"]))
     return got
 
+@example("cat leaves the file positions after an append or a short copy")
+def _(w):
+    data = bytes(range(256)) * 2400
+    got = []
+    for same, mode, start in ((True, "ab", 0), (True, "ab", len(data)), (False, "ab", 37), (False, "r+b", 37)):
+        write("source", data)
+        write("dest", b"prefix")
+        name = "source" if same else "dest"
+        def before():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            limits(FSIZE=1024 if same else 5)()
+        with open("source", "rb", buffering=0) as src, open(name, mode, buffering=0) as dst:
+            src.seek(start)
+            dst.seek(2)
+            p = subprocess.run(["cat"], executable=f"{WHO[w]}/cat", stdin=src, stdout=dst,
+                               stderr=subprocess.PIPE, env=ENV, preexec_fn=before, timeout=5)
+            with open(name, "rb") as result:
+                got.append((p.returncode, p.stderr, src.tell(), dst.tell(), result.read()))
+    return got
+
 # A file that changes while it is read.
 
 def cut(who, words, name, size, to, wait=.15):
