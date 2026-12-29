@@ -27,6 +27,7 @@ pub shareable extern service Sys {
     fn sys_read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
     fn sys_open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
     fn sys_close(fd: i32) -> i32 = "close";
+    @target(os: "linux") fn sys_close_call(nr: i64, ...fd: i64) -> i64 fails { std.os.Errno } = "syscall";
     fn sys_lseek(fd: i32, off: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
     fn sys_stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat";
     fn sys_fd_flags(fd: i32, op: i32) -> i32 = "fcntl";
@@ -136,7 +137,7 @@ pub shareable extern service Sys {
     fn sys_blake_finish(@ptr mut b: [u64], @ptr mut sum: [u8]) = "blake_finish";
     /// Ours, in `memory.c`: reads and writes once, for a small file.
     fn sys_pass_small(fd: i32) -> i64 = "pass_small";
-    fn sys_ftruncate(fd: i32, size: i64) -> i32 = "ftruncate";
+    fn sys_ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate";
     fn sys_getenv(@ptr name: [u8]) -> u64 = "getenv";
     fn sys_poll_back(@ptr mut fds: [u64], n: u64, wait: i32) -> i32 = "poll";
     @target(os: "linux") fn sys_auxval(kind: u64) -> u64 = "getauxval";

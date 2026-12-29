@@ -75,6 +75,9 @@ def _(w):
             assert trace.count("execve(") == 1 and any(op + "(" in line and "INJECTED" in line for line in trace.splitlines())
             with open(d + "/out/in", "rb") as first, open(d + "/out/next", "rb") as second:
                 got.append((op, error, when, p.returncode, p.stdout, p.stderr, first.read(), second.read()))
+    def before():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        limits(FSIZE=5)()
     # A real short copy followed by a successful -f handover still has to fail.
     with tempfile.TemporaryDirectory(dir=top) as d:
         write(d + "/in", b"x" * 8192)
@@ -82,12 +85,39 @@ def _(w):
         os.mkdir(d + "/out")
         write(d + "/out/next", b"old")
         os.chmod(d + "/out/next", 0o444)
-        def before():
-            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-            limits(FSIZE=5)()
         result = run(w, ["cp", "-f", "in", "next", "out"], before, cwd=d)
         with open(d + "/out/in", "rb") as first, open(d + "/out/next", "rb") as second:
             got.append((result, first.read(), second.read()))
+    # Restrict injection to the operand, away from the loader and the next copy.
+    # A second attempt can make a one-off error disappear or repeat a persistent one.
+    for existing in (False, True):
+        for op, name, error, when in (
+            ("close", "out/in", "EIO", "1"), ("close", "out/in", "ENOSPC", "1+"),
+            ("close", "in", "EIO", "1"), ("read", "in", "EIO", "2"),
+            ("write", "out/in", "ENOSPC", "1"), ("write", "out/in", "EIO", "2"),
+            ("write", "out/in", None, None), ("ftruncate", "out/in", "ENOSPC", "1"),
+        ):
+            with tempfile.TemporaryDirectory(dir=top) as d:
+                write(d + "/in", bytes(range(256)) * 1100)
+                if op == "ftruncate": os.truncate(d + "/in", 1 << 20)
+                write(d + "/next", b"second")
+                os.mkdir(d + "/out")
+                if existing: write(d + "/out/in", b"old")
+                target = d + "/" + name
+                cmd = ["strace", "-f", "-qq", "-y", "-o", "log", "-P", target,
+                       "-e", "trace=ioctl,copy_file_range,read,write,close,ftruncate"]
+                if op == "read": cmd += ["-P", d + "/out/in"]
+                if op != "close": cmd += ["-e", "inject=ioctl:error=EOPNOTSUPP"]
+                if op in ("read", "write"): cmd += ["-e", "inject=copy_file_range:error=EXDEV"]
+                if error: cmd += ["-e", f"inject={op}:error={error}:when={when}"]
+                cmd += [f"{WHO[w]}/cp", "-f", "in", "next", "out/"]
+                p = subprocess.run(cmd, cwd=d, env=ENV, preexec_fn=None if error else before, capture_output=True, timeout=10)
+                with open(d + "/log") as f: lines = list(f)
+                hits = [l for l in lines if op + "(" in l and f"<{target}>" in l and ("INJECTED" in l if error else l.endswith("= 5120\n"))]
+                assert len(hits) == 1, (op, name, hits)
+                if op in ("read", "write"): assert sum("copy_file_range(" in l and "EXDEV" in l for l in lines) == 1
+                with open(d + "/out/in", "rb") as first, open(d + "/out/next", "rb") as second:
+                    got.append((existing, op, name, error, p.returncode, p.stdout, p.stderr, first.read(), second.read()))
     return got
 
 # A file that changes while it is read.
