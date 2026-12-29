@@ -184,12 +184,13 @@ priv fn env_path(vars: Vec<std.bytes.Bytes>) -> Option<std.bytes.Bytes> {
 /// Options end at the first name. A missing name affects the status but doesn't stop the search.
 pub fn printenv(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     c.werr_status = 2
-    if c.words.len() == 2 && std.bytes.eq(c.words[1], b"--help") && !original_there(c.tool) {
-        c.out.push_str("Usage: printenv [-0 | --null] [NAME]...\nPrint each named value, or all NAME=value pairs. Use -0 to end each with NUL.\nExit with status 1 if any name is missing.\n")
-        return true
-    }
+    let shorts: [u8] = b"+0"
     let longs = [Long { name: "null", takes: .Nothing, id: '0' }]
-    let .Some(p) = parse(c.words, 1, b"+0", longs) else { return false }
+    let .Some(p) = parse(c.words, 1, shorts, longs) else {
+        let handled = info_option(mut c, shorts, longs, "Usage: printenv [-0 | --null] [NAME]...\nPrint each named value, or all NAME=value pairs. Use -0 to end each with NUL.\nExit with status 1 if any name is missing, 2 on error.\n")
+        if c.status == 1 { c.status = 2 }
+        return handled
+    }
     let .Some(vars) = env_entries() else { return false }
     let end: u8 = if p.hits.len() == 0 { '\n' } else { 0 }
     if p.rest.len() == 0 {

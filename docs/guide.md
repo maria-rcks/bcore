@@ -139,7 +139,7 @@ When reading from a regular file, `xargs` can read ahead of the current argument
 
 `nproc` counts CPUs in the calling process's affinity mask. As in GNU 9.7, `OMP_NUM_THREADS` can set the count and `OMP_THREAD_LIMIT` can cap it. `nproc --all` ignores both variables and affinity when the kernel lists the installed CPUs. It reads the possible CPU list in sysfs, then tries the numbered CPU lines in `/proc/stat`, then affinity. With either count, `--ignore=N` subtracts N and leaves at least one.
 
-`printenv` prints the environment in its original order. With names, it prints only the values, in argument order. An empty value prints an empty line. A missing name prints nothing and sets the exit status to 1, even if later names are found. Put `-0` or `--null` before the first name for NUL separators.
+`printenv` prints the environment in its original order. With names, it prints only the values, in argument order. An empty value prints an empty line. A missing name prints nothing and sets the exit status to 1, even if later names are found. Put `-0` or `--null` before the first name for NUL separators. An invalid option exits with status 2. After `--` or the first name, even a word starting with `-` is a name.
 
 Both tools have short `--help` text when there is no original, including in a standalone bos image.
 

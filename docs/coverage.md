@@ -30,7 +30,7 @@
 | [`chown`](guide.md#numeric-ownership-changes) | Names, ambiguous numeric IDs, options beyond `--`, directories, symlinks, special files or too few descriptors for all operands |
 | `cp` `mv` `rm` | copying folders (`cp -r`, `cp -a`), moves to another disk, `rm -ri` and `rm -I` |
 
-Command line errors, `--help` and `--version` generally go to the original. When it is absent, `chown`, `cmp`, `df`, `du`, `id`, `ls`, `nproc`, `printenv`, `pwd`, `stat`, `uname` and `xargs` have built-in help. `pwd`, `uname` and `id` also diagnose bad options themselves. Most tools also hand over the first file they can't open.
+Command line errors, `--help` and `--version` generally go to the original. When it is absent, `chown`, `cmp`, `df`, `du`, `id`, `ls`, `nproc`, `printenv`, `pwd`, `stat`, `uname` and `xargs` have built-in help. `pwd`, `uname`, `id` and `printenv` also diagnose bad options themselves. Most tools also hand over the first file they can't open.
 
 **The language matters.** In `C` and `C.UTF-8` all of the above holds. If only a part of the locale is another one, such as `LC_COLLATE`, or its characters aren't UTF-8, everything goes to the original. With `en_US.UTF-8`, which many systems set, `sort`, `uniq`, `cmp`, `ls`, `date`, `shasum`, counting words or characters with `wc`, and `tr` with classes such as `[:upper:]` go to the original as well, because only the installed locale can say how they behave. In other languages everything does.
 

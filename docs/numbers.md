@@ -16,7 +16,22 @@ These are median microseconds from process launch through exit for 300 shuffled 
 
 To repeat the five calls, run `python3 test/speed.py ./bcore /usr/bin --only nproc,printenv --runs 300`.
 
-A second check used 100 shuffled pairs with larger environments. Looking up the last of 4,096 variables with `printenv -0` took 3,289 µs in bcore and 3,731 µs in GNU, including the time to pass the environment. With 64 variables, `printenv --bad-option` took 1,433 µs in bcore and 1,237 µs in GNU. This call costs more because bcore starts GNU to report the error.
+A second check used 100 shuffled pairs with larger environments. Looking up the last of 4,096 variables with `printenv -0` took 3,289 µs in bcore and 3,731 µs in GNU, including the time to pass the environment. With 64 variables, `printenv --bad-option` took 1,433 µs in bcore and 1,237 µs in GNU. That build started GNU to report the error.
+
+### Native printenv diagnostics
+
+On December 29, 2026, CPU 1 of the same machine ran bcore at `2967173`, the native diagnostic build and GNU 9.7 at nice level 15. Each row gives median wall time in µs across two rounds of 100 shuffled triples. The synthetic environments started with `LC_ALL=C.UTF-8` and `PATH=/usr/bin`, followed by `TEST_0002=v0002` and so on up to the indicated size. Timing included passing the environment and waiting for exit. Both output streams went to `/dev/null` after checking their bytes and the exit status with fallback blocked on the new build.
+
+| Arguments | Variables | Before | Native | GNU |
+|---|---:|---:|---:|---:|
+| `--bad-option` | 64 | 1,213 | 293 | 1,083 |
+| `-00 --nu --unexpected=42` | 64 | 1,274 | 314 | 1,109 |
+| `-0` | 64 | 271 | 274 | 1,110 |
+| `-0 TEST_4095` | 4,096 | 2,395 | 2,424 | 3,058 |
+| `PATH` | 2 | 230 | 239 | 1,043 |
+| `NO_SUCH_NAME` | 64 | 255 | 258 | 1,038 |
+
+For `--bad-option`, the new build wrote the diagnostic once and exited with status 2. Median child CPU time fell from 1,101 to 205 µs and peak resident memory from 1,820 to 532 KiB. Both bcore binaries were 1,038,040 bytes. The successful calls had slightly higher wall-time medians, with the largest increase at 30 µs for the last of 4,096 variables.
 
 ## bos tool calls
 
