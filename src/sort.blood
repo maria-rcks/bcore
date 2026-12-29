@@ -657,8 +657,9 @@ priv fn sort_near(recs: Vec<Rec>, t: [u8], from: u64, hi: u64) -> u64 {
 @inline
 priv fn sort_same(t: [u8], a: Rec, b: Rec, k: SortKey) -> bool {
     if k.kind == .Text { return a.pre == b.pre && a.to - a.from == b.to - b.from && std.bytes.eq(t[a.from..a.to], t[b.from..b.to]) }
-    // Versions are numbered group by group, so theirs say nothing here.
-    (a.pre == b.pre || k.kind == .Version) && sort_compare(t[a.from..a.to], t[b.from..b.to], k) is .Equal
+    // Equal versions stay together through every prefix split. Different groups can reuse a
+    // prefix, so a match still needs the full comparison.
+    a.pre == b.pre && sort_compare(t[a.from..a.to], t[b.from..b.to], k) is .Equal
 }
 
 /// Lines that no key tells apart.
@@ -1137,6 +1138,7 @@ priv fn sort_version_class(d: [u8]) -> u64 {
 }
 
 priv fn sort_versions(a: [u8], b: [u8]) -> Ordering {
+    if std.bytes.eq(a, b) { return .Equal }
     let class = sort_version_class(a)
     let other = sort_version_class(b)
     if class != other || class < 3 { return sort_order(class, other) }

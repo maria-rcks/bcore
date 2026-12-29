@@ -81,6 +81,24 @@ Each cell gives the median microseconds from launch through exit for two runs on
 
 Both large files took 56–58% less time. The 128-file call improved by 19–21%. A single 960-byte file was 2.8% faster in one run and 5.2% slower in the other. In a further 1,800 pairs with the starting program shuffled, the median was 370 µs before and 373 µs after. There was no consistent speedup for one small file.
 
+## Version sorting
+
+On December 29, 2026, `sort -V t` ran in the C locale on CPU 1 of an AMD EPYC 7B13 at nice level 15. The earlier bcore build (`e945d50`) was already faster than GNU 9.7 here. Both bcore builds used Blood 0.0.23, clang 19 and musl. They read one file at a time from tmpfs and kept the input in memory. Output matched GNU byte for byte with fallback blocked before timing to `/dev/null`.
+
+Each cell gives the median wall time in milliseconds for round one and round two. Each shuffle included two calls to each program. A round had two shuffles per large file and four for the version list. The large files came from `test/speed.py --big`, with and without `--other`. For the 300,000 versions, `random.Random(51)` drew the first two choices in `nums` in `test/fuzz.py` until they selected 300 version lines. Restoring the state before those two draws and calling `nums` produced one batch. Repeating this 1,000 times gave 6,625,127 bytes.
+
+| Input | Before | After | GNU 9.7 |
+|---|---:|---:|---:|
+| Standard | 469 / 467 | 307 / 323 | 5,198 / 5,325 |
+| `--other` | 1,871 / 1,930 | 581 / 672 | 5,527 / 5,782 |
+| Versions | 194 / 192 | 180 / 181 | 869 / 878 |
+
+On the standard file, different numeric prefixes settled the order without comparing neighboring lines again. On `--other`, which repeats lines from a pool, checking for identical bytes avoided parsing the same version twice. Median CPU time fell from 462 to 310 ms and from 1,905 to 653 ms respectively. Peak memory stayed at 303 and 139 MiB, compared with GNU's 358 and 124 MiB.
+
+On the version list, median CPU time fell from 190 to 177 ms. Both builds used 25 MiB at peak, compared with 22 MiB for GNU. The new build was slower than the old one in one of 16 pairs on that list and none of the 16 pairs across the two large inputs.
+
+Plain `sort` took 149 / 143 ms before and 150 / 143 after on the standard file, 247 / 238 before and 256 / 236 after on `--other`. For `sort -k2` those numbers were 659 / 643 and 664 / 655, then 356 / 376 and 380 / 373. Median paired slowdowns were at most 6 ms, smaller than the variation between duplicate calls to the new build. Peak memory changed by less than 0.1 MiB on each control.
+
 ## Finding the last 20 lines
 
 On December 29, 2026, `tail -n 20 t` ran on CPU 1 of an AMD EPYC 7B13 at nice level 15. Both full bcore builds used Blood 0.0.23, clang 19 and musl. Each round shuffled two copies of each command 110 times, with the input from `test/speed.py` in tmpfs and output to `/dev/null`. The table gives median wall time in microseconds from launch through exit for each round. Output and status matched GNU 9.7 with fallback blocked. Toybox was unavailable.

@@ -83,6 +83,6 @@ The rows that aren't won are in [all numbers](numbers.md). Four reasons are left
 
 - **Starting.** Of the 0.125 milliseconds that `true` takes, about 0.1 are the kernel starting any program at all. What is left is six to eight page faults and seven calls to the system.
 - **`tr a-z A-Z`** needs little more than the time it takes to read the file.
-- **`sort -V`** of large files is a little slower than GNU's.
+- **`sort -V`** used to trail GNU on large files. The [single-core comparison](numbers.md#version-sorting) did not reproduce that loss. Skipping redundant comparisons helped most on repeated lines.
 - **`wc -m` with characters past ASCII** checks that they are sound, as GNU does. uutils is a tenth to a fifth faster there.
 - **Checksums from a pipe** aren't read ahead.

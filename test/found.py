@@ -18,6 +18,14 @@ def run(who, words, before=None, env=ENV, **k):
 def write(name, data):
     with open(name, "wb") as f: f.write(data)
 
+@example("sort -V keeps ties across groups of versions with different leading zeros")
+def _(w):
+    # Each package has enough lines for another prefix split. Some tie on the entire
+    # version even though their spellings and the fields after them differ.
+    rows = [b"pkg%d.%0*d.tar.gz %d" % (i % 3, 1 + i % 7, i % 5, i) for i in range(300, 0, -1)]
+    write("versions", b"\n".join(rows))
+    return [run(w, ["sort", "-k1,1V", *opts, "versions"]) for opts in ([], ["-s"], ["-u"], ["-k2,2n"])]
+
 @example("head and tail find the last 20 lines across an 8 KiB boundary")
 def _(w):
     got = []
