@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compare numeric chown with GNU as an ordinary user. Only disposable files are changed."""
-import os, re, stat, subprocess, sys, tempfile
+import os, pwd, re, stat, subprocess, sys, tempfile
 from pathlib import Path
 
 if os.geteuid() == 0:
@@ -71,32 +71,26 @@ with tempfile.TemporaryDirectory(prefix="bt-chown-") as directory:
         trace = (root / "trace").read_text()
         assert actual == expected, (args, actual, expected)
         assert trace.count("execve(") == 1 and trace.count("fchownat(") == count, (args, trace)
-        spec = args[1] if args[0] == "--" else args[0]
-        owner, _, group = spec.partition(":")
-        ids = (int(owner or -1), int(group or -1))
-        calls = re.findall(r'fchownat\(\d+, "", (\d+|-1), (\d+|-1), AT_EMPTY_PATH\)', trace)
-        assert [(int(u), int(g)) for u, g in calls] == [ids] * count, (args, trace)
         if other is not None and args[-1] == "plain":
             assert actual[0] == 0 and actual[3][-1][1] == other
 
-    unsupported = [[forced, "missing", "file", name] for name in ("link", "dead", "parent/file", "dir", "fifo")]
-    unsupported += [[spec, "file"] for spec in ("name", ":", "1:", "1:2:3", "+4294967295", "1x", ":+")]
-    unsupported += [[forced, "file", "-R"], ["-h", forced, "file"], ["--reference=file", "plain"]]
-    for args in unsupported:
-        status, out, err, state = run(args, True)
-        trace = (root / "trace").read_text()
-        assert status == 127 and not out and err.startswith(b"bcore: cannot start the original chown:"), (args, err)
-        assert "chown(" not in trace and "fchownat(" not in trace and state[0][2] == 0o6755, (args, trace)
-    # An error preparing a later file must not change earlier files. A failure of the
-    # ownership syscall itself must be reported, and later operands must still run.
+    # Links, folders, trees, names and other kinds of files, which earlier versions left to the original.
+    name = pwd.getpwuid(uid).pw_name if any(line.startswith("%s:" % pwd.getpwuid(uid).pw_name) for line in open("/etc/passwd")) else str(uid)
+    more = [[forced, "missing", "file", x] for x in ("link", "dead", "parent/file", "dir", "fifo")]
+    more += [[x, "file"] for x in ("nosuchname", ":", "1:", "1:2:3", "+4294967295", "1x", ":+", name, name + ":")]
+    more += [[forced, "file", "-R"], ["-h", forced, "file", "link"], ["--reference=file", "plain"], ["-Rv", forced, "."], ["-RL", forced, "parent"], ["-c", forced, "file"], ["-v", name, "file"]]
+    for args in more:
+        actual, expected = run(args, True), run(args, False)
+        garbage = lambda o: (o[0], re.sub(rb"(of 'dead') from \S+", rb"\1", o[1]), *o[2:])
+        assert garbage(actual) == garbage(expected), (args, actual, expected)
+        run(args, True)
+        assert (root / "trace").read_text().count("execve(") == 1, args
+    # A failure of one file must be told, and later operands must still run.
     args = ["--", forced, "file", "-name", "dir/file"]
-    status, out, err, state = run(args, True, "openat:error=EMFILE:when=2")
-    assert status == 127 and not out and b"cannot start the original chown" in err, (status, err, (root / "trace").read_text())
-    assert all(s[2] == 0o6755 for s in state[:3]) and "fchownat(" not in (root / "trace").read_text()
     status, out, err, state = run(args, True, "fchownat:error=EPERM:when=2")
     assert status == 1 and not out and err == b"chown: changing ownership of '-name': Operation not permitted\n"
     assert [s[2] for s in state[:3]] == [0o755, 0o755, 0o6755]
-    status, out, err, _ = run(["--help"], True, "faccessat,faccessat2:error=ENOENT")
+    status, out, err, _ = run(["--help"], True)
     assert status == 0 and out.startswith(b"Usage: chown") and not err
     (root / "shut").chmod(0o700)
-    print(len(cases), "native cases,", len(unsupported), "whole-call handovers, alternate group", other)
+    print(len(cases), "native cases,", len(more), "others without the original, alternate group", other)

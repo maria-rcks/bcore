@@ -145,13 +145,13 @@ When reading from a regular file, `xargs` can read ahead of the current argument
 
 Both tools have short `--help` text when there is no original, including in a standalone bos image.
 
-## Numeric ownership changes
+## Modes and owners
 
-`chown UID FILE...`, `chown UID:GID FILE...` and `chown :GID FILE...` work on regular files. Use `--` before the IDs if a filename starts with a dash. A leading `+` on either ID forces decimal interpretation. For example, `chown +1000:+100 report` sets both IDs. Without `+`, GNU checks account names first. bcore hands over ambiguous decimal names and lookups that need other account services.
+`chmod`, `chown` and `mkdir` have all options of GNU 9.7 and never start the original. `chmod` takes numbers and letters, `-w` and the like in place of a mode, `--reference`, and `-R` with `-H`, `-L` or `-P`. `chown` takes names and numbers, `OWNER:` for the login group and `--from`. Names come from `/etc/passwd` and `/etc/group`; accounts that only another service knows have to be given as numbers.
 
-bcore checks the whole argument list and opens the files without following links. It uses Linux `fchownat` with `AT_EMPTY_PATH` on each checked descriptor, even when the IDs already match. That can clear set-user-ID and set-group-ID bits. A missing file or a failed ownership change produces a diagnostic and exit status 1. Other ordinary files are still processed in order.
+A walk with `-R` goes through open folders. It never follows a link that it wasn't told to follow, even if somebody swaps a folder for a link while it runs, and a folder that two paths lead to isn't walked in a circle.
 
-Options beyond `--`, symbolic names, an implied login group (`UID:`), links in any path component, directories, special files and calls that run out of file descriptors go to the original before any changes. Without an original, `chown --help` gives a short usage message and unsupported calls exit 127. The comparison tests run as an ordinary user. Privileged ownership transfers and root-specific handling of special bits remain unverified.
+`mkdir -m` never gives a folder more rights than asked for, not even for a moment.
 
 ## Copying, moving and removing
 

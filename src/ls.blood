@@ -237,8 +237,8 @@ pub fn ls(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         if style is .Some(v) && !ls_style(mut c, mut o, v) { return true }
         let _ = clock_now(0, mut o.now)
         if !o.numeric {
-            if o.owner || o.author { let _ = id_entries(mut c, mut o.users, false) }
-            if o.group { let _ = id_entries(mut c, mut o.groups, true) }
+            if o.owner || o.author { local_entries(mut c, mut o.users, false) }
+            if o.group { local_entries(mut c, mut o.groups, true) }
         }
     } else { o.dired = false }
     if o.color && !ls_colors(mut c, mut o) { o.color = false }

@@ -26,11 +26,11 @@
 | [`which`](guide.md#finding-commands) | Only general restrictions such as an unsupported locale or a closed standard descriptor. Option errors are handled locally as in debianutils |
 | [`xargs`](guide.md#batching-arguments) | Options beyond `-0rn`, `-P 1`, `-d '\0'`, their long forms and `--`, a missing process count or any value other than one, a missing delimiter or any delimiter outside the supported NUL escapes, fixed arguments filling the 128 KiB buffer, insufficient stack or environment space, or failure to prepare child file actions |
 | `env` `timeout` `nice` `sleep` `true` `false` | `env -S`, negative levels of `nice` |
-| `mkdir` `touch` `mktemp` `tee` `ln` `chmod` | most options besides `mkdir -p`, `touch -c`, `mktemp -d`, `tee -a` and `ln -sfn` |
-| [`chown`](guide.md#numeric-ownership-changes) | Names, ambiguous numeric IDs, options beyond `--`, directories, symlinks, special files or too few descriptors for all operands |
+| `touch` `mktemp` `tee` `ln` | most options besides `touch -c`, `mktemp -d`, `tee -a` and `ln -sfn` |
+| [`chmod` `chown` `mkdir`](guide.md#modes-and-owners) | Only the general cases below |
 | [`cp` `mv` `rm`](guide.md#copying-moving-and-removing) | Only the general cases below |
 
-Command line errors, `--help` and `--version` generally go to the original. When it is absent, `chown`, `cmp`, `cp`, `df`, `du`, `id`, `ls`, `mv`, `nproc`, `printenv`, `pwd`, `rm`, `stat`, `uname` and `xargs` have built-in help. `cp`, `ls`, `mv` and `rm` always answer those themselves, and `pwd`, `uname`, `id` and `printenv` also diagnose bad options. Most tools also hand over the first file they can't open.
+Command line errors, `--help` and `--version` generally go to the original. When it is absent, `chmod`, `chown`, `cmp`, `cp`, `df`, `du`, `id`, `ls`, `mkdir`, `mv`, `nproc`, `printenv`, `pwd`, `rm`, `stat`, `uname` and `xargs` have built-in help. `chmod`, `chown`, `cp`, `ls`, `mkdir`, `mv` and `rm` always answer those themselves, and `pwd`, `uname`, `id` and `printenv` also diagnose bad options. Most tools also hand over the first file they can't open.
 
 **The language matters.** In `C` and `C.UTF-8` all of the above holds. If only a part of the locale is another one, such as `LC_COLLATE`, or its characters aren't UTF-8, everything goes to the original. With `en_US.UTF-8`, which many systems set, `sort`, `uniq`, `cmp`, `ls`, `date`, `shasum`, counting words or characters with `wc`, and `tr` with classes such as `[:upper:]` go to the original as well, because only the installed locale can say how they behave. In other languages everything does.
 

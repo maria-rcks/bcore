@@ -286,6 +286,24 @@ chmod u=rwx,go=rx a
 chmod go-r a
 chmod a+rwx a
 chmod 600 a link
+chmod -R u+w dir
+chmod -R 755 dir full
+chmod -v 600 a
+chmod -c +x a x
+chmod -w a
+chmod --reference=x a
+chmod 4755 a
+chmod u+s,g-w a dir
+chmod -Rv go= dir
+chmod 9 a
+chmod 644 gone
+mkdir -v new
+mkdir -m 700 new
+mkdir -pv new/x/y
+mkdir -pm 1777 new/x
+mkdir a
+mkdir gone/x
+chown -R 1000 dir
 cp a new
 cp a b
 cp big new

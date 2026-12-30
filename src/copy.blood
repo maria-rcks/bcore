@@ -171,11 +171,18 @@ priv fn files_names(fd: i32, mut batch: std.bytes.Bytes) -> FileNames needs { Sy
 
 /// A walk holds two folders open on each level. Asks for as many descriptors as the system allows.
 priv fn files_deep(depth: u64) needs { Sys, std.os.Libc } {
-    if depth != 100 { return }
+    if depth != 16 { return }
     let limits: [u64; 2] = [0, 0]
     if Sys.sys_getrlimit(97, 7, mut limits) != 0 || limits[0] >= limits[1] { return }
     limits[0] = limits[1]
     let _ = Sys.sys_setrlimit(160, 7, limits)
+}
+
+/// An operand with one slash at most behind it, as the tools that walk trees name it.
+priv fn files_slashed(path: [u8]) -> std.bytes.Bytes {
+    let end = path.len()
+    while end > 1 && path[end - 1] == '/' && path[end - 2] == '/' { end -= 1 }
+    own(path[..end])
 }
 
 /// `path` as it is with one more name behind it.
@@ -1104,6 +1111,16 @@ priv fn cp_holes(src: i32, dst: i32, size: u64) needs { Sys, std.os.Libc } fails
 
 
 // The command lines.
+
+pub fn cp(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if std.os.target() is .Linux { return cp_run(mut c) }
+    false
+}
+
+pub fn mv(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if std.os.target() is .Linux { return mv_run(mut c) }
+    false
+}
 
 priv const CP_HELP: str = "Usage: cp [OPTION]... [-T] SOURCE DEST\n       cp [OPTION]... SOURCE... DIRECTORY\n       cp [OPTION]... -t DIRECTORY SOURCE...\nCopy SOURCE to DEST, or several of them into DIRECTORY.\n\n  -a, --archive  as -dR --preserve=all\n  -R, -r, --recursive  copy folders and all in them\n  -d  as --no-dereference --preserve=links\n  -P, --no-dereference  copy links as links\n  -L, --dereference  copy what links lead to; -H only for those on the command line\n  -p  as --preserve=mode,ownership,timestamps\n      --preserve[=LIST], --no-preserve=LIST  mode, ownership, timestamps, links, context, xattr, all\n      --attributes-only  leave the content\n  -f, --force  remove a target that can't be opened\n  -i, --interactive  ask before overwriting\n  -n, --no-clobber  skip what is there\n  -u, --update[=all|none|none-fail|older]  older ones only, or as said\n      --remove-destination  remove a target before it is written\n  -l, --link  make hard links; -s, --symbolic-link  symbolic ones\n  -b, --backup[=none|simple|existing|numbered], -S, --suffix=TEXT  keep what was there\n      --parents  use the whole path under DIRECTORY\n      --reflink[=auto|always|never], --sparse=auto|always|never\n      --copy-contents, --keep-directory-symlink, --strip-trailing-slashes\n  -t, --target-directory=DIRECTORY, -T, --no-target-directory\n  -x, --one-file-system  stay on this file system\n  -v, --verbose, --debug  say what is done\n"
 

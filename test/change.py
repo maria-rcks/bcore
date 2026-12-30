@@ -4,11 +4,13 @@
 change.py fuzz OURS ORIGINALS SECONDS [DIR]    random commands; compares output, errors, exit code and the whole folder
 change.py ask OURS ORIGINALS SECONDS [DIR]     `rm` and `mv` with questions: answers from a terminal, a file, a pipe and one that never ends;
                                                as root also as another user, or with one real and another effective user, with another owner's files and a disk for reading only
+change.py guard OURS [SECONDS]                 what must never happen: a walk led out of its tree by a name swapped for a link, a source gone from a full disk,
+                                               very deep trees with few descriptors, a file lost that was put into a folder while `mv` copied it
 change.py crash OURS ORIGINALS [DIR]           kills both at every file operation (needs strace); checks that no data is lost
 """
 import collections, hashlib, multiprocessing as mp, os, pty, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 STRACE = shutil.which("strace") or "strace"
-TOOLS = ["mkdir", "touch", "tee", "ln", "chmod", "cp", "mv", "rm"]
+TOOLS = ["mkdir", "touch", "tee", "ln", "chmod", "chown", "cp", "mv", "rm"]
 
 def setup(d, r):
     os.makedirs(d + "/dir/sub/deep"); os.makedirs(d + "/full/x"); os.mkdir(d + "/shut"); os.mkdir(d + "/other")
@@ -70,12 +72,23 @@ NAMES = ["a", "a", "b", "b", "big", "empty", "x", "ro", "none", "sp ace", "dir",
 def gen(t, r):
     n = lambda: "pipe" if r.random() < .004 else r.choice(NAMES); some = lambda: [n() for _ in range(r.choice([1, 1, 1, 2, 2, 3, 0]))]; two = lambda: [n(), n()] if r.random() < .75 else some() + r.choice([["other"], ["dir"], ["full"], ["dlink"], [n()]])
     opt = lambda *o: r.choice([[], [], r.choice(o).split()]) if r.random() < .8 else r.choice(o).split() + r.choice(o).split()
-    if t == "mkdir": return opt("-p", "-p", "-p", "-v", "-m 700", "--parents", "-pv") + r.choice([some(), ["new/x/y"], ["-p", "new/x/y", "other/q/r"], ["dir/n1", "dir/n1/n2"], ["-p", "a/x"], ["-p", "dlink/p/q"]])
+    mix = lambda *o: [x for _ in range(r.choice([0, 1, 1, 2, 2, 3])) for x in r.choice(o).split()]
+    def mode():
+        if r.random() < .3: return r.choice(["755", "644", "0600", "4755", "00755", "1777", "2755", "6755", "0", "7", "00644", "77", "02755", "=755", "+22", "-111", "=0644", "8", "77777", "", "755x", "u=7"])
+        return ",".join("".join(r.choices("ugoa", k=r.choice([0, 1, 1, 1, 2]))) + "".join(r.choice("+-=") + r.choice(["r", "w", "x", "rw", "rx", "rwx", "X", "s", "t", "st", "u", "g", "o", "", "wX", "rwxst"]) for _ in range(r.choice([1, 1, 1, 2]))) for _ in range(r.choice([1, 1, 1, 2, 3])))
+    if t == "mkdir": return mix("-p", "-p", "-p", "-v", "-m 700", "--parents", "-pv", "-m " + (mode() or "755"), "--mode=" + mode(), "-m 1777", "--context=x", "-Z", "--bogus") + r.choice([some(), ["new/x/y"], ["-p", "new/x/y", "other/q/r"], ["dir/n1", "dir/n1/n2"], ["-p", "a/x"], ["-p", "dlink/p/q"], ["-p", "new//a/./b/"], ["-p", "gone/x/../y"]])
     if t == "touch": return opt("-c", "-c", "-t 202001020304", "-r a", "-m", "-h", "-d 2020-01-01") + some()
     if t == "tee": return opt("-a", "-a", "-i", "--append") + [x for x in some() if x != "pipe"]
     if t == "ln": return opt("-s", "-s", "-sf", "-sfn", "-f", "-n", "-v", "-snf") + two()
-    if t == "chmod": return r.choice([["+x"], ["755"], ["644"], ["u+x"], ["go-r"], ["a=r"], ["u=rwx,go=rx"], ["+w"], ["-x"], ["0600"], ["a+rwx"], ["u+s"], ["+X"], ["9"], ["-R", "u+x"], ["o="], ["ug+w"], ["4755"], ["=r"], ["g=u"]]) + some()
-    mix = lambda *o: [x for _ in range(r.choice([0, 1, 1, 2, 2, 3])) for x in r.choice(o).split()]; into = lambda: r.choice([[], [], [], ["-t", r.choice(["other", "dir", "full", "dlink", n()] + (["far"] * 3 if FAR else []))]])
+    if t == "chmod":
+        o = mix("-R", "-R", "-R", "-v", "-v", "-c", "-f", "-h", "-H", "-L", "-RP", "--dereference", "--no-dereference", "--preserve-root", "--bogus", "-Rv", "-Rc", "--rec")
+        return o + r.choice([[mode()]] * 5 + [["-w"], ["-x"], ["-rwx"], ["-r,+w"], ["--reference=" + n()], ["--", mode()]]) + some()
+    if t == "chown":
+        me = r.choice([str(os.getuid()), "", "+" + str(os.getuid()), "root", "maria", "1", "5", "nobodyx", "4294967295", "01"]) if os.getuid() else r.choice(["0", "1", "2", "5", "root", "daemon", "bin", "", "+7", "65533", "x"])
+        us = r.choice(["", "", ":", ":" + str(os.getgid()), ":27", ":users", ":+27", ":sudo", ":nogroupx", ".27"]) if os.getuid() else r.choice(["", ":", ":0", ":1", ":5", ":root", ":daemon", ":+9", ":x", ".2"])
+        o = mix("-R", "-R", "-R", "-v", "-v", "-c", "-f", "-h", "-H", "-L", "-P", "--dereference", "--no-dereference", "--from=" + r.choice(["0", "1", ":27", "1000:100", "maria", ":0", "1:1", "2:3", "x"]), "--preserve-root", "--bogus", "-Rv", "-Rh")
+        return o + r.choice([[me + us]] * 6 + [["--reference=" + n()]]) + some()
+    into = lambda: r.choice([[], [], [], ["-t", r.choice(["other", "dir", "full", "dlink", n()] + (["far"] * 3 if FAR else []))]])
     if t == "cp": return mix("-f", "-r", "-r", "-r", "-R", "-p", "-a", "-a", "-n", "-i", "-v", "-v", "-T", "-L", "-P", "-H", "-d", "-u", "-l", "-s", "-b", "-x", "--parents", "--preserve", "--preserve=mode", "--preserve=links", "--preserve=timestamps", "--preserve=all", "--no-preserve=mode", "--no-preserve=all", "--update=none", "--update=none-fail", "--update=older", "--reflink=auto", "--reflink=never", "--reflink", "--sparse=always", "--sparse=never", "--remove-destination", "--attributes-only", "--copy-contents", "--keep-directory-symlink", "--backup=numbered", "--backup=simple", "-S .old", "-rT", "-av", "-rp", "-rL", "-al", "--rec", "--pre", "--bogus", "-q") + into() + two()
     if t == "mv": return mix("-f", "-f", "-n", "-i", "-v", "-v", "-T", "-u", "-b", "--backup=t", "--update=none", "--update=none-fail", "--no-copy", "-S .old", "--exchange", "--bogus") + into() + two()
     return opt("-f", "-f", "-rf", "-rf", "-r", "-R", "-fr", "-d", "-v", "-i", "-rfv", "-rv", "-dv", "-I", "-rI", "-ri", "--interactive=never", "--one-file-system", "--dir", "--bogus") + some()
@@ -106,6 +119,9 @@ def fuzz(a):
             res.append((o, left)); wipe(up)
             if FAR: wipe(far_of(w))
         n[t] += 1
+        if "--bogus" in args and any(x.startswith(("--from", "--context")) for x in args): continue  # which is told first
+        # GNU prints an owner here that nobody ever looked up.
+        if t == "chown": res = [(tuple(re.sub(rb"(failed to change ownership of [^\n]*) from [0-9a-z:]+ to ", rb"\1 to ", x) if isinstance(x, bytes) else x for x in o), left) for o, left in res]
         # Copying a folder into itself follows the order the disk lists names in, different for every folder.
         # An empty target counts as the folder at hand for some of cp's and mv's options, and here never.
         # And where a backup makes GNU lose sight of its source, or leaves the old file under the backup's name, here nothing changes.
@@ -213,6 +229,62 @@ def cut_off(ours, orig):
                     if r.returncode == 0 and r.stdout != good.stdout: bad.append((t, a, f"seek {when} fails", "status 0 and the wrong lines"))
     print("cut off", n, "differences", len(bad)); [print("  ", *x) for x in bad[:6]]
 
+def guard(ours, seconds):
+    """Nothing here needs the original. Every line says what was tried and how often it went wrong."""
+    import ctypes, threading; libc = ctypes.CDLL(None, use_errno=True); bad = 0
+    top = tempfile.mkdtemp(prefix="bt-guard-"); os.mkdir(top + "/bin"); [os.symlink(ours, f"{top}/bin/{t}") for t in ("cp", "mv", "rm", "chmod", "mkdir")]; go = lambda t, *a, **k: subprocess.run([t, *a], executable=ours, cwd=top, capture_output=True, env={"LC_ALL": "C", "PATH": "/none"}, **k)
+    def told(what, n, wrong): nonlocal bad; bad += len(wrong); print(f"{what}: {n} tries, {len(wrong)} wrong"); [print("  ", x) for x in wrong[:5]]
+    # A folder in the tree and a link to one outside change places all the time.
+    os.makedirs(top + "/out/sub"); open(top + "/out/key", "w").write("secret"); open(top + "/out/sub/key2", "w").write("secret"); os.chmod(top + "/out/key", 0o600); os.chmod(top + "/out/sub", 0o700); os.chmod(top + "/out", 0o700)
+    def tree():
+        go("rm", "-rf", "t") if os.path.lexists(top + "/t") else None
+        os.makedirs(top + "/t/a/b"); [open(f"{top}/t/a/{i}", "w").write("open") for i in range(30)]; [open(f"{top}/t/a/b/{i}", "w").write("open") for i in range(5)]
+        if not os.path.lexists(top + "/t/z"): os.symlink("../out", top + "/t/z")
+    stop = False; swaps = 0
+    def swap():
+        nonlocal swaps
+        a, b = (top + "/t/a").encode(), (top + "/t/z").encode()
+        while not stop: swaps += libc.renameat2(-100, a, -100, b, 2) == 0
+    seen = lambda: (oct(os.lstat(top + "/out").st_mode), oct(os.lstat(top + "/out/key").st_mode), oct(os.lstat(top + "/out/sub").st_mode), sorted(os.listdir(top + "/out")), os.listdir(top + "/out/sub"), open(top + "/out/key").read())
+    before = seen(); who = threading.Thread(target=swap); tree(); who.start()
+    for args in (["chmod", "-R", "777", "t"], ["chmod", "-R", "a+rwx,o+t", "t"], ["cp", "-r", "t", "copy"], ["cp", "-a", "t", "copy"], ["mv", "t", "/dev/shm/bt-guard-moved"], ["rm", "-rf", "t"]):
+        end = time.time() + seconds / 6; n = 0; wrong = []
+        while time.time() < end:
+            if not os.path.isdir(top + "/t"): tree()
+            p = go(*args); n += 1
+            if seen() != before: wrong.append((args, seen())); break
+            for c in (top + "/copy", "/dev/shm/bt-guard-moved"):
+                for root, ds, fs in os.walk(c):
+                    for f in fs:
+                        q = os.path.join(root, f)
+                        if not os.path.islink(q) and open(q).read() == "secret": wrong.append((args, q))
+                shutil.rmtree(c, ignore_errors=True)
+        told(" ".join(args), n, wrong)
+    stop = True; who.join(); print("swapped", swaps, "times"); shutil.rmtree(top + "/t", ignore_errors=True)
+    # Many levels, first with room for few open files and then with none to spare.
+    deep = top + "/deep"; os.mkdir(deep); at = os.open(deep, os.O_RDONLY)
+    for i in range(900): os.mkdir("d", dir_fd=at); b = os.open("d", os.O_RDONLY, dir_fd=at); os.close(at); at = b
+    f = os.open("end", os.O_CREAT | os.O_WRONLY, dir_fd=at); os.write(f, b"bottom"); os.close(f); os.close(at); import resource; wrong = []; depth = lambda d: int(subprocess.run(["find", d, "-printf", "%d\n"], cwd=top, capture_output=True, text=True).stdout.split()[-1])
+    few = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, 4096)); none = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+    for args, how, status in ((["cp", "-a", "deep", "deep2"], few, 0), (["chmod", "-R", "u+rwx", "deep2"], few, 0), (["chmod", "-R", "u+rwx", "deep2"], none, 1), (["cp", "-a", "deep", "deep3"], none, 1), (["mv", "deep", "/dev/shm/bt-guard-moved"], none, 1), (["rm", "-rf", "deep2"], few, 0)):
+        p = go(*args, preexec_fn=how)
+        if p.returncode != status or b"blood" in p.stderr: wrong.append((args, how is few, p.returncode, p.stderr[-150:]))
+        if depth("deep") != 901: wrong.append((args, "the source lost something"))
+    told("900 levels", 6, wrong); shutil.rmtree("/dev/shm/bt-guard-moved", ignore_errors=True)
+    # Somebody puts a file into a folder that `mv` has copied but not yet removed.
+    os.makedirs(top + "/m/s"); open(top + "/m/s/old", "w").write("old"); wrong = []; far = tempfile.mkdtemp(prefix="bt-guard-", dir="/dev/shm")
+    p = subprocess.Popen([STRACE, "-qq", "-o", "/dev/null", "-e", "trace=unlinkat", "-e", "inject=unlinkat:delay_enter=3000000:when=1", top + "/bin/mv", "m", far], cwd=top, stderr=subprocess.PIPE, env={"LC_ALL": "C", "PATH": os.environ["PATH"], "LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", "")}); time.sleep(1.5); open(top + "/m/s/new", "w").write("new"); err = p.communicate()[1]
+    if not os.path.exists(top + "/m/s/new") or not os.path.exists(far + "/m/s/old") or p.returncode != 1: wrong.append((p.returncode, err, os.path.exists(top + "/m/s/new")))
+    told("a file put in while mv works", 1, wrong); shutil.rmtree(far)
+    # A disk that is full. Only a namespace of one's own can have one.
+    script = """mount -t tmpfs -o size=300k,nr_inodes=40 none far || exit 77
+$1/mv full far && exit 1; diff -r full keep || exit 2; $1/mv big far/big && exit 3; cmp big keep/big || exit 4; $1/cp -a full far/again && exit 5; $1/cp big far/x && exit 6
+$1/rm -rf far/full far/big far/again far/x || exit 7; $1/mkdir far/many; $1/cp -r lots far/many && exit 8; $1/mv lots far && exit 9; test $(ls lots | wc -l) = 60 || exit 10; exit 0"""
+    for d in ("far", "full/x", "lots"): os.makedirs(f"{top}/{d}")
+    open(top + "/full/a", "wb").write(b"a" * 100000); open(top + "/full/x/b", "wb").write(b"b" * 250000); open(top + "/full/c", "w").write("c"); open(top + "/big", "wb").write(b"z" * 400000); shutil.copytree(top + "/full", top + "/keep"); [open(f"{top}/lots/{i}", "w") for i in range(60)]
+    p = subprocess.run(["unshare", "-Urm", "sh", "-c", script.replace("diff -r full keep", "diff -r -x big full keep"), "_", top + "/bin"], cwd=top, capture_output=True, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}) if not shutil.copy(top + "/big", top + "/keep/big") is None else None
+    told("a full disk", 8, [] if p.returncode == 0 else [(p.returncode, p.stderr[-300:])]); shutil.rmtree(top, ignore_errors=True); return bad
+
 ANSWERS = [b"y\n", b"y\n", b"y\n", b"n\n", b"n\n", b"Yes\n", b"\n", b" y\n", b"1\n"]
 
 def ask_setup(d, seed):
@@ -267,7 +339,7 @@ def ask(a):
     ask_setup(w, 0); shutil.rmtree(top); return n, bad
 
 if __name__ == "__main__":
-    mode, ours, orig = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3]
+    mode, ours, orig = sys.argv[1], os.path.abspath(sys.argv[2]), (sys.argv + ["30"])[3]
     if mode == "fuzz":
         base = sys.argv[5] if len(sys.argv) > 5 else "/dev/shm"; seed = int(time.time()); jobs = len(os.sched_getaffinity(0)); n = collections.Counter(); bad = {}
         with mp.Pool(jobs) as p:
@@ -293,6 +365,7 @@ if __name__ == "__main__":
             shutil.rmtree(place); shutil.rmtree(run)
         bad = [x for _, b in got for x in b]; print("cases", sum(n for n, _ in got), "differences", len(bad))
         for x in sorted(bad, key=lambda x: len(str(x[:3])))[:8]: print(f"\n{x[0]} {x[1]} {x[2]} {x[3]}\n  gnu  {x[4]}\n  ours {x[5]}")
+    elif mode == "guard": sys.exit(1 if guard(ours, float(orig)) else 0)
     else:
         base = sys.argv[4] if len(sys.argv) > 4 else "/dev/shm"; lost = 0
         with mp.Pool(len(os.sched_getaffinity(0))) as p:

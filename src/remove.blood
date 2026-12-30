@@ -89,8 +89,8 @@ priv fn rm_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             let code = files_unlink(HERE, cpath(name), 0)
             if code == 0 || code == EISDIR && j.deep && rm_tree(name, j.force) { continue }
         }
-        let path = own(name)
-        let _ = rm_item(mut c, mut j, HERE, cpath(name), mut path, true)
+        let path = files_slashed(name)
+        let _ = rm_item(mut c, mut j, HERE, cpath(path), mut path, true)
     }
     j.answers.back()
     if j.answers.failed { c.complain(b"error closing file", 0) }

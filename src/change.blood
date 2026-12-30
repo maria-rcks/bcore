@@ -34,11 +34,6 @@ priv const EISDIR: i32 = 21
 priv const EPIPE: i32 = 32
 priv const ENOTEMPTY: i32 = 39
 
-pub fn mkdir(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    if std.os.target() is .Linux { return mkdir_run(mut c) }
-    false
-}
-
 pub fn touch(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if std.os.target() is .Linux { return touch_run(mut c) }
     false
@@ -56,21 +51,6 @@ pub fn tee(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
 
 pub fn ln(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if std.os.target() is .Linux { return ln_run(mut c) }
-    false
-}
-
-pub fn chmod(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    if std.os.target() is .Linux { return chmod_run(mut c) }
-    false
-}
-
-pub fn cp(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    if std.os.target() is .Linux { return cp_run(mut c) }
-    false
-}
-
-pub fn mv(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    if std.os.target() is .Linux { return mv_run(mut c) }
     false
 }
 
@@ -180,19 +160,6 @@ priv fn files_random(mut b: std.bytes.Bytes, n: u64) -> bool needs { Sys, std.os
                 left -= 1
             }
         }
-    }
-    true
-}
-
-priv fn mkdir_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    let .Some(p) = parse(c.words, 1, b"p", [Long { name: "parents", takes: .Nothing, id: 'p' }]) else { return false }
-    let parents = p.hits.len() > 0
-    if p.rest.len() == 0 { return false }
-    // The original gives new parents the owner's rights whatever the umask says.
-    if parents && files_umask() & 0x1c0 != 0 { return false }
-    for i in 0..p.rest.len() {
-        let done = if parents { mkdir_all(p.rest[i]) } else { files_mkdir(p.rest[i], ALL) == 0 }
-        if !done { return files_hand(mut c, if parents { "-p" } else { "" }, 0, p.rest, i) }
     }
     true
 }
@@ -430,118 +397,31 @@ priv fn ln_make(from: [u8], name: [u8], soft: bool) -> i32 needs { Sys, std.os.L
     } catch { std.os.Errno { code } => code }
 }
 
-priv fn chmod_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    let .Some(p) = parse(c.words, 1, b"", []) else { return false }
-    if p.rest.len() < 2 { return false }
-    let mask = files_umask()
-    if chmod_mode(p.rest[0], 0, mask) is .None { return false }
-    for i in 1..p.rest.len() {
-        let s = files_look(HERE, p.rest[i], 0)
-        let done = false
-        // The special bits have rules of their own.
-        if (files_plain(s) || files_folder(s)) && s.i.mode & SPECIAL == 0 && chmod_mode(p.rest[0], s.i.mode & ALL, mask) is .Some(mode) {
-            let path = cpath(p.rest[i])
-            done = try { Sys.sys_chmod(path.view_of(), mode)? == 0 } catch { std.os.Errno { .. } => false }
-        }
-        if !done { return files_hand(mut c, "", 1, p.rest, i) }
-    }
-    true
-}
-
-/// The permissions `text` makes of `was`. `None` for the modes the original has to judge.
-priv fn chmod_mode(text: [u8], was: u32, mask: u32) -> Option<u32> {
-    // `-w` without a letter before it has its own complaint.
-    if text.len() == 0 || text[0] == '-' { return .None }
-    let mode: u32 = 0
-    if text[0] >= '0' && text[0] <= '7' {
-        if text.len() > 4 { return .None }
-        for b in text {
-            if b < '0' || b > '7' { return .None }
-            mode = mode * 8 + (b - '0').to_u32()
-        }
-        return if mode <= ALL { .Some(mode) } else { .None }
-    }
-    mode = was
-    let i: u64 = 0
-    loop {
-        let who: u32 = 0
-        while i < text.len() {
-            let bits: u32 = match text[i] {
-                'u' => 0x1c0
-                'g' => 0x38
-                'o' => 0x7
-                'a' => ALL
-                _ => 0
-            }
-            if bits == 0 { break }
-            who |= bits
-            i += 1
-        }
-        let acts: u64 = 0
-        while i < text.len() && text[i] != ',' {
-            let op = text[i]
-            if op != '+' && op != '-' && op != '=' { return .None }
-            i += 1
-            let bits: u32 = 0
-            let some = false
-            if i < text.len() && (text[i] == 'u' || text[i] == 'g' || text[i] == 'o') {
-                let by: u32 = match text[i] {
-                    'u' => 6
-                    'g' => 3
-                    _ => 0
-                }
-                bits = (mode >> by & 7) * 0x49
-                some = true
-                i += 1
-            } else {
-                while i < text.len() {
-                    let one: u32 = match text[i] {
-                        'r' => 0x124
-                        'w' => 0x92
-                        'x' => 0x49
-                        _ => 0
-                    }
-                    if one == 0 { break }
-                    bits |= one
-                    some = true
-                    i += 1
-                }
-            }
-            if !some { return .None }
-            // Without a letter for whom, everyone is meant, but the umask holds.
-            bits &= if who != 0 { who } else { ALL & ~mask }
-            mode = match op {
-                '+' => mode | bits
-                '-' => mode & ~bits
-                _ => mode & ~(if who != 0 { who } else { ALL }) | bits
-            }
-            acts += 1
-        }
-        if acts == 0 { return .None }
-        if i >= text.len() { return .Some(mode) }
-        i += 1
-        continue()
-    }
-}
-
 /// An open folder on the way down: its name in the one above, and the batch of entries at hand.
 priv struct Level { fd: i32, name: std.bytes.Bytes, list: std.bytes.Bytes, at: u64 = 0, end: u64 = 0, took: bool = false, passes: u64 = 0 }
 
-/// More levels than this, each an open file, are the original's.
+/// More levels than this, each an open file and a block, are left to `rm_item`.
 priv const RM_DEEP: u64 = 200
 priv const RM_BATCH: u64 = 32768
 
 /// Removes a folder and all in it, working only through folders it has open, so that no link leads
-/// it elsewhere. Whatever stops it leaves the rest of the tree to the original.
+/// it elsewhere. Whatever stops it leaves the rest of the tree to `rm_item`, which says what is wrong.
 priv fn rm_tree(top: [u8], force: bool) -> bool needs { Sys, std.os.Libc } {
+    let open: Vec<Level> = []
+    let done = rm_tree_in(top, force, mut open)
+    for level in open { let _ = Sys.sys_close(level.fd) }
+    done
+}
+
+priv fn rm_tree_in(top: [u8], force: bool, mut stack: Vec<Level>) -> bool needs { Sys, std.os.Libc } {
     let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY
     let fd = files_open(HERE, top, flags, 0)
     if fd < 0 { return false }
     // `/` stays, under whatever name.
     let root = files_look(HERE, b"/", NO_FOLLOW)
-    let .Some(is) = file_info(fd) else { return false }
-    if root.code != 0 || files_same(root.i, is) { return false }
-    let stack: Vec<Level> = [Level { fd, name: cpath(top), list: std.bytes.Bytes.zeroed(RM_BATCH) }]
+    let is = file_info(fd)
+    if root.code != 0 || !(is is .Some(i) && !files_same(root.i, i)) { let _ = Sys.sys_close(fd); return false }
+    stack.push(Level { fd, name: cpath(top), list: std.bytes.Bytes.zeroed(RM_BATCH) })
     let spare: Vec<std.bytes.Bytes> = []
     while stack.len() > 0 {
         let d = stack.len() - 1
@@ -592,7 +472,8 @@ priv fn rm_tree(top: [u8], force: bool) -> bool needs { Sys, std.os.Libc } {
             stack[d].took = true
             continue
         }
-        if d + 1 >= RM_DEEP { return false }
+        if d + 1 >= RM_DEEP { let _ = Sys.sys_close(below); return false }
+        files_deep(d + 1)
         let fresh = if (try spare.pop()) is .Ok(b) { b } else { std.bytes.Bytes.zeroed(RM_BATCH) }
         stack.push(Level { fd: below, name: move called, list: move fresh })
     }

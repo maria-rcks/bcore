@@ -1,0 +1,649 @@
+/// `chmod`, `chown` and `mkdir`. A walk goes through folders held open and never follows a link it wasn't told to, so
+/// that nobody can lead it to a file outside of the tree.
+namespace bcore
+
+// Modes.
+
+@derive(Copy)
+priv struct ModeStep {
+    /// The classes meant, with their special bit; 0 if none was named. Then everyone is, but the umask holds.
+    who: u32, op: u8, bits: u32 = 0
+    /// `X`; a class to copy from; and an octal number.
+    exec: bool = false, from: u8 = 0, octal: bool = false, digits: u64 = 0
+}
+
+/// Takes a mode apart, or answers `None` for a wrong one.
+priv fn mode_parse(text: [u8]) -> Option<Vec<ModeStep>> {
+    let steps: Vec<ModeStep> = []
+    if text.len() == 0 { return .None }
+    let i: u64 = 0
+    if text[0] >= '0' && text[0] <= '7' {
+        let bits = mode_octal(text, mut i)?
+        if i < text.len() { return .None }
+        steps.push(ModeStep { who: 0, op: '=', bits, octal: true, digits: text.len() })
+        return .Some(steps)
+    }
+    loop {
+        let who: u32 = 0
+        while i < text.len() {
+            let class: u32 = match text[i] { 'u' => 0x9c0, 'g' => 0x438, 'o' => 0x207, 'a' => 0xfff, _ => 0 }
+            if class == 0 { break }
+            who |= class
+            i += 1
+        }
+        let acts: u64 = 0
+        while i < text.len() && (text[i] == '+' || text[i] == '-' || text[i] == '=') {
+            let s = ModeStep { who, op: text[i] }
+            i += 1
+            acts += 1
+            if i < text.len() && text[i] >= '0' && text[i] <= '7' {
+                // A number already says who.
+                if who != 0 { return .None }
+                let from = i
+                s.bits = mode_octal(text, mut i)?
+                s.octal = true
+                s.digits = i - from
+                if i < text.len() && text[i] != ',' { return .None }
+            } else if i < text.len() && (text[i] == 'u' || text[i] == 'g' || text[i] == 'o') {
+                s.from = text[i]
+                i += 1
+            } else {
+                while i < text.len() {
+                    let one: u32 = match text[i] { 'r' => 0x124, 'w' => 0x92, 'x' => 0x49, 's' => 0xc00, 't' => 0x200, 'X' => 0, _ => 0x10000 }
+                    if one == 0x10000 { break }
+                    if text[i] == 'X' { s.exec = true }
+                    s.bits |= one
+                    i += 1
+                }
+            }
+            steps.push(s)
+        }
+        if acts == 0 { return .None }
+        if i == text.len() { return .Some(steps) }
+        if text[i] != ',' { return .None }
+        i += 1
+        continue()
+    }
+}
+
+priv fn mode_octal(text: [u8], mut i: u64) -> Option<u32> {
+    let v: u32 = 0
+    while i < text.len() && text[i] >= '0' && text[i] <= '7' {
+        v = v * 8 + (text[i] - '0').to_u32()
+        if v > 0xfff { return .None }
+        i += 1
+    }
+    .Some(v)
+}
+
+/// What the steps make of `was`. `mention` gets the bits they speak of.
+priv fn mode_make(steps: Vec<ModeStep>, was: u32, folder: bool, mask: u32, mut mention: u32) -> u32 {
+    let mode = was & 0xfff
+    for s in steps {
+        let bits = s.bits
+        if s.from != 0 {
+            let by: u32 = match s.from { 'u' => 6, 'g' => 3, _ => 0 }
+            bits = (mode >> by & 7) * 0x49
+        }
+        if s.exec && (folder || mode & 0x49 != 0) { bits |= 0x49 }
+        let who = if s.who != 0 { s.who } else { 0xfff }
+        // The special bits of a folder stay, unless they are named or the number is long enough to mean them.
+        let keep: u32 = if !folder { 0 } else if s.octal { if s.digits >= 5 { 0 } else { 0xc00 & ~bits } } else { 0xc00 & ~s.bits }
+        let mine = bits & who & (if s.who != 0 || s.octal { 0xfff } else { ~mask })
+        mention |= if s.op == '=' { who & ALL | mine } else { mine }
+        mode = match s.op { '+' => mode | mine, '-' => mode & ~mine, _ => mode & ~(who & ~keep) | mine }
+    }
+    mode
+}
+
+/// `0755 (rwxr-xr-x)`
+priv fn mode_said(mut b: std.bytes.Bytes, mode: u32) {
+    mode_digits(mut b, mode & 0xfff)
+    b.push_str(" (")
+    b.push_bytes(ls_mode(mode & 0xfff).view_range(1, 10))
+    b.push_byte(')')
+}
+
+// The walk.
+
+priv struct RightsJob {
+    /// Whether this is `chown`.
+    own: bool = false
+    deep: bool = false
+    /// `P`, `H` or `L`, as for `cp`. `follow` says that links themselves were meant to be followed, `keep` that they weren't.
+    walk: u8, follow: bool = false, keep: bool = false
+    quiet: bool = false, all: bool = false, changes: bool = false, keep_root: bool = false
+    steps: Vec<ModeStep> = [], mask: u32 = 0
+    /// A mode that was written like an option has to do what it seems to, umask or not.
+    strict: bool = false
+    uid: u64 = 0xffff_ffff, gid: u64 = 0xffff_ffff, from_uid: u64 = 0xffff_ffff, from_gid: u64 = 0xffff_ffff
+    /// How messages name the new owner. With only a number for a group there is none, and they speak of the group.
+    user: std.bytes.Bytes, group: std.bytes.Bytes, by_group: bool = false
+    users: Vec<IdEntry> = [], groups: Vec<IdEntry> = []
+    above: Vec<FileId> = [], batch: std.bytes.Bytes
+}
+
+priv fn rights_wrong(mut c: Ctx, j: RightsJob, message: [u8], code: i32) needs { Sys, std.os.Libc } {
+    if !j.quiet { c.complain(message, code) }
+    c.status = 1
+}
+
+priv fn rights_line(mut c: Ctx, move line: std.bytes.Bytes) needs { Sys, std.os.Libc } {
+    line.push_byte('\n')
+    c.put(line)
+}
+
+/// With `-v`, that a file wasn't reached.
+priv fn rights_missed(mut c: Ctx, j: RightsJob, path: [u8]) needs { Sys, std.os.Libc } {
+    if !j.all { return }
+    if !j.own { rights_line(mut c, ending(named("", path), " could not be accessed")); return }
+    let m = named(if j.by_group { "failed to change group of " } else { "failed to change ownership of " }, path)
+    if j.uid != CHOWN_KEEP || j.gid != CHOWN_KEEP {
+        m.push_str(" to ")
+        m.push_bytes(chown_spec(j))
+    }
+    rights_line(mut c, move m)
+}
+
+/// One name, and all below it if that is wanted. `path` is how messages call it.
+priv fn rights_item(mut c: Ctx, mut j: RightsJob, dir: i32, name: [u8], mut path: std.bytes.Bytes, top: bool) needs { Sys, std.os.Libc } {
+    // On the way through a tree only `-L` follows every link, and `-H` those it began with. Outside of one, links are followed.
+    let follow = if top { if j.deep { j.walk != 'P' && !j.keep || j.walk == 'L' } else { !j.keep } } else { j.walk == 'L' && !j.keep }
+    let into = j.deep && (if top { j.walk != 'P' } else { j.walk == 'L' })
+    let here = cp_look(dir, name, NO_FOLLOW)
+    let link = here.link()
+    let a = here
+    // A link in a tree that isn't walked through can still be one whose target is meant.
+    let target = link && (follow || into || j.follow || j.own && !j.keep && j.deep && j.walk == 'H')
+    let walked = into || top && !j.own
+    if target || link && top && !j.own && !(j.deep && j.walk == 'P') {
+        let end = cp_look(dir, name, 0)
+        // A link in a circle is always wrong. One that leads nowhere can itself be what is meant.
+        if end.code != 0 && (end.code != ENOENT || target && !j.keep) {
+            if end.code != ENOENT && walked { rights_wrong(mut c, j, named("cannot access ", path), end.code) }
+            else if j.own || j.follow && !top || end.code != ENOENT { rights_wrong(mut c, j, named("cannot dereference ", path), end.code) }
+            else { rights_wrong(mut c, j, named("cannot operate on dangling symlink ", path), 0) }
+            rights_missed(mut c, j, path)
+            return
+        }
+        // `-h` spares what a link leads to, but folders are still walked through.
+        if target && !(end.code == 0 && (!j.keep || end.folder())) { target = false }
+        if target { a = end }
+    }
+    if a.code != 0 {
+        rights_wrong(mut c, j, named("cannot access ", path), a.code)
+        rights_missed(mut c, j, path)
+        return
+    }
+    if j.deep && j.keep_root && a.folder() && (target && into || !link) && cp_look(HERE, b"/\0", 0).id == a.id {
+        rights_wrong(mut c, j, ending(named("it is dangerous to operate recursively on ", path), if std.bytes.eq(path, b"/") { "" } else { " (same as '/')" }), 0)
+        rights_wrong(mut c, j, "use --no-preserve-root to override this failsafe", 0)
+        return
+    }
+    let walks = j.deep && a.folder() && (!link || target && into)
+    if walks { for id in j.above { if id == a.id { walks = false } } }
+    if !j.own {
+        rights_mode(mut c, j, dir, name, path, if target && !j.keep { a } else { here }, target && !j.keep)
+        if walks { let _ = rights_below(mut c, mut j, dir, name, mut path, a, target) }
+        return
+    }
+    // `chown` does what is in a folder first. One that can't be read stays as it is.
+    if walks && !rights_below(mut c, mut j, dir, name, mut path, a, target) { return }
+    let of = if target && !(j.keep) { a } else { here }
+    rights_owner(mut c, j, dir, name, path, of, target && !j.keep)
+}
+
+priv fn rights_below(mut c: Ctx, mut j: RightsJob, dir: i32, name: [u8], mut path: std.bytes.Bytes, a: CpLook, target: bool) -> bool needs { Sys, std.os.Libc } {
+    let fd: i32 = try { Sys.sys_openat(dir, name, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | (if target { 0 } else { O_NOFOLLOW }), 0)? } catch { std.os.Errno { code } => -code }
+    if fd >= 0 && !(cp_look_fd(fd).id == a.id) { let _ = Sys.sys_close(fd); fd = -ENOENT }
+    if fd < 0 {
+        rights_wrong(mut c, j, named("cannot read directory ", path), -fd)
+        rights_missed(mut c, j, path)
+        return false
+    }
+    let names = files_names(fd, mut j.batch)
+    if names.code != 0 { rights_wrong(mut c, j, named("cannot read directory ", path), names.code) }
+    let len = path.len()
+    let cut = names_unslashed(path, len)
+    if cut == 0 { cut = 1 }
+    path.truncate(cut)
+    j.above.push(a.id)
+    files_deep(j.above.len())
+    for n in names.all {
+        files_join(mut path, names.text.view_range(n.at, n.end - 1))
+        rights_item(mut c, mut j, fd, names.text.view_range(n.at, n.end), mut path, false)
+        path.truncate(cut)
+    }
+    j.above.truncate(j.above.len() - 1)
+    while path.len() < len { path.push_byte('/') }
+    let _ = Sys.sys_close(fd)
+    true
+}
+
+priv fn rights_mode(mut c: Ctx, j: RightsJob, dir: i32, name: [u8], path: [u8], a: CpLook, target: bool) needs { Sys, std.os.Libc } {
+    let unused: u32 = 0
+    let old = a.mode & 0xfff
+    let mode = mode_make(j.steps, old, a.folder(), j.mask, mut unused)
+    let code = if a.link() { 95 } else { files_chmod(dir, name, mode, if target { 0 } else { NO_FOLLOW }) }
+    if a.link() {
+        // Linux has no modes for links.
+        if j.all { rights_line(mut c, ending(named("neither symbolic link ", path), " nor referent has been changed")) }
+        return
+    }
+    if code != 0 { rights_wrong(mut c, j, named("changing permissions of ", path), code) }
+    let now = mode
+    // The system may refuse a special bit without a word.
+    if code == 0 && mode & 0xe00 != 0 && (j.all || j.changes) {
+        let new = cp_look(dir, name, if target { 0 } else { NO_FOLLOW })
+        if new.code != 0 { rights_wrong(mut c, j, named("getting new attributes of ", path), new.code); return }
+        now = new.mode & 0xfff
+    }
+    if j.all || j.changes && code == 0 && now != old {
+        let m = std.bytes.Bytes.new()
+        if code != 0 || now != old {
+            m = named(if code != 0 { "failed to change mode of " } else { "mode of " }, path)
+            m.push_str(if code != 0 { " from " } else { " changed from " })
+            mode_said(mut m, old)
+            m.push_str(" to ")
+            mode_said(mut m, now)
+        } else {
+            m = named("mode of ", path)
+            m.push_str(" retained as ")
+            mode_said(mut m, old)
+        }
+        rights_line(mut c, move m)
+    }
+    if code != 0 || !j.strict { return }
+    let whole = mode_make(j.steps, old, a.folder(), 0, mut unused)
+    if now & ~whole == 0 { return }
+    let m = quoted(path, false)
+    m.push_str(": new permissions are ")
+    m.push_bytes(ls_mode(now).view_range(1, 10))
+    m.push_str(", not ")
+    m.push_bytes(ls_mode(whole).view_range(1, 10))
+    // This one is told even with `-f`.
+    c.complain(m, 0)
+}
+
+priv const CHMOD_HELP: str = "Usage: chmod [OPTION]... MODE[,MODE]... FILE...\n       chmod [OPTION]... --reference=FILE FILE...\nChange the mode of each FILE to MODE, such as 755 or u+x,go-w, or to that of another one.\n\n  -R, --recursive  folders and all in them\n  -v, --verbose; -c, --changes  tell of every file, or of those that changed\n  -f, --silent, --quiet  no complaints\n  -h, --no-dereference  leave alone what links lead to\n  -H, -L, -P  with -R, walk through links on the command line, all, or none\n      --preserve-root, --no-preserve-root\n"
+
+pub fn chmod(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if !std.os.linux() { return false }
+    let longs = [
+        Long { name: "changes", takes: .Nothing, id: 'c' }, Long { name: "dereference", takes: .Nothing, id: 1 }, Long { name: "recursive", takes: .Nothing, id: 'R' },
+        Long { name: "no-dereference", takes: .Nothing, id: 'h' }, Long { name: "no-preserve-root", takes: .Nothing, id: 2 }, Long { name: "preserve-root", takes: .Nothing, id: 3 },
+        Long { name: "quiet", takes: .Nothing, id: 'f' }, Long { name: "reference", takes: .Value, id: 4 }, Long { name: "silent", takes: .Nothing, id: 'f' }, Long { name: "verbose", takes: .Nothing, id: 'v' },
+    ]
+    // A mode can look like options: `-w`, or `-rwx,g+r`.
+    let words: Vec<std.bytes.Bytes> = []
+    let mode = std.bytes.Bytes.new()
+    let ended = false
+    let early = opts_early(b"")
+    for w in c.words {
+        let d: [u8] = w
+        if d.len() == 2 && d[0] == '-' && d[1] == '-' { ended = true }
+        if early && words.len() > 0 && (d.len() < 2 || d[0] != '-') { ended = true }
+        if !ended && words.len() > 0 && d.len() > 1 && d[0] == '-' && std.bytes.find_byte(b"rwxXstugoa,+=01234567", 0, 21, d[1]) < 21 {
+            if mode.len() > 0 { mode.push_byte(',') }
+            mode.push_bytes(d)
+        } else { words.push(w.clone()) }
+    }
+    if mode.len() > 0 { c.words = move words }
+    let .Some(p) = demand(mut c, 1, b"RcfvhHLP", longs, CHMOD_HELP, 1) else { return true }
+    let j = RightsJob { walk: 'H', user: std.bytes.Bytes.new(), group: std.bytes.Bytes.new(), batch: std.bytes.Bytes.new() }
+    let model: Option<std.bytes.Bytes> = .None
+    for h in p.hits {
+        match h.id {
+            'R' => j.deep = true
+            'c' => { j.changes = true; j.all = false }
+            'v' => { j.all = true; j.changes = false }
+            'f' => j.quiet = true
+            'h' => { j.keep = true; j.follow = false }
+            1 => { j.follow = true; j.keep = false }
+            2 => j.keep_root = false
+            3 => j.keep_root = true
+            4 => { model = h.value.clone() }
+            _ => j.walk = h.id
+        }
+    }
+    if model.is_some() && mode.len() > 0 { return usage(mut c, "cannot combine mode and --reference options", 1) }
+    if j.deep && j.walk == 'P' && j.follow { c.complain("-R --dereference requires either -H or -L", 0); return true }
+    let from: u64 = if model.is_some() || mode.len() > 0 { 0 } else { 1 }
+    if p.rest.len() <= from {
+        if p.rest.len() == 0 { return usage(mut c, "missing operand", 1) }
+        let m = own(b"missing operand after ")
+        m.push_bytes(said(p.rest[0]))
+        return usage(mut c, m, 1)
+    }
+    if model is .Some(name) {
+        let a = cp_look(HERE, cpath(name), 0)
+        if a.code != 0 { c.complain(named("failed to get attributes of ", name), a.code); return true }
+        j.steps = [ModeStep { who: 0, op: '=', bits: a.mode & 0xfff, octal: true, digits: 5 }]
+    } else {
+        let text = if mode.len() > 0 { mode.clone() } else { p.rest[0].clone() }
+        let .Some(steps) = mode_parse(text) else {
+            let m = own(b"invalid mode: ")
+            m.push_bytes(said(text))
+            return usage(mut c, m, 1)
+        }
+        j.steps = steps.clone()
+        j.strict = mode.len() > 0
+    }
+    j.mask = files_umask()
+    for i in from..p.rest.len() {
+        let path = files_slashed(p.rest[i])
+        rights_item(mut c, mut j, HERE, cpath(path), mut path, true)
+    }
+    true
+}
+
+// Owners.
+
+/// What the owner is to become, as messages say it.
+priv fn chown_spec(j: RightsJob) -> std.bytes.Bytes {
+    if j.by_group { return j.group.clone() }
+    let b = j.user.clone()
+    if j.gid != CHOWN_KEEP {
+        b.push_byte(':')
+        b.push_bytes(j.group)
+    }
+    b
+}
+
+/// Whose a file is, told in the way of the change that was asked for.
+priv fn chown_had(j: RightsJob, a: CpLook) -> std.bytes.Bytes {
+    if j.by_group { return ls_owner(j.groups, a.gid).0.clone() }
+    let b = std.bytes.Bytes.new()
+    if j.uid != CHOWN_KEEP || j.gid != CHOWN_KEEP { b.push_bytes(ls_owner(j.users, a.uid).0) }
+    if j.gid != CHOWN_KEEP { b.push_byte(':'); b.push_bytes(ls_owner(j.groups, a.gid).0) }
+    b
+}
+
+priv fn rights_owner(mut c: Ctx, j: RightsJob, dir: i32, name: [u8], path: [u8], a: CpLook, target: bool) needs { Sys, std.os.Libc } {
+    let fits = (j.from_uid == CHOWN_KEEP || j.from_uid == a.uid) && (j.from_gid == CHOWN_KEEP || j.from_gid == a.gid)
+    let code: i32 = 0
+    let changed = false
+    if fits {
+        if target || j.from_uid != CHOWN_KEEP || j.from_gid != CHOWN_KEEP {
+            // Only the file that was looked at, whatever has its name by now.
+            let fd: i32 = try { Sys.sys_openat(dir, name, O_PATH | O_CLOEXEC | (if target { 0 } else { O_NOFOLLOW }), 0)? } catch { std.os.Errno { code } => -code }
+            if fd < 0 { code = -fd } else {
+                code = if cp_look_fd(fd).id == a.id { files_chown(fd, dir, name, j.uid, j.gid, 0) } else { ENOENT }
+                let _ = Sys.sys_close(fd)
+            }
+        } else { code = files_chown(-1, dir, name, j.uid, j.gid, NO_FOLLOW.to_u64()) }
+        changed = code == 0 && (j.uid != CHOWN_KEEP && j.uid != a.uid || j.gid != CHOWN_KEEP && j.gid != a.gid)
+    }
+    if code != 0 { rights_wrong(mut c, j, named(if j.uid == CHOWN_KEEP && j.gid != CHOWN_KEEP { "changing group of " } else { "changing ownership of " }, path), code) }
+    if !(j.all || j.changes && changed) { return }
+    let what: str = if j.by_group { "group of " } else { "ownership of " }
+    let m = std.bytes.Bytes.new()
+    if code != 0 || changed {
+        m = own(if code != 0 { "failed to change " } else { "changed " })
+        m.push_bytes(named(what, path))
+        m.push_str(" from ")
+        m.push_bytes(chown_had(j, a))
+        m.push_str(" to ")
+        m.push_bytes(chown_spec(j))
+    } else {
+        m = ending(named(what, path), " retained")
+        if j.uid != CHOWN_KEEP || j.gid != CHOWN_KEEP {
+            m.push_str(" as ")
+            m.push_bytes(chown_had(j, a))
+        }
+    }
+    rights_line(mut c, move m)
+}
+
+/// `OWNER`, `OWNER:GROUP`, `OWNER:` or `:GROUP`, as names or numbers. False after a complaint.
+priv fn chown_parse(mut c: Ctx, j: RightsJob, spec: [u8], mut uid: u64, mut gid: u64, mut user: std.bytes.Bytes, mut group: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    let colon = std.bytes.find_byte(spec, 0, spec.len(), ':')
+    let why = chown_ids(j, spec, colon, mut uid, mut gid, mut user, mut group)
+    if why != 0 && colon == spec.len() && std.bytes.find_byte(spec, 0, spec.len(), '.') < spec.len() {
+        // The old spelling, where no user has a dot in the name.
+        let dot = std.bytes.find_byte(spec, 0, spec.len(), '.')
+        if chown_ids(j, spec, dot, mut uid, mut gid, mut user, mut group) == 0 {
+            let m = own(b"warning: '.' should be ':': ")
+            m.push_bytes(said(spec))
+            c.warn(m)
+            return true
+        }
+    }
+    if why == 0 { return true }
+    let m = own(if why == 1 { "invalid user: " } else if why == 2 { "invalid group: " } else { "invalid spec: " })
+    m.push_bytes(said(spec))
+    c.complain(m, 0)
+    false
+}
+
+/// 0, or 1 for a wrong user, 2 for a wrong group and 3 for a number whose login group nobody knows.
+priv fn chown_ids(j: RightsJob, spec: [u8], colon: u64, mut uid: u64, mut gid: u64, mut user: std.bytes.Bytes, mut group: std.bytes.Bytes) -> i32 {
+    uid = CHOWN_KEEP
+    gid = CHOWN_KEEP
+    user.clear()
+    group.clear()
+    if colon > 0 {
+        let name = spec[..colon]
+        let found: Option<u64> = .None
+        if name[0] != '+' { for k in 0..j.users.len() { if found is .None && std.bytes.eq(j.users[k].name, name) { found = .Some(k) } } }
+        if found is .Some(k) {
+            uid = j.users[k].number
+            user.push_bytes(name)
+            if colon + 1 == spec.len() {
+                gid = j.users[k].primary
+                group.push_bytes(ls_owner(j.groups, gid).0)
+            }
+        } else {
+            if colon + 1 == spec.len() { return 3 }
+            let .Some(n) = chown_number(name) else { return 1 }
+            uid = n
+            user.push_u64(n)
+        }
+    }
+    if colon + 1 < spec.len() {
+        let name = spec[colon + 1..]
+        let found: Option<u64> = .None
+        if name[0] != '+' { for g in j.groups { if found is .None && std.bytes.eq(g.name, name) { found = .Some(g.number) } } }
+        // Beside the name of a group, the number of a user isn't told.
+        if found is .Some(n) { gid = n; group.push_bytes(name); if colon > 0 && lines_digits(user, 0) == user.len() { user.clear() } } else {
+            let .Some(n) = chown_number(name) else { return 2 }
+            gid = n
+            group.push_u64(n)
+        }
+    }
+    0
+}
+
+/// A decimal number, with blanks or a plus before it, up to the last that is an owner.
+priv fn chown_number(text: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < text.len() && std.bytes.is_space(text[i]) { i += 1 }
+    if i < text.len() && text[i] == '+' { i += 1 }
+    if i == text.len() || lines_digits(text, i) != text.len() { return .None }
+    let n = count_of(text[i..])?
+    if n >= CHOWN_KEEP { .None } else { .Some(n) }
+}
+
+priv const CHOWN_KEEP: u64 = 0xffff_ffff
+priv const CHOWN_HELP: str = "Usage: chown [OPTION]... [OWNER][:[GROUP]] FILE...\n       chown [OPTION]... --reference=FILE FILE...\nChange who owns each FILE. OWNER and GROUP are names or numbers; OWNER: takes the login group.\n\n  -R, --recursive  folders and all in them\n  -v, --verbose; -c, --changes  tell of every file, or of those that changed\n  -f, --silent, --quiet  no complaints\n  -h, --no-dereference  change links instead of what they lead to\n      --from=OWNER:GROUP  only files that belong to these\n  -H, -L, -P  with -R, walk through links on the command line, all, or none\n      --preserve-root, --no-preserve-root\n"
+
+pub fn chown(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if !std.os.linux() { return false }
+    let longs = [
+        Long { name: "changes", takes: .Nothing, id: 'c' }, Long { name: "dereference", takes: .Nothing, id: 1 }, Long { name: "from", takes: .Value, id: 5 }, Long { name: "recursive", takes: .Nothing, id: 'R' },
+        Long { name: "no-dereference", takes: .Nothing, id: 'h' }, Long { name: "no-preserve-root", takes: .Nothing, id: 2 }, Long { name: "preserve-root", takes: .Nothing, id: 3 },
+        Long { name: "quiet", takes: .Nothing, id: 'f' }, Long { name: "reference", takes: .Value, id: 4 }, Long { name: "silent", takes: .Nothing, id: 'f' }, Long { name: "verbose", takes: .Nothing, id: 'v' },
+    ]
+    let .Some(p) = demand(mut c, 1, b"HLPRcfhv", longs, CHOWN_HELP, 1) else { return true }
+    let j = RightsJob { own: true, walk: 'P', user: std.bytes.Bytes.new(), group: std.bytes.Bytes.new(), batch: std.bytes.Bytes.new() }
+    local_entries(mut c, mut j.users, false)
+    local_entries(mut c, mut j.groups, true)
+    let model: Option<std.bytes.Bytes> = .None
+    for h in p.hits {
+        match h.id {
+            'R' => j.deep = true
+            'c' => { j.changes = true; j.all = false }
+            'v' => { j.all = true; j.changes = false }
+            'f' => j.quiet = true
+            'h' => { j.keep = true; j.follow = false }
+            1 => { j.follow = true; j.keep = false }
+            2 => j.keep_root = false
+            3 => j.keep_root = true
+            4 => { model = h.value.clone() }
+            5 => {
+                let .Some(v) = h.value else { return true }
+                let u: u64 = 0
+                let g: u64 = 0
+                let a = std.bytes.Bytes.new()
+                let b = std.bytes.Bytes.new()
+                if !chown_parse(mut c, j, v, mut u, mut g, mut a, mut b) { return true }
+                j.from_uid = u
+                j.from_gid = g
+            }
+            _ => j.walk = h.id
+        }
+    }
+    if j.deep && j.walk == 'P' {
+        if j.follow { c.complain("-R --dereference requires either -H or -L", 0); return true }
+        j.keep = true
+    }
+    let from: u64 = if model.is_some() { 0 } else { 1 }
+    if p.rest.len() <= from {
+        if p.rest.len() == 0 { return usage(mut c, "missing operand", 1) }
+        let m = own(b"missing operand after ")
+        m.push_bytes(said(p.rest[0]))
+        return usage(mut c, m, 1)
+    }
+    if model is .Some(name) {
+        let a = cp_look(HERE, cpath(name), 0)
+        if a.code != 0 { c.complain(named("failed to get attributes of ", name), a.code); return true }
+        j.uid = a.uid
+        j.gid = a.gid
+        j.user = ls_owner(j.users, a.uid).0.clone()
+        j.group = ls_owner(j.groups, a.gid).0.clone()
+    } else {
+        let u: u64 = 0
+        let g: u64 = 0
+        let a = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        if !chown_parse(mut c, j, p.rest[0], mut u, mut g, mut a, mut b) { return true }
+        j.uid = u
+        j.gid = g
+        // All in numbers and no user.
+        j.by_group = u == CHOWN_KEEP && g != CHOWN_KEEP && lines_digits(b, 0) == b.len()
+        j.user = move a
+        j.group = move b
+    }
+    for i in from..p.rest.len() {
+        let path = files_slashed(p.rest[i])
+        rights_item(mut c, mut j, HERE, cpath(path), mut path, true)
+    }
+    true
+}
+
+// New folders.
+
+priv const MKDIR_HELP: str = "Usage: mkdir [OPTION]... DIRECTORY...\nMake folders.\n\n  -p, --parents  also those above, and no complaint about one that is there\n  -m, --mode=MODE  give it this mode, as in chmod\n  -v, --verbose  tell of each\n"
+
+pub fn mkdir(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if !std.os.linux() { return false }
+    let longs = [
+        Long { name: "context", takes: .Maybe, id: 1 }, Long { name: "mode", takes: .Value, id: 'm' }, Long { name: "parents", takes: .Nothing, id: 'p' }, Long { name: "verbose", takes: .Nothing, id: 'v' },
+    ]
+    let .Some(p) = demand(mut c, 1, b"pm:vZ", longs, MKDIR_HELP, 1) else { return true }
+    let parents = false
+    let loud = false
+    let text: Option<std.bytes.Bytes> = .None
+    for h in p.hits {
+        match h.id {
+            'p' => parents = true
+            'v' => loud = true
+            'm' => { text = h.value.clone() }
+            1 => { if h.value.is_some() { c.warn("warning: ignoring --context; it requires an SELinux/SMACK-enabled kernel") } }
+            _ => {}
+        }
+    }
+    if p.rest.len() == 0 { return usage(mut c, "missing operand", 1) }
+    let mode: Option<u32> = .None
+    if text is .Some(v) {
+        let .Some(steps) = mode_parse(v) else {
+            let m = own(b"invalid mode ")
+            m.push_bytes(said(v))
+            c.complain(m, 0)
+            return true
+        }
+        let mention: u32 = 0
+        let made = mode_make(steps, ALL, true, files_umask(), mut mention)
+        // Where a special bit is spoken of, others may not write, unless that was asked for as well, or the folder needs a second step
+        // for the bits that the system doesn't take in the first.
+        if mention & 0xe00 != 0 && (made & 0x3ed ^ made) & mention == 0 { made &= 0x3ed }
+        mode = .Some(made)
+    }
+    for name in p.rest {
+        // Most calls need no more than one or two calls to the system.
+        if !loud && mode is .None && (parents && files_umask() & 0xc0 == 0 && mkdir_all(name) || !parents && files_mkdir(name, ALL) == 0) { continue }
+        mkdir_one(mut c, name, parents, loud, mode)
+    }
+    true
+}
+
+/// One folder with those above it, from the top, with every message.
+priv fn mkdir_one(mut c: Ctx, name: [u8], parents: bool, loud: bool, mode: Option<u32>) needs { Sys, std.os.Libc } {
+    if parents {
+        for k in 1..name.len() {
+            if name[k] != '/' || name[k - 1] == '/' { continue }
+            // What is only slashes from here on is the folder itself.
+            if names_unslashed(name, name.len()) <= k { break }
+            let part = own(name[..k])
+            if files_folder(files_look(HERE, part, 0)) { continue }
+            let code = files_mkdir(part, ALL)
+            if code == EEXIST {
+                let there = files_look(HERE, part, 0)
+                if files_folder(there) { continue }
+                if there.code == 0 { code = ENOTDIR }
+            }
+            if code != 0 { c.complain(mkdir_failed("cannot create directory ", part), code); return }
+            // Whatever the umask says, the next one has to go in.
+            let a = cp_look(HERE, cpath(part), NO_FOLLOW)
+            if a.mode & 0xc0 != 0xc0 { let _ = files_chmod(HERE, cpath(part), a.mode & 0xfff | 0xc0, NO_FOLLOW) }
+            if loud { mkdir_said(mut c, part) }
+        }
+    }
+    let want = mode ?? ALL
+    // Never more than what was asked for, not even for a moment.
+    let code = files_mkdir(name, want)
+    if code != 0 {
+        let there = files_look(HERE, name, 0)
+        if parents && code == EEXIST && files_folder(there) { return }
+        if parents && code == EEXIST && there.code == ELOOP { c.complain(mkdir_failed("cannot stat ", name), ELOOP); return }
+        // A folder above that lets nobody in is the one to blame.
+        let up = own(name[..names_unslashed(name, name.len())])
+        up.truncate(if std.bytes.rfind_byte(up, '/') is .Some(k) { k } else { 0 })
+        if parents && code == EACCES && up.len() > 0 && !may(up, 1) { c.complain(mkdir_failed("cannot create directory ", up), code); return }
+        c.complain(mkdir_failed("cannot create directory ", name), code)
+        return
+    }
+    if loud { mkdir_said(mut c, name) }
+    if mode is .Some(m) {
+        let fd = files_open(HERE, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK, 0)
+        let had = if fd >= 0 { cp_look_fd(fd) } else { cp_look(HERE, cpath(name), NO_FOLLOW) }
+        let failed: i32 = if had.code == 0 && had.mode & 0xfff == m { 0 } else { cp_chmod(fd, HERE, cpath(name), m) }
+        if fd >= 0 { let _ = Sys.sys_close(fd) }
+        if failed != 0 { c.complain(mkdir_failed("cannot change permissions of ", name), failed) }
+    }
+}
+
+/// This tool's complaints quote names as texts, not for a shell.
+priv fn mkdir_failed(text: str, name: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let m = own(text)
+    m.push_bytes(said(name))
+    m
+}
+
+/// The program's name stands in front here, though this isn't a complaint.
+priv fn mkdir_said(mut c: Ctx, name: [u8]) needs { Sys, std.os.Libc } {
+    let m = c.words[0].clone()
+    m.push_bytes(named(": created directory ", name))
+    m.push_byte('\n')
+    c.put(m)
+}
