@@ -45,7 +45,6 @@ def random_calls(original, seconds):
                 args = [x.replace("\\n", "\n") for x in r.choices(options, k=r.choice([0, 1, 1, 2, 2, 3, 4]))]
                 args += r.choice([[], [], [], ["."], [os.path.relpath(r.choice(made), top)] if made else [], [os.path.relpath(x, top) for x in r.choices(made, k=3)] if made else [], ["gone"], ["a", "gone", "."], ["a/"]])
                 if any(a in ("-u", "--time=atime") for a in args) and any("R" in a or a.startswith("-l") or not a.startswith("-") for a in args): continue  # reading changes it
-                if sum(a in ("--bogus", "-y", "--sort=x") for a in args) > 1: continue  # which one is told first
                 args = [a if not a.startswith("-n") or a in options else "./" + a for a in args]
                 env = {"LC_ALL": r.choice(["C.UTF-8", "C.UTF-8", "C"]), "PATH": "/usr/bin:/bin", "TERM": r.choice(["xterm-256color", "xterm", "dumb", "linux"])}
                 for name, values in (("LS_COLORS", colors), ("TZ", [None, None, "UTC", "America/New_York", "Asia/Kolkata", "EST5EDT,M3.2.0,M11.1.0", "Europe/Berlin", "", "No/Such"]), ("QUOTING_STYLE", [None] * 12 + ["c", "zz"]), ("BLOCK_SIZE", [None] * 12 + ["human-readable", "1M", "x"]), ("LS_BLOCK_SIZE", [None] * 20 + ["K"]), ("BLOCKSIZE", [None] * 20 + ["512"]), ("COLUMNS", [None] * 9 + ["40", "x"]), ("TIME_STYLE", [None] * 15 + ["long-iso", "bad", "posix-iso"]), ("TABSIZE", [None] * 15 + ["4"]), ("POSIXLY_CORRECT", [None] * 20 + ["1"])):

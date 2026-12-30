@@ -75,7 +75,8 @@ pub fn ls(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "sort", takes: .Value, id: 21 }, Long { name: "tabsize", takes: .Value, id: 'T' }, Long { name: "time", takes: .Value, id: 22 },
         Long { name: "time-style", takes: .Value, id: 23 }, Long { name: "width", takes: .Value, id: 'w' }, Long { name: "zero", takes: .Nothing, id: 24 },
     ]
-    let .Some(p) = demand(mut c, 1, b"abcdfghiklmnopqrstuvw:xABCDFGHI:LNQRST:UXZ1", longs, LS_HELP, 2) else { return true }
+    let shorts: [u8] = b"abcdfghiklmnopqrstuvw:xABCDFGHI:LNQRST:UXZ1"
+    let p = demand_part(c, 1, shorts, longs)
     let tty = Sys.sys_isatty(1) == 1
     let o = Ls {
         form: if tty { .Columns } else { .Single }, quote: if tty { .Escape } else { .Literal }, ask: tty
@@ -172,6 +173,7 @@ pub fn ls(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             _ => {}
         }
     }
+    if p.broken { return refuse(mut c, 1, shorts, longs, LS_HELP, 2) }
     if o.dired && o.end == 0 { c.complain("--dired and --zero are incompatible", 0); c.status = 2; return true }
     // Sizes: the option, or variables, and `-k` for blocks only.
     if size is .Some(v) {
@@ -1279,9 +1281,10 @@ priv fn ls_long(mut c: Ctx, mut r: LsRun, o: Ls, t: LsTable, i: LsItem) -> u64 n
         if o.group { ls_field(mut c.out, b"?", t.group, false) }
         if o.author { ls_field(mut c.out, b"?", t.author, false) }
         if o.context { c.out.push_str("? ") }
+        let cut = if o.owner || o.group || o.author || o.context { c.out.len() } else { 0 }
         ls_field(mut c.out, b"?", t.size, true)
         ls_field(mut c.out, b"?", o.date, true)
-        return 0
+        return cut
     }
     c.out.push_bytes(ls_mode(s.a.mode))
     if t.acl { c.out.push_byte(if s.acl { '+' } else { ' ' }) }

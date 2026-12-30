@@ -37,7 +37,8 @@ The tests compare with GNU coreutils **9.7**, GNU diffutils **3.10** for `cmp`, 
     python3 test/fuzz.py ./bcore /usr/bin --seconds 60       # random calls of the tools that read
     python3 test/df.py ./bcore                              # mount lists, duplicate devices, space counts and failures
     python3 test/du.py ./bcore                              # allocated blocks, hard links, sparse files and handovers
-    python3 test/xargs.py ./bcore                           # batches, quoting, child status, stdin and handovers
+    python3 test/xargs.py ./bcore                           # batches, quoting, child status and stdin
+    python3 test/xargs.py ./bcore /usr/bin 60               # random calls: every option, odd input, several processes
     python3 test/which.py ./bcore                           # executable lookup, option errors and no fallback
     python3 test/stat.py ./bcore                            # statx metadata, formats, links, stdin and handovers
     python3 test/cmp.py ./bcore                             # byte comparisons, stdin position and handovers

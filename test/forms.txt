@@ -443,3 +443,15 @@ ls -I 'f*'
 ls --bogus
 TZ=America/New_York ls -l
 LS_COLORS=di=1:*.md=31 ls --color=always
+# One command at a time, so that the output has one order
+xargs echo
+xargs -n 2 echo
+xargs -I{} echo '<{}>'
+xargs -L 2 echo
+xargs -d : echo
+xargs -P1 -n1 echo
+xargs -t -n 50 true
+xargs -a nums echo
+xargs -s 100 echo
+xargs -r false
+xargs --bogus

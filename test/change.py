@@ -119,7 +119,6 @@ def fuzz(a):
             res.append((o, left)); wipe(up)
             if FAR: wipe(far_of(w))
         n[t] += 1
-        if "--bogus" in args and any(x.startswith(("--from", "--context")) for x in args): continue  # which is told first
         # GNU prints an owner here that nobody ever looked up.
         if t == "chown": res = [(tuple(re.sub(rb"(failed to change ownership of [^\n]*) from [0-9a-z:]+ to ", rb"\1 to ", x) if isinstance(x, bytes) else x for x in o), left) for o, left in res]
         # Copying a folder into itself follows the order the disk lists names in, different for every folder.

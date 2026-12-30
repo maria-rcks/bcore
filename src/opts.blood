@@ -10,12 +10,18 @@ pub struct Long { name: str, takes: Takes, id: u8 }
 pub struct Hit { id: u8, value: Option<std.bytes.Bytes> }
 
 /// The options and the operands, each in the order given.
-pub struct Parsed { hits: Vec<Hit>, rest: Vec<std.bytes.Bytes> }
+pub struct Parsed { hits: Vec<Hit>, rest: Vec<std.bytes.Bytes>, broken: bool = false }
 
 /// Reads `words` without the first `skip`. `shorts` is a list as `getopt` takes it. `None` is for what the
 /// original has to answer: all that it refuses, `--help` and `--version`.
 pub fn parse(words: Vec<std.bytes.Bytes>, skip: u64, shorts: [u8], longs: [Long]) -> Option<Parsed> needs { Sys, std.os.Libc } {
     let p = Parsed { hits: [], rest: [] }
+    if opts_read(words, skip, shorts, longs, mut p) is .None { return .None }
+    .Some(p)
+}
+
+/// Fills `p` as far as the words are right.
+priv fn opts_read(words: Vec<std.bytes.Bytes>, skip: u64, shorts: [u8], longs: [Long], mut p: Parsed) -> Option<bool> needs { Sys, std.os.Libc } {
     let early = opts_early(shorts)
     let ended = false
     let i = skip
@@ -60,7 +66,7 @@ pub fn parse(words: Vec<std.bytes.Bytes>, skip: u64, shorts: [u8], longs: [Long]
             p.hits.push(Hit { id, value: move value })
         }
     }
-    .Some(p)
+    .Some(true)
 }
 
 /// Whether options end at the first operand: because the tool runs a command, or because the user wants what POSIX says.
@@ -145,6 +151,20 @@ pub fn demand(mut c: Ctx, skip: u64, shorts: [u8], longs: [Long], help: str, sta
     if parse(c.words, skip, shorts, longs) is .Some(p) { return .Some(move p) }
     opts_refused(mut c, skip, shorts, longs, help, status)
     .None
+}
+
+/// The same for a tool whose options have values that can be wrong. Of several mistakes the first one is told, so this gives out what
+/// comes before a wrong option, `broken`, and the tool calls `refuse` once it has looked at all that.
+pub fn demand_part(c: Ctx, skip: u64, shorts: [u8], longs: [Long]) -> Parsed needs { Sys, std.os.Libc } {
+    let p = Parsed { hits: [], rest: [] }
+    if opts_read(c.words, skip, shorts, longs, mut p) is .None { p.broken = true }
+    p
+}
+
+/// Tells what stopped `demand_part`. Always true: the call is answered.
+pub fn refuse(mut c: Ctx, skip: u64, shorts: [u8], longs: [Long], help: str, status: u8) -> bool needs { Sys, std.os.Libc } {
+    opts_refused(mut c, skip, shorts, longs, help, status)
+    true
 }
 
 /// Finds the first word that `parse` stopped at.

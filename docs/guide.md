@@ -123,17 +123,13 @@ An unset `PATH` uses `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/b
 
 ## Batching arguments
 
-`printf 'one\ntwo\n' | xargs -n 1 echo item` runs `echo item one` followed by `echo item two`. The default command is `echo`, found on `PATH`. Commands run one at a time with standard input from `/dev/null`. Input supplies arguments directly. Quotes group words, and a backslash outside quotes protects the next byte.
+`printf 'one\ntwo\n' | xargs -n 1 echo item` runs `echo item one` followed by `echo item two`. The default command is `echo`, found on `PATH`. The commands get `/dev/null` as standard input, or the terminal with `-o`. Quotes group words, and a backslash outside quotes protects the next byte.
 
-Use `find . -type f -print0 | xargs -0r echo` for file names. With `-0` (`--null`), only NUL separates arguments. Spaces, newlines, quotes and backslashes are literal. With `-r` (`--no-run-if-empty`), empty input runs nothing. Otherwise it runs the command once. `-n COUNT` (`--max-args=COUNT`) limits the number of input items per command. The command, fixed arguments and input items together fit in 128 KiB, including each terminating NUL.
+`xargs` has all options of GNU findutils 4.10. Use `find . -type f -print0 | xargs -0r COMMAND` for file names: with `-0` only NUL separates items, and `-d` takes any other byte, as a character or as an escape such as `'\n'`, `'\054'` or `'\x2c'`. `-I {}` puts each input line in the place of every `{}`. `-n`, `-L` and `-s` limit a batch by items, by lines and by bytes; without them a command takes up to 128 KiB.
 
-`-d '\0'` and `--delimiter='\0'` work like `-0`. Keep the quotes so the shell passes the backslash through. Consecutive NUL bytes produce empty arguments even with `-r`. The native reader accepts octal and hexadecimal escapes with one or more zero digits, such as `\000` and `\x00`. A literal `-d 0` selects the digit zero and requires the original.
+`-P 4` runs four commands at a time and `-P 0` as many as there are batches. `--process-slot-var` tells each its place. The number can't be changed by signals while it runs.
 
-`-n` and `--max-args` require a positive count. If the count is missing, as in `xargs -0rn`, bcore reports the error and exits with status 1 before reading input or starting a command.
-
-`xargs -0rP1 -n2 COMMAND` runs one command at a time with up to two NUL-separated items per batch. `-P 1` and `--max-procs=1` select the same sequential behavior. If any process count differs from one, bcore hands the whole invocation to the original before reading input or starting a command. The native runner has a fixed process limit and does not support changing it with signals.
-
-An input error such as an unmatched quote can leave complete arguments to run. A command that exits 1 through 254 sets the final status to 123 and later batches still run. Exit 255 stops the run with 124, a signal with 125, a command that cannot start with 126 and a missing command with 127. After reading starts, bcore never hands a batch over to another `xargs`.
+An input error such as an unmatched quote can leave complete arguments to run. A command that exits 1 through 254 sets the final status to 123 and later batches still run. Exit 255 stops the run with 124, a signal with 125, a command that cannot start with 126 and a missing command with 127.
 
 When reading from a regular file, `xargs` can read ahead of the current argument. If a malformed or oversized argument ends the run with status 123, those buffered bytes stay consumed. If every child succeeded, the file position returns to the first unread byte after the error.
 

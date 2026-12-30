@@ -383,7 +383,8 @@ priv fn cp_same(h: CpHow, s: CpSpot, a: CpLook, b: CpLook) -> bool needs { Sys, 
     if entry { return cp_same_name(s) || (h.move_ || !replaced || from.link() && !a.link()) && !(h.move_ && h.backup != .Off) }
     // One of them is a link to the other, or both are links to one file.
     if h.move_ && h.backup != .Off { return false }
-    if a.link() { return !to.link() && !h.soft && (to.links == 1 || cp_leads_to(s)) }
+    if h.soft && from.link() && to.link() { return false }
+    if a.link() { return !to.link() && !h.soft && (!h.move_ || to.links == 1 || cp_leads_to(s)) }
     if from.link() { return !to.link() || !(replaced || h.move_) }
     if to.link() && (replaced || h.move_ || h.hard || h.soft) { return false }
     true
@@ -1187,9 +1188,10 @@ priv fn cp_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "suffix", takes: .Value, id: 'S' }, Long { name: "symbolic-link", takes: .Nothing, id: 's' }, Long { name: "target-directory", takes: .Value, id: 't' },
         Long { name: "update", takes: .Maybe, id: 'U' }, Long { name: "verbose", takes: .Nothing, id: 'v' },
     ]
-    let .Some(p) = demand(mut c, 1, b"abdfHilLnprst:uvxPRS:TZ", longs, CP_HELP, 1) else { return true }
+    let shorts: [u8] = b"abdfHilLnprst:uvxPRS:TZ"
+    let p = demand_part(c, 1, shorts, longs)
     // The common call, one file onto another, needs none of what follows.
-    if p.rest.len() == 2 && (p.hits.len() == 0 || p.hits.len() == 1 && p.hits[0].id == 'f') && cp_quick(mut c, p.rest[0], p.rest[1]) { return true }
+    if !p.broken && p.rest.len() == 2 && (p.hits.len() == 0 || p.hits.len() == 1 && p.hits[0].id == 'f') && cp_quick(mut c, p.rest[0], p.rest[1]) { return true }
     let j = cp_job(CpHow {})
     let h = CpHow {}
     let w = CpWords {}
@@ -1238,6 +1240,7 @@ priv fn cp_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             _ => {}
         }
     }
+    if p.broken { return refuse(mut c, 1, shorts, longs, CP_HELP, 1) }
     if h.quiet { h.update = .Skip }
     if h.hard && h.soft { return usage(mut c, "cannot make both hard and symbolic links", 1) }
     j.clash = backs && (h.update == .Skip || h.update == .Refuse)
@@ -1257,9 +1260,10 @@ priv fn mv_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "strip-trailing-slashes", takes: .Nothing, id: '#' }, Long { name: "suffix", takes: .Value, id: 'S' }, Long { name: "target-directory", takes: .Value, id: 't' },
         Long { name: "update", takes: .Maybe, id: 'U' }, Long { name: "verbose", takes: .Nothing, id: 'v' },
     ]
-    let .Some(p) = demand(mut c, 1, b"bfint:uvS:TZ", longs, MV_HELP, 1) else { return true }
+    let shorts: [u8] = b"bfint:uvS:TZ"
+    let p = demand_part(c, 1, shorts, longs)
     // Whatever is moved to a name that is free.
-    if p.rest.len() == 2 && p.hits.len() == 0 && mv_rename(p.rest[0], HERE, p.rest[1], 1) == 0 { return true }
+    if !p.broken && p.rest.len() == 2 && p.hits.len() == 0 && mv_rename(p.rest[0], HERE, p.rest[1], 1) == 0 { return true }
     let j = cp_job(CpHow {})
     let h = CpHow { move_: true, deep: true, follow: 'P', mode: true, owner: true, times: true, links: true, xattr: true }
     let w = CpWords {}
@@ -1283,6 +1287,7 @@ priv fn mv_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             _ => {}
         }
     }
+    if p.broken { return refuse(mut c, 1, shorts, longs, MV_HELP, 1) }
     if h.quiet { h.update = .Skip }
     j.clash = backs && (h.swap || h.update == .Skip || h.update == .Refuse)
     j.how = h

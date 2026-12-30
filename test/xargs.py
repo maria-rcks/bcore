@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Compare xargs with GNU findutils 4.10.0, using disposable argument printers."""
+"""Compare xargs with GNU findutils 4.10.0, using disposable argument printers.
+
+xargs.py OURS                       fixed calls, each checked not to start the original (needs strace)
+xargs.py OURS ORIGINALS SECONDS     random calls: every option, odd input, several processes
+"""
 import collections, contextlib, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -47,6 +51,39 @@ def check(args, data=b"", *, path="/bin:/sbin", locale="C.UTF-8", pipe=False, di
     assert results[0] == results[1], (args, data[:50], [(rc, len(out), out[:80], err, at) for rc, out, err, at in results])
     counts["handovers" if handover else "native"] += 1
     return results[1][:3]
+
+def random_calls(original, seconds):
+    import random, time
+    seed = int(time.time()) * 100 + os.getpid() % 100; r = random.Random(seed); print("seed", seed); end = time.time() + seconds; count = 0; bad = {}
+    piece = [b"a", b"b c", b"dd", b" ", b"  ", b"\t", b"\n", b"\n", b"\n\n", b" \n", b"'q r'", b'"s t"', b"\\ ", b"\\\\", b"x:y", b",", b"\0", b"\0", b"EOF", b"_", b"{}", b"\xc3\xa9", b"-n", b"$v", b"long" * 9, b"\v", b"\r", b"e=f", b"#", b"~"]
+    rare = [b"'", b'"', b"\\"]
+    options = "-0 -0 -r -t -x -n1 -n2 -n3 -L1 -L2 -l -l2 -I{} -I{} -I{} -IX -i --replace --replace=X -P1 -P2 -P0 -P4 -d, -d\\n -d\\0 -d\\t -d\\x2c -d\\054 -dab -d\\q -EEOF -eEOF -e --eof=_ -s20 -s30 -s60 -s5 -s0 -s9999999 -aargs --arg-file=gone --max-args=2 --max-lines=1 --max-procs=2 --no-run-if-empty --null --delimiter=, --exit --verbose -n0 -nx -P-1 --bogus -y --max --process-slot-var=SLOT --rep".split()
+    with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
+        open(temp + "/args", "w").write("one two\nthree\n"); open(temp + "/show", "w").write("#!/bin/sh\nprintf '%s;' \"$#\" \"$@\" | { IFS= read -r x || :; cat >/dev/null; printf '<%s>\\n' \"$x\"; }\n"); os.chmod(temp + "/show", 0o755)
+        while time.time() < end:
+            data = b"".join(r.choices(piece + (rare if r.random() < .1 else []), k=r.choice([0, 1, 2, 3, 5, 8, 13, 40]))) + r.choice([b"", b"\n"]); args = r.choices(options, k=r.choice([0, 1, 1, 2, 2, 3]))
+            args += r.choice([[], ["echo"], ["echo", "{}", "x{}y{}"], ["./show"], ["./show", "a b", "{}"], ["./show", "X", "{}X"], ["sh", "-c", "exit $1", "_"], ["sh", "-c", 'case $1 in a) exit 1;; dd) exit 255;; esac', "_"], ["nosuch"], ["./args"], ["sh", "-c", "kill -9 $$"], ["cat"], ["{}"], ["sh", "-c", "echo ${SLOT-none}", "_"]])
+            if any("SLOT" in a for a in args) and any(a.startswith(("-P", "--max-p")) for a in args): continue  # which one is done first is luck
+            got = []; pipe = r.random() < .4
+            for exe in (original + "/xargs", str(binary)):
+                f = open(temp + "/in", "w+b", buffering=0); f.write(data); f.seek(0)
+                try: p = subprocess.run(["xargs", *args], executable=exe, cwd=temp, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}, stdin=None if pipe else f, input=data if pipe else None, capture_output=True, timeout=10); o = [p.returncode, p.stdout, p.stderr, None if pipe else f.tell()]
+                except subprocess.TimeoutExpired: o = ["timeout", b"", b"", 0]
+                f.close()
+                if any(a.startswith(("-P", "--max-p")) for a in args): o[1] = b"".join(sorted(o[1].splitlines(True))); o[2] = b"".join(sorted(set(o[2].splitlines(True)))); o[3] = None
+                if o[0] in (126, 127): o[3] = None
+                o[2] = b"".join(sorted(o[2].splitlines(True)))  # a command and xargs write at once
+                got.append(o)
+            count += 1
+            if any(a.startswith(("-P", "--max-p")) for a in args) and got[0][0] in (124, 125): continue  # how many had begun
+            # Two that write to one place at once can mix within a line.
+            if got[0] != got[1] and [sorted(x[2]) for x in got][0] == [sorted(x[2]) for x in got][1] and got[0][:2] == got[1][:2]: continue
+            if got[0] != got[1]: bad.setdefault(tuple(sorted(a[:3] for a in args if a.startswith("-")))[:3], (args, data, "pipe" if pipe else "file", *got))
+    print("cases", count, "distinct differences", len(bad))
+    for x in sorted(bad.values(), key=lambda x: (len(x[0]), len(x[1])))[:int(os.environ.get("SHOW", "10"))]: print(f"\n{x[0]} {x[1][:200]} {x[2]}\n  gnu  {str(x[3])[:400]}\n  ours {str(x[4])[:400]}")
+    sys.exit(1 if bad else 0)
+
+if len(sys.argv) > 3: random_calls(sys.argv[2], float(sys.argv[3]))
 
 with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
     root = Path(temp)
@@ -142,6 +179,7 @@ with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
                  ["-P0", "echo"], ["-P", "2", "echo"], ["--max-procs=2", "echo"], ["-0rP2", "-P1", "echo"],
                  ["-P1", "-P0", "echo"], ["-n0", "-P2"], ["-P"], ["-P-1"], ["-P1k"], ["--max-procs="],
                  ["--max"], ["--max=1", "echo"], ["--max-lines"],
-                 ["--max-procs"], ["--max-chars"], ["--unknown", "-0rn"], ["--help"]):
-        check(args, b"one,two\nthree\n", handover=True)
+                 ["--max-procs"], ["--max-chars"], ["--unknown", "-0rn"]):
+        # What earlier versions left to the original.
+        check(args, b"one,two\nthree\n")
 print(dict(counts))

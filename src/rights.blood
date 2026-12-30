@@ -474,7 +474,8 @@ pub fn chown(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "no-dereference", takes: .Nothing, id: 'h' }, Long { name: "no-preserve-root", takes: .Nothing, id: 2 }, Long { name: "preserve-root", takes: .Nothing, id: 3 },
         Long { name: "quiet", takes: .Nothing, id: 'f' }, Long { name: "reference", takes: .Value, id: 4 }, Long { name: "silent", takes: .Nothing, id: 'f' }, Long { name: "verbose", takes: .Nothing, id: 'v' },
     ]
-    let .Some(p) = demand(mut c, 1, b"HLPRcfhv", longs, CHOWN_HELP, 1) else { return true }
+    let shorts: [u8] = b"HLPRcfhv"
+    let p = demand_part(c, 1, shorts, longs)
     let j = RightsJob { own: true, walk: 'P', user: std.bytes.Bytes.new(), group: std.bytes.Bytes.new(), batch: std.bytes.Bytes.new() }
     local_entries(mut c, mut j.users, false)
     local_entries(mut c, mut j.groups, true)
@@ -503,6 +504,7 @@ pub fn chown(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             _ => j.walk = h.id
         }
     }
+    if p.broken { return refuse(mut c, 1, shorts, longs, CHOWN_HELP, 1) }
     if j.deep && j.walk == 'P' {
         if j.follow { c.complain("-R --dereference requires either -H or -L", 0); return true }
         j.keep = true
@@ -550,7 +552,8 @@ pub fn mkdir(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs = [
         Long { name: "context", takes: .Maybe, id: 1 }, Long { name: "mode", takes: .Value, id: 'm' }, Long { name: "parents", takes: .Nothing, id: 'p' }, Long { name: "verbose", takes: .Nothing, id: 'v' },
     ]
-    let .Some(p) = demand(mut c, 1, b"pm:vZ", longs, MKDIR_HELP, 1) else { return true }
+    let shorts: [u8] = b"pm:vZ"
+    let p = demand_part(c, 1, shorts, longs)
     let parents = false
     let loud = false
     let text: Option<std.bytes.Bytes> = .None
@@ -563,8 +566,11 @@ pub fn mkdir(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             _ => {}
         }
     }
+    if p.broken { return refuse(mut c, 1, shorts, longs, MKDIR_HELP, 1) }
     if p.rest.len() == 0 { return usage(mut c, "missing operand", 1) }
     let mode: Option<u32> = .None
+    let first = ALL
+    let spoken: u32 = 0
     if text is .Some(v) {
         let .Some(steps) = mode_parse(v) else {
             let m = own(b"invalid mode ")
@@ -574,21 +580,22 @@ pub fn mkdir(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         }
         let mention: u32 = 0
         let made = mode_make(steps, ALL, true, files_umask(), mut mention)
-        // Where a special bit is spoken of, others may not write, unless that was asked for as well, or the folder needs a second step
-        // for the bits that the system doesn't take in the first.
-        if mention & 0xe00 != 0 && (made & 0x3ed ^ made) & mention == 0 { made &= 0x3ed }
+        // Where a special bit is spoken of, others may not write at first. If the folder then has all that was asked for by name,
+        // it stays so.
+        first = if mention & 0xc00 != 0 || made & 0x200 != 0 { made & 0x3ed } else { made }
+        spoken = mention
         mode = .Some(made)
     }
     for name in p.rest {
         // Most calls need no more than one or two calls to the system.
         if !loud && mode is .None && (parents && files_umask() & 0xc0 == 0 && mkdir_all(name) || !parents && files_mkdir(name, ALL) == 0) { continue }
-        mkdir_one(mut c, name, parents, loud, mode)
+        mkdir_one(mut c, name, parents, loud, mode, first, spoken)
     }
     true
 }
 
 /// One folder with those above it, from the top, with every message.
-priv fn mkdir_one(mut c: Ctx, name: [u8], parents: bool, loud: bool, mode: Option<u32>) needs { Sys, std.os.Libc } {
+priv fn mkdir_one(mut c: Ctx, name: [u8], parents: bool, loud: bool, mode: Option<u32>, first: u32, spoken: u32) needs { Sys, std.os.Libc } {
     if parents {
         for k in 1..name.len() {
             if name[k] != '/' || name[k - 1] == '/' { continue }
@@ -609,9 +616,11 @@ priv fn mkdir_one(mut c: Ctx, name: [u8], parents: bool, loud: bool, mode: Optio
             if loud { mkdir_said(mut c, part) }
         }
     }
-    let want = mode ?? ALL
     // Never more than what was asked for, not even for a moment.
-    let code = files_mkdir(name, want)
+    // `-m` counts whatever the umask says.
+    let mask = if mode.is_some() { Sys.sys_umask(0) } else { 0 }
+    let code = files_mkdir(name, first)
+    if mode.is_some() { let _ = Sys.sys_umask(mask) }
     if code != 0 {
         let there = files_look(HERE, name, 0)
         if parents && code == EEXIST && files_folder(there) { return }
@@ -627,7 +636,7 @@ priv fn mkdir_one(mut c: Ctx, name: [u8], parents: bool, loud: bool, mode: Optio
     if mode is .Some(m) {
         let fd = files_open(HERE, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK, 0)
         let had = if fd >= 0 { cp_look_fd(fd) } else { cp_look(HERE, cpath(name), NO_FOLLOW) }
-        let failed: i32 = if had.code == 0 && had.mode & 0xfff == m { 0 } else { cp_chmod(fd, HERE, cpath(name), m) }
+        let failed: i32 = if had.code == 0 && (had.mode ^ m) & (if first == m { 0xfff } else { spoken }) == 0 { 0 } else { cp_chmod(fd, HERE, cpath(name), m) }
         if fd >= 0 { let _ = Sys.sys_close(fd) }
         if failed != 0 { c.complain(mkdir_failed("cannot change permissions of ", name), failed) }
     }
