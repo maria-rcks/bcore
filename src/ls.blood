@@ -174,7 +174,7 @@ pub fn ls(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         }
     }
     if p.broken { return refuse(mut c, 1, shorts, longs, LS_HELP, 2) }
-    if o.dired && o.end == 0 { c.complain("--dired and --zero are incompatible", 0); c.status = 2; return true }
+    if o.dired && o.form == .Long && o.end == 0 { c.complain("--dired and --zero are incompatible", 0); c.status = 2; return true }
     // Sizes: the option, or variables, and `-k` for blocks only.
     if size is .Some(v) {
         let .Some(s) = ls_size_of(v) else {

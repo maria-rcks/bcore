@@ -455,3 +455,16 @@ xargs -a nums echo
 xargs -s 100 echo
 xargs -r false
 xargs --bogus
+date -d tomorrow +%F
+date -d '3 days ago' +%F
+date -d 'next friday' +%F
+date -d '2024-02-29 12:30' +%s
+date -d '2024-02-29T12:30:00Z' +%s
+date -d '2024-01-31 +1 month' +%F
+date -d '29 feb 2024 1:30pm' '+%F %T'
+TZ=Europe/Berlin date -d '2024-07-01 12:00 UTC' +%c
+date -u -d '1 hour ago' +%Y-%m-%dT%H
+date -d 'yesterday 9:00' +%F-%H%M
+date -d nonsense
+date -d @0 -Ins
+date -d @1 +%-N%_5N

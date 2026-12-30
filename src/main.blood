@@ -35,7 +35,7 @@ priv fn truth(mut c: Ctx, status: u8) -> bool {
 priv const MAIN_NAMES: str = " base64 basename b2sum cat chmod chown cksum cmp cp cut date df dirname du env expr false head id ln ls md5sum mkdir mktemp mv nice nl nproc od printenv pwd readlink realpath rm rmdir seq sha1sum sha256sum sha384sum sha512sum shasum sleep sort stat tail tee timeout touch tr true uname uniq wc which xargs "
 
 /// The tools that know what `POSIXLY_CORRECT` changes.
-priv const MAIN_POSIX: str = " chmod chown cp ls mkdir mv pwd rm xargs "
+priv const MAIN_POSIX: str = " chmod chown cp date ls mkdir mv pwd rm xargs "
 
 /// Where the originals are, in the order they are looked for. Never `PATH`, which leads back here.
 priv const MAIN_FOLDERS: [str; 4] = ["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"]

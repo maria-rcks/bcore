@@ -4,7 +4,7 @@
 usage: fuzz.py OURS ORIGINALS_DIR [--tools head,cat] [--seconds 40] [--jobs N] [--seed N]
 OURS is the multi-call binary. Prints each distinct difference with the command that shows it.
 """
-import argparse, base64, collections, fcntl, hashlib, multiprocessing as mp, os, random, shutil, subprocess, sys, tempfile, time
+import argparse, re, base64, collections, fcntl, hashlib, multiprocessing as mp, os, random, shutil, subprocess, sys, tempfile, time
 
 WORDS = [b"a", b"b", b"foo", b"bar baz", b"", b"", b"\t", b" x", b"x ", b"10", b"9", b"-3", b"1.5", b"\\:", b"\\:\\:",
          b"\\:\\:\\:", b"a:b:c", b"a,b,,c", b":::", b"\xc3\xa9t\xc3\xa9", b"\xff\xfe", b"\x00", b"\r", b"A", b"Foo", b"\x7f\x01", b"one\ttwo\tthree", b"\xe2\x80\x83", b"\xe2\x80\xaf", b"\xc2\xa0", b"\xc2\x85", b"\xe3\x80", b"\xf0\x9f\x98\x80", b"\xe3\x80\x80"]
@@ -212,11 +212,59 @@ def work(a):
     finally: shutil.rmtree(base, ignore_errors=True)
     return n, bad
 
+def dates(ours, orig, seconds, seed):
+    """Dates in words, hundreds in one call through `date -f`, in many zones, and formats."""
+    r = random.Random(seed); print("seed", seed); end = time.time() + seconds; n = 0; bad = {}
+    month = "jan feb Mar APR may june jul Aug september oct Nov. dec".split(); day = "mon Tue wednesday thu friday sat Sun. thurs".split(); unit = "year month week day hour minute min sec second fortnight days weeks months years hours mins seconds".split(); zone = "UTC GMT EST EDT PST CET CEST Z A M T JST IST BST utc est NZST MSK".split(); num = lambda *k: str(r.choice(k or (0, 1, 2, 3, 5, 10, 12, 15, 24, 30, 31, 45, 59, 60, 90, 100, 365, 1000, 2024)))
+    year = lambda: str(r.choice([1, 69, 70, 99, 0, 24, 1899, 1900, 1901, 1950, 1970, 1999, 2000, 2023, 2024, 2024, 2024, 2026, 2037, 2038, 2100, 2500, 9999]))
+    def date():
+        y, m, d = year(), r.randint(1, 12), r.choice([1, 2, 9, 10, 15, 28, 29, 30, 31]); w = r.choice(month)
+        if r.random() < .1: y, m, d = r.choice([("2024", 3, 10), ("2024", 11, 3), ("2024", 3, 31), ("2024", 10, 27), ("2024", 2, 29), ("2023", 2, 29)])
+        return r.choice([f"{y}-{m:02}-{d:02}", f"{y}-{m}-{d}", f"{m}/{d}/{y}", f"{m}/{d}", f"{y}/{m}/{d}", f"{w} {d}", f"{d} {w}", f"{d} {w} {y}", f"{w} {d} {y}", f"{w} {d}, {y}", f"{d}-{w}-{y}", f"{w}-{d}-{y}", f"{y:0>4}{m:02}{d:02}", f"{y[-2:]:0>2}{m:02}{d:02}"])
+    def clock():
+        h, m = r.choice([0, 1, 2, 2, 3, 11, 12, 13, 23]), r.choice([0, 0, 30, 30, 59])
+        return r.choice([f"{h}:{m:02}", f"{h:02}:{m:02}:{r.randint(0, 59):02}", f"{h}:{m:02}:01.5", f"{h % 13}{r.choice(['am', 'pm', ' PM', 'a.m.', ' p.m.'])}", f"{h % 13}:{m:02} {r.choice(['am', 'pm'])}", f"{h:02}:{m:02}{r.choice(['+1', '-0530', '+02:00', ' +3', 'Z', ' -11:30', '+0000'])}", f"{h:02}{m:02}", str(h), f"T{h:02}:{m:02}"])
+    def rel(): return r.choice([f"{r.choice(['', '+', '-', '+ ', '- '])}{num()} {r.choice(unit)}", f"{num()} {r.choice(unit)} ago", f"{num()}{r.choice(unit)}", f"{r.choice(['next', 'last', 'this', 'third', 'First', 'twelfth'])} {r.choice(unit + day)}", r.choice(["tomorrow", "yesterday", "today", "now", "Tomorrow"]), r.choice(unit), f"{r.choice(unit)} ago", f"{num()} {r.choice(day)}", "1.5 sec", "2 day hence"])
+    other = lambda: r.choice([r.choice(day), r.choice(day) + ",", r.choice(zone), r.choice(zone) + r.choice(["+3", "-2:30", " +1 day", " DST", "+0100"]), num(), "(note)", "@" + num(0, 1, -1, 1700000000, 951782400), "", ",", "foo", "-", "ago", "dst", "/"])
+    def text():
+        s = r.random()
+        if s < .3: return f"{date()}{r.choice([' ', ' ', 'T', 't', '  '])}{clock()}"
+        if s < .5: return date() + " " + rel()
+        if s < .6: return f"{date()} {clock()} {rel()}"
+        if s < .7: return " ".join(rel() for _ in range(r.randint(1, 3)))
+        if s < .73: return r.choice(['TZ="America/New_York" ', 'TZ="Asia/Tokyo" ', 'TZ="EST5EDT"', 'TZ="No/Such" ', 'TZ="XYZ-3" ', 'TZ="a']) + date() + " " + clock()
+        parts = [r.choice([date, clock, rel, other, other])() for _ in range(r.randint(1, 4))]; return " ".join(parts)
+    zones = [None, "UTC", "UTC0", "", "America/New_York", "America/New_York", "Europe/Berlin", "Asia/Kolkata", "Australia/Lord_Howe", "Pacific/Apia", "America/Sao_Paulo", "Africa/Casablanca", "Europe/Dublin", "Asia/Tehran", "Antarctica/Troll", "EST5EDT", "EST5EDT4,M3.2.0/1:30,M11.1.0/3", "XYZ-5:30", "<+0330>-3:30", "NZST-12NZDT,M9.5.0,M4.1.0/3", "AAA3BBB,J60/0,J300", "AAA3BBB,59,300/25", "No/Such", "Foo", ":UTC", ":", "ab", "/etc/passwd", "/usr/share/zoneinfo/Asia/Tokyo", "AAA25", "AAA-24:59:59", "right/UTC", "Universal"]
+    letters = "aAbBcCdDeFgGhHIjklmMnNpPqrRsStTuUVwWxXyYzZ"
+    def shape(): return "".join(r.choice(["", " ", "x", "%%"]) + "%" + "".join(r.choices("-_0+^#", k=r.choice([0, 0, 0, 1, 1, 2]))) + r.choice(["", "", "", "", "1", "3", "5", "12", "20"]) + r.choice([""] * 12 + ["E", "O", ":", "::", ":::"]) + r.choice(letters + "zzNNYYF" + (letters if r.random() < .97 else "!QJLfiKv%E.")) for _ in range(r.randint(1, 6)))
+    top = tempfile.mkdtemp(prefix="bt-fuzz-")
+    while time.time() < end:
+        env = {"PATH": "/usr/bin:/bin", "LC_ALL": r.choice(["C", "C.UTF-8"])}; z = r.choice(zones)
+        if z is not None: env["TZ"] = z
+        if r.random() < .8: lines = [text() for _ in range(400)]; fmt = "%F %T %z %Z %a"
+        else: lines = ["@" + str(r.choice([0, -1, 1709210096, 1700000000.5, 951782399, -2208988800, 4102444800, 253402300800, -62135596800, -99999999999, 999999999999, r.randrange(-10**10, 10**11), r.randrange(0, 2 * 10**9)])) + r.choice(["", ".000000001", ".5", ".12"]) for _ in range(60)]; lines = [x if x.count(".") < 2 else x.rsplit(".", 1)[0] for x in lines]; fmt = shape()
+        open(top + "/in", "w").write("".join(x + "\n" for x in lines)); n += len(lines)
+        for _try in range(4):
+            got = [subprocess.run(["date", "-f", top + "/in", "+" + fmt + "|"], executable=e, env=env, capture_output=True) for e in (original(orig, "date"), ours)]
+            if got[0].stdout == got[1].stdout: break
+        if got[0].stdout == got[1].stdout and got[0].stderr == got[1].stderr: continue
+        # One by one, to find which.
+        for x in r.sample(lines, len(lines)):
+            for _try in range(4):
+                g, o = ((p.returncode, p.stdout[:300], p.stderr[:200]) for p in (subprocess.run(["date", "-d", x, "+" + fmt], executable=e, env=env, capture_output=True) for e in (original(orig, "date"), ours)))
+                if g == o: break
+            if g != o: bad.setdefault((re.sub("[0-9]", "9", x) if fmt[:2] == "%F" else fmt), (x, fmt, z, g, o))
+            if len(bad) > 200: break
+    shutil.rmtree(top); print("dates", n, "distinct differences", len(bad))
+    for x in sorted(bad.values(), key=lambda x: len(x[0]) + len(x[1]))[:int(os.environ.get("SHOW", "25"))]: print(f"\n{x[0]!r} {x[1]!r} TZ {x[2]}\n  gnu  {x[3]}\n  ours {x[4]}")
+    return bad
+
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description=__doc__); ap.add_argument("ours"); ap.add_argument("originals")
+    ap = argparse.ArgumentParser(description=__doc__); ap.add_argument("ours"); ap.add_argument("originals"); ap.add_argument("--dates", type=float)
     ap.add_argument("--tools", default=",".join(GEN)); ap.add_argument("--seconds", type=float, default=40)
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2)); ap.add_argument("--seed", type=int, default=int(time.time())); ap.add_argument("--show", type=int, default=12)
     a = ap.parse_args(); print("seed", a.seed)
+    if a.dates: sys.exit(1 if dates(os.path.abspath(a.ours), a.originals, a.dates, a.seed + os.getpid()) else 0)
     with mp.Pool(a.jobs) as p: res = p.map(work, [(os.path.abspath(a.ours), a.originals, a.tools.split(","), a.seconds, a.seed * 1000 + i) for i in range(a.jobs)])
     n = collections.Counter(); bad = {}
     for c, b in res:

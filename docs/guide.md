@@ -149,6 +149,14 @@ A walk with `-R` goes through open folders. It never follows a link that it wasn
 
 `mkdir -m` never gives a folder more rights than asked for, not even for a moment.
 
+## Dates
+
+`date` has all options of GNU 9.7. `-d` reads dates in words and digits, alone or together: `2024-02-29 12:30`, `29 feb 2024 1:30pm`, `2024-02-29T12:30:00+02:00`, `@1700000000.5`, `next friday`, `3 days ago`, `tomorrow 9:00 UTC`, `TZ="Asia/Tokyo" 9:00`. `-f` reads one from each line of a file. `-s`, or a plain `MMDDhhmm[[CC]YY][.ss]`, sets the clock, which takes the right to.
+
+Zones come from the files in `/usr/share/zoneinfo`, or `TZDIR`, or are spelled out in `TZ` as in `EST5EDT,M3.2.0,M11.1.0`. Without such files only the spelled out ones and `/etc/localtime` work, and other names count as UTC.
+
+bcore and GNU disagree about the hour in a few cases: where a relative date lands in the hour that clocks skip in spring, and in years past 5,000,000.
+
 ## Copying, moving and removing
 
 `cp`, `mv` and `rm` have all options of GNU 9.7 and never start the original. `cp -a`, `cp -r` and moves to another disk keep hard links between the files they copy, holes in sparse files, times to the nanosecond, owners, extended attributes and access lists, as far as the options ask for them and the disk can hold them.
