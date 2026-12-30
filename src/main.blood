@@ -34,6 +34,9 @@ priv fn truth(mut c: Ctx, status: u8) -> bool {
 /// Every name this program answers to, with a space around each.
 priv const MAIN_NAMES: str = " base64 basename b2sum cat chmod chown cksum cmp cp cut date df dirname du env expr false head id ln ls md5sum mkdir mktemp mv nice nl nproc od printenv pwd readlink realpath rm rmdir seq sha1sum sha256sum sha384sum sha512sum shasum sleep sort stat tail tee timeout touch tr true uname uniq wc which xargs "
 
+/// The tools that know what `POSIXLY_CORRECT` changes.
+priv const MAIN_POSIX: str = " cp ls mv pwd rm "
+
 /// Where the originals are, in the order they are looked for. Never `PATH`, which leads back here.
 priv const MAIN_FOLDERS: [str; 4] = ["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"]
 
@@ -79,9 +82,12 @@ priv fn main_started() -> std.bytes.Bytes needs { Sys, std.os.Libc } {
 priv fn main_last(path: [u8]) -> [u8] { if std.bytes.rfind_byte(path, '/') is .Some(k) { path[k + 1..] } else { path } }
 
 /// Whether `name` is one of the tools.
-priv fn main_known(name: [u8]) -> bool {
+priv fn main_known(name: [u8]) -> bool { main_named(MAIN_NAMES, name) }
+
+/// Whether a list with a space around each name has this one.
+priv fn main_named(list: str, name: [u8]) -> bool {
     if name.len() == 0 || std.bytes.find_byte(name, 0, name.len(), ' ') < name.len() { return false }
-    let all: [u8] = MAIN_NAMES
+    let all: [u8] = list
     let at: u64 = 1
     while at < all.len() {
         let end = std.bytes.find_byte(all, at, all.len(), ' ')
@@ -98,7 +104,7 @@ priv fn main_ours(c: Ctx) -> bool needs { Sys, std.os.Libc } {
         if !(std.bytes.eq(c.tool, b"shasum") || std.bytes.eq(c.tool, b"basename") && one) { return false }
     }
     if env_get("BLOOD_TOOLS_OFF\0") is .Some(v) && std.bytes.eq(v, b"1") { return false }
-    if env_get("POSIXLY_CORRECT\0") is .Some(_) && !std.bytes.eq(c.tool, b"pwd") { return false }
+    if env_get("POSIXLY_CORRECT\0") is .Some(_) && !main_named(MAIN_POSIX, c.tool) { return false }
     if env_get("LD_PRELOAD\0") is .Some(v) && v.len() > 0 { return false }
     if main_closed() || translated() { return false }
     if main_mixed() { return false }

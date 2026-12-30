@@ -9,7 +9,7 @@ pub struct FileId { dev: u64, ino: u64 }
 
 /// All that a copy may need to know of a file, or the error that says why it can't be had.
 @derive(Copy)
-pub struct CpLook { code: i32, mode: u32, uid: u64, gid: u64, links: u64, rdev: u64, id: FileId, times: [i64; 4], i: Info }
+pub struct CpLook { code: i32, mode: u32, uid: u64, gid: u64, links: u64, rdev: u64, blocks: u64, id: FileId, times: [i64; 4], i: Info }
 
 pub fn CpLook.kind(l: CpLook) -> u32 { if l.code == 0 { l.mode >> 12 } else { 0 } }
 pub fn CpLook.folder(l: CpLook) -> bool { l.kind() == 4 }
@@ -34,7 +34,7 @@ priv fn cp_seen(st: std.sys.CStat, code: i32) -> CpLook {
     let w = st.words
     let i = info_of(st)
     CpLook {
-        code, mode: i.mode, uid: w[3].to_u64() >> 32, gid: w[4].to_u64() & 0xffff_ffff, links: w[2].to_u64(), rdev: w[5].to_u64()
+        code, mode: i.mode, uid: w[3].to_u64() >> 32, gid: w[4].to_u64() & 0xffff_ffff, links: w[2].to_u64(), rdev: w[5].to_u64(), blocks: w[8].to_u64()
         id: FileId { dev: i.dev, ino: i.ino }, times: [w[9], w[10], w[11], w[12]], i
     }
 }
@@ -224,12 +224,12 @@ priv fn cp_proc(dir: i32, name: [u8]) -> std.bytes.Bytes {
 }
 
 /// A file whose extended attributes are at hand: an open one, or a path that isn't followed.
-priv struct CpBag { fd: i32, path: std.bytes.Bytes }
+pub struct CpBag { fd: i32, path: std.bytes.Bytes }
 
-priv fn CpBag.of(fd: i32, dir: i32, name: [u8]) -> CpBag { CpBag { fd, path: if fd >= 0 { std.bytes.Bytes.new() } else { cp_proc(dir, name) } } }
+pub fn CpBag.of(fd: i32, dir: i32, name: [u8]) -> CpBag { CpBag { fd, path: if fd >= 0 { std.bytes.Bytes.new() } else { cp_proc(dir, name) } } }
 
 /// All names, each with its NUL, or an error as a negative number.
-priv fn CpBag.names(b: CpBag, mut out: std.bytes.Bytes) -> i64 needs { Sys, std.os.Libc } {
+pub fn CpBag.names(b: CpBag, mut out: std.bytes.Bytes) -> i64 needs { Sys, std.os.Libc } {
     let size: u64 = 1024
     loop {
         out = std.bytes.Bytes.zeroed(size)
@@ -243,7 +243,7 @@ priv fn CpBag.names(b: CpBag, mut out: std.bytes.Bytes) -> i64 needs { Sys, std.
     }
 }
 
-priv fn CpBag.get(b: CpBag, name: [u8], mut out: std.bytes.Bytes) -> i64 needs { Sys, std.os.Libc } {
+pub fn CpBag.get(b: CpBag, name: [u8], mut out: std.bytes.Bytes) -> i64 needs { Sys, std.os.Libc } {
     let size: u64 = 1024
     loop {
         out = std.bytes.Bytes.zeroed(size)
@@ -256,14 +256,14 @@ priv fn CpBag.get(b: CpBag, name: [u8], mut out: std.bytes.Bytes) -> i64 needs {
     }
 }
 
-priv fn CpBag.set(b: CpBag, name: [u8], value: [u8]) -> i32 needs { Sys, std.os.Libc } {
+pub fn CpBag.set(b: CpBag, name: [u8], value: [u8]) -> i32 needs { Sys, std.os.Libc } {
     try {
         let _ = if b.fd >= 0 { Sys.sys_xattr_set(190, b.fd.to_i64(), name, value, value.len(), 0)? } else { Sys.sys_xattr_set_at(189, b.path, name, value, value.len(), 0)? }
         0
     } catch { std.os.Errno { code } => code }
 }
 
-priv fn CpBag.drop_(b: CpBag, name: [u8]) needs { Sys, std.os.Libc } {
+pub fn CpBag.drop_(b: CpBag, name: [u8]) needs { Sys, std.os.Libc } {
     let _ = try { let _ = if b.fd >= 0 { Sys.sys_xattr_drop(199, b.fd.to_i64(), name)? } else { Sys.sys_xattr_drop_at(198, b.path, name)? }; 0 } catch { std.os.Errno { code } => code }
 }
 
@@ -557,7 +557,7 @@ priv fn cp_item(mut c: Ctx, mut j: CpJob, s: CpSpot, mut from: std.bytes.Bytes, 
             if h.update == .Refuse { c.complain(named("not replacing ", to), 0); return false }
         }
         // For `mv`, other complaints and the question about a backup come first where a folder is involved.
-        let early = if h.move_ { if a.folder() { h.backup == .Off || files_base(from).len() == 0 } else { !b.folder() } } else { !a.folder() }
+        let early = if h.move_ { if a.folder() { h.backup == .Off || files_base(from).len() == 0 || cp_same_name(s) } else { !b.folder() } } else { !a.folder() }
         if early && cp_same(h, s, a, b) {
             c.complain(ending(named_two("", from, " and ", to), " are the same file"), 0)
             return false

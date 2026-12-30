@@ -14,9 +14,9 @@ pub struct Parsed { hits: Vec<Hit>, rest: Vec<std.bytes.Bytes> }
 
 /// Reads `words` without the first `skip`. `shorts` is a list as `getopt` takes it. `None` is for what the
 /// original has to answer: all that it refuses, `--help` and `--version`.
-pub fn parse(words: Vec<std.bytes.Bytes>, skip: u64, shorts: [u8], longs: [Long]) -> Option<Parsed> {
+pub fn parse(words: Vec<std.bytes.Bytes>, skip: u64, shorts: [u8], longs: [Long]) -> Option<Parsed> needs { Sys, std.os.Libc } {
     let p = Parsed { hits: [], rest: [] }
-    let early = shorts.len() > 0 && shorts[0] == '+'
+    let early = opts_early(shorts)
     let ended = false
     let i = skip
     while i < words.len() {
@@ -62,6 +62,9 @@ pub fn parse(words: Vec<std.bytes.Bytes>, skip: u64, shorts: [u8], longs: [Long]
     }
     .Some(p)
 }
+
+/// Whether options end at the first operand: because the tool runs a command, or because the user wants what POSIX says.
+priv fn opts_early(shorts: [u8]) -> bool needs { Sys, std.os.Libc } { shorts.len() > 0 && shorts[0] == '+' || Sys.sys_getenv(b"POSIXLY_CORRECT\0") != 0 }
 
 /// What the letter takes, or `None` if it isn't in the list.
 priv fn opts_short(shorts: [u8], letter: u8) -> Option<Takes> {
@@ -146,7 +149,7 @@ pub fn demand(mut c: Ctx, skip: u64, shorts: [u8], longs: [Long], help: str, sta
 
 /// Finds the first word that `parse` stopped at.
 priv fn opts_refused(mut c: Ctx, skip: u64, shorts: [u8], longs: [Long], help: str, status: u8) needs { Sys, std.os.Libc } {
-    let early = shorts.len() > 0 && shorts[0] == '+'
+    let early = opts_early(shorts)
     let m = std.bytes.Bytes.new()
     let i = skip
     while i < c.words.len() && m.len() == 0 {

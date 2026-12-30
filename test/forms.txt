@@ -387,3 +387,41 @@ expr 1 / 0
 expr 1 +
 expr 1 2
 expr ')'
+
+# Files for `ls`: those of the reading tools
+ls
+ls -1
+ls -t
+ls -lt
+ls -dt f1 f2 dir
+ls -alt
+ls -ltr
+ls -lah
+ls -la dir
+ls -lS
+ls -R dir
+ls -laR dir
+ls -F
+ls -p
+ls -L
+ls -lL lnk
+ls -d dir
+ls -ld dir
+ls -s
+ls -X
+ls -v
+ls -U dir
+ls -m
+ls -C
+ls -Q
+ls --color=always
+ls --color=auto -l
+ls --full-time f1
+ls -l --time-style=long-iso
+ls -l --time-style=+%s
+ls -t missing f1
+ls --group-directories-first
+ls -I 'f*'
+ls --bogus
+TZ=America/New_York ls -l
+LS_COLORS=di=1:*.md=31 ls --color=always

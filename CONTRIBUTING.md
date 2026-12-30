@@ -42,6 +42,7 @@ The tests compare with GNU coreutils **9.7**, GNU diffutils **3.10** for `cmp`, 
     python3 test/stat.py ./bcore                            # statx metadata, formats, links, stdin and handovers
     python3 test/cmp.py ./bcore                             # byte comparisons, stdin position and handovers
     python3 test/ls.py ./bcore                              # pipes, pseudo-terminals and directory listings without fallback
+    python3 test/ls.py ./bcore /usr/bin 60                  # random calls: every option, colors, times, zones and terminals
     python3 test/info.py ./bcore                            # external pwd, uname and id with local accounts and no fallback
     python3 test/chown.py ./bcore                           # ordinary user, disposable files, ownership syscalls and handovers
     python3 test/change.py fuzz ./bcore /usr/bin 60          # random calls of the tools that change files

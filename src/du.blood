@@ -4,7 +4,7 @@ namespace bcore
 
 priv struct Du {
     maximum: i64 = 0x7fff_ffff_ffff_ffff, human: bool = false, end: u8 = '\n', multiple: bool
-    seen: Set<(u64, u64)>, out: LsOutput = LsOutput {}
+    seen: Set<(u64, u64)>, out: DuOutput = DuOutput {}
 }
 
 pub fn du(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
@@ -82,7 +82,7 @@ pub fn du(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             path.truncate(path.len() - 1)
         }
         if path.len() == 0 {
-            d.out.errors.push(LsError { at: d.out.text.len(), message: own(b"invalid zero-length file name"), code: 0, status: 1 })
+            d.out.errors.push(DuError { at: d.out.text.len(), message: own(b"invalid zero-length file name"), code: 0, status: 1 })
         } else if du_visit(mut d, HERE, path.clone(), mut path, 0) is .None { return false }
     }
     // A late resource limit or an inconsistent directory entry can still hand
@@ -131,7 +131,7 @@ priv fn du_visit(mut d: Du, parent: i32, name: [u8], mut path: std.bytes.Bytes, 
     let st = std.sys.zero_stat()
     let code: i32 = try { let _ = Sys.sys_statat(parent, cpath(name), mut st, NO_FOLLOW)?; 0 } catch { std.os.Errno { code } => code }
     if code != 0 {
-        ls_error(mut d.out, "cannot access ", path, code, 1)
+        du_error(mut d.out, "cannot access ", path, code, 1)
         return .Some(0)
     }
     let info = info_of(st)
@@ -148,7 +148,7 @@ priv fn du_visit(mut d: Du, parent: i32, name: [u8], mut path: std.bytes.Bytes, 
         let fd = files_open(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK, 0)
         if fd < 0 {
             if fd != -EACCES { return .None }
-            ls_error(mut d.out, "cannot read directory ", path, EACCES, 1)
+            du_error(mut d.out, "cannot read directory ", path, EACCES, 1)
         } else {
             defer { let _ = Sys.sys_close(fd) }
             let opened = file_info(fd)?
@@ -192,4 +192,14 @@ priv fn du_visit(mut d: Du, parent: i32, name: [u8], mut path: std.bytes.Bytes, 
         if d.out.text.len() > 16 * 1024 * 1024 { return .None }
     }
     .Some(blocks)
+}
+
+/// The lines of a report that is only printed once all of it is known, and the messages between them.
+priv struct DuError { at: u64, message: std.bytes.Bytes, code: i32, status: u8 }
+priv struct DuOutput { text: std.bytes.Bytes = std.bytes.Bytes.new(), errors: Vec<DuError> = [] }
+
+priv fn du_error(mut out: DuOutput, prefix: str, path: [u8], code: i32, status: u8) needs { Sys, std.os.Libc } {
+    let message = own(prefix)
+    message.push_bytes(quoted(path, true))
+    out.errors.push(DuError { at: out.text.len(), message: move message, code, status })
 }

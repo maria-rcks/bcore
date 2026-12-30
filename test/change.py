@@ -61,12 +61,9 @@ def tree(d, began, far=None):
 def wipe(d):
     if not os.path.basename(d).startswith("bt-"): os.chmod(os.path.dirname(d), 0o700)
     os.chmod(d, 0o700)
-    try:
-        for root, ds, _ in os.walk(d):
-            for n in ds:
-                if not os.path.islink(os.path.join(root, n)): os.chmod(os.path.join(root, n), 0o700)
-    except OSError as e:
-        if e.errno != 36: raise
+    for _, ds, _, at in os.fwalk(d):  # by open folders, for GNU can leave some that no path reaches
+        for n in ds:
+            if not stat.S_ISLNK(os.lstat(n, dir_fd=at).st_mode): os.chmod(n, 0o700, dir_fd=at)
     shutil.rmtree(d)
 
 NAMES = ["a", "a", "b", "b", "big", "empty", "x", "ro", "none", "sp ace", "dir", "dir/a", "dir/in", "dir/sub", "dir/sub/deep", "full", "full/x", "other", "shut", "shut/s", "suid", "bits", "sticky", "dir/l", "holes", "hard", "link", "dlink", "dead", "loop", "new", "new", "new2", "dir/new", "gone/x", "./a", "../w/a", "dir/", "dir/", "dlink/", "new/", "a/", "dir/.", "dir/..", ".", "..", "", "-", "é", "dir/sub/deep/z", "dir//a", "other/a", "other/new", "full/a"] + (["far", "far", "far", "far/a", "far/sub", "far/new", "far/x", "far/dir"] if os.environ.get("BCORE_FAR") else [])

@@ -1,203 +1,1402 @@
-/// Non-recursive directory listings. Keep the output and diagnostics private until
-/// we know the whole request can be answered, including the last directory.
+/// `ls`. A folder is read into one table, and what isn't asked for costs nothing: a plain listing looks at no file.
 namespace bcore
 
+@derive(Copy, Eq)
+priv enum LsForm { Single, Long, Columns, Across, Commas }
+
+@derive(Copy, Eq)
+priv enum LsOrder { Name, Size, Time, Version, Extension, Width, None }
+
+@derive(Copy, Eq)
+priv enum LsMark { None, Slash, Type, All }
+
+@derive(Copy, Eq)
+priv enum LsQuote { Literal, Shell, ShellAlways, Escape, EscapeAlways, Text, TextMaybe, Backslash, Locale }
+
+/// How sizes are shown: in `unit`, with a text behind them, or scaled by 1000 or 1024 if `scale` isn't 0.
+priv struct LsSize { unit: u64, end: str = "", scale: u64 = 0 }
+
 priv struct Ls {
-    hidden: u8 = 0, directory: bool = false, reverse: bool = false
-    long: bool = false, numeric: bool = false, human: bool = false
-    tty: bool, columns: u64 = 0, users: Vec<IdEntry> = [], groups: Vec<IdEntry> = []
-    now: std.os.Timespec = std.os.Timespec { sec: 0, nsec: 0 }
+    form: LsForm = .Single, order: LsOrder = .Name, mark: LsMark = .None, quote: LsQuote = .Literal
+    hidden: u8 = 0, directory: bool = false, reverse: bool = false, deep: bool = false, groups_first: bool = false
+    /// `L` follows every link, `H` those on the command line, `D` those of them that lead to folders.
+    follow: u8 = 0
+    owner: bool = true, group: bool = true, author: bool = false, numeric: bool = false, context: bool = false
+    inode: bool = false, blocks: bool = false, ask: bool = false, color: bool = false, link: bool = false, dired: bool = false
+    /// Which time counts: modification, access, change or birth.
+    time: u8 = 'm', old: std.bytes.Bytes, recent: std.bytes.Bytes, date: u64 = 12
+    size: LsSize, block: LsSize
+    columns: u64 = 80, tab: u64 = 8, end: u8 = '\n'
+    ignore: Vec<std.bytes.Bytes> = [], hide: Vec<std.bytes.Bytes> = [], backups: bool = false
+    users: Vec<IdEntry> = [], groups: Vec<IdEntry> = [], now: std.os.Timespec = std.os.Timespec { sec: 0, nsec: 0 }
+    colors: LsColors, utf8: bool = true, look: bool = false, host: std.bytes.Bytes
 }
-priv struct LsError { at: u64, message: std.bytes.Bytes, code: i32, status: u8 }
-priv struct LsOutput { text: std.bytes.Bytes = std.bytes.Bytes.new(), errors: Vec<LsError> = [] }
-priv struct LsEntry {
-    name: std.bytes.Bytes, shown: std.bytes.Bytes, width: u64 = 0
-    detail: Option<LsDetail> = .None
+
+/// What a run has printed so far, and its status.
+priv struct LsRun {
+    status: u8 = 0, any: bool = false, colored: bool = false
+    /// The folders a walk is in, so that a link back is noticed.
+    above: Vec<FileId> = []
+    batch: std.bytes.Bytes
+    /// For `--dired`: how much was printed, and where names begin and end.
+    sent: i64 = 0, names: Vec<u64> = [], heads: Vec<u64> = []
 }
-priv struct LsDetail {
-    mode: std.bytes.Bytes, links: std.bytes.Bytes, user: std.bytes.Bytes, group: std.bytes.Bytes
-    uid: bool, gid: bool
-    major: std.bytes.Bytes = std.bytes.Bytes.new(), size: std.bytes.Bytes, date: std.bytes.Bytes, target: std.bytes.Bytes = std.bytes.Bytes.new()
+
+/// An entry: its name and how that is shown, as places in the table's text. `stat` is its place among the looks, if there was one.
+@derive(Copy)
+priv struct LsItem { at: u64, end: u64, from: u64, to: u64, width: i64 = 0, kind: u8, stat: u64 = 0xffff_ffff, quoted: bool = false }
+
+/// What a look told. `good` is false where it failed. For a link also what it leads to.
+@derive(Copy)
+priv struct LsStat { a: CpLook, time: i64 = 0, nano: i64 = 0, good: bool = false, acl: bool = false, to: u64 = 0, to_end: u64 = 0, linked: bool = false, target: u32 = 0, there: bool = false }
+
+priv struct LsTable {
+    text: std.bytes.Bytes, items: Vec<LsItem> = [], stats: Vec<LsStat> = []
+    pad: bool = false, blocks: u64 = 0, acl: bool = false
+    inode: u64 = 0, block: u64 = 0, links: u64 = 0, user: u64 = 0, group: u64 = 0, author: u64 = 0, size: u64 = 0, major: u64 = 0, minor: u64 = 0
 }
-priv struct LsBatch {
-    entries: Vec<LsEntry> = [], pad: bool = false, blocks: u64 = 0
-    links: u64 = 0, user: u64 = 0, group: u64 = 0, size: u64 = 0, major: u64 = 0, minor: u64 = 0
-}
+
+priv const LS_HELP: str = "Usage: ls [OPTION]... [FILE]...\nList files, or what folders hold, in the order of their names.\n\n  -a, --all; -A, --almost-all  hidden entries too, with or without . and ..\n  -l, -n, -g, -o  long, with numbers for owners, without owner, without group\n  -1, -C, -x, -m  one a line, columns, across, with commas\n  -t, -S, -X, -v, -U  by time, size, extension, version, or unsorted; -r reverses\n  -c, -u, --time=WORD  use the time of change or access; atime, ctime, mtime, birth\n  -R, --recursive  folders below as well\n  -d, --directory  folders themselves, not what they hold\n  -L, --dereference; -H  follow links; only those on the command line\n  -F, --classify; -p; --file-type  mark folders, links and the like\n  -h, --human-readable; --si; -k; --block-size=SIZE  how sizes are shown\n  -i, --inode; -s, --size  number and blocks of each file\n      --color[=always|auto|never], --hyperlink[=WHEN]\n      --full-time, --time-style=full-iso|long-iso|iso|locale|+FORMAT\n      --group-directories-first, --sort=WORD, --format=WORD\n  -B, -I PATTERN, --hide=PATTERN  leave entries out\n  -Q, -b, -N, -q, --quoting-style=WORD  how names are shown\n  -w COLS, -T COLS, --author, -G, -Z, -D, --zero\n"
 
 pub fn ls(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    // Include competing long names so ambiguous prefixes go to the original.
     let longs = [
-        Long { name: "all", takes: .Nothing, id: 'a' }, Long { name: "almost-all", takes: .Nothing, id: 'A' },
-        Long { name: "directory", takes: .Nothing, id: 'd' }, Long { name: "dired", takes: .Nothing, id: 'D' },
-        Long { name: "reverse", takes: .Nothing, id: 'r' }, Long { name: "recursive", takes: .Nothing, id: 'R' },
-        Long { name: "numeric-uid-gid", takes: .Nothing, id: 'n' }, Long { name: "no-group", takes: .Nothing, id: 'G' },
-        Long { name: "human-readable", takes: .Nothing, id: 'h' }, Long { name: "color", takes: .Maybe, id: 'C' },
-        Long { name: "classify", takes: .Maybe, id: 'F' }, Long { name: "dereference", takes: .Nothing, id: 'L' },
+        Long { name: "all", takes: .Nothing, id: 'a' }, Long { name: "almost-all", takes: .Nothing, id: 'A' }, Long { name: "author", takes: .Nothing, id: 1 },
+        Long { name: "block-size", takes: .Value, id: 2 }, Long { name: "classify", takes: .Maybe, id: 3 }, Long { name: "color", takes: .Maybe, id: 4 },
+        Long { name: "context", takes: .Nothing, id: 'Z' }, Long { name: "dereference", takes: .Nothing, id: 'L' }, Long { name: "dereference-command-line", takes: .Nothing, id: 'H' },
+        Long { name: "dereference-command-line-symlink-to-dir", takes: .Nothing, id: 5 }, Long { name: "directory", takes: .Nothing, id: 'd' }, Long { name: "dired", takes: .Nothing, id: 'D' },
+        Long { name: "escape", takes: .Nothing, id: 'b' }, Long { name: "file-type", takes: .Nothing, id: 6 }, Long { name: "format", takes: .Value, id: 7 },
+        Long { name: "full-time", takes: .Nothing, id: 8 }, Long { name: "group-directories-first", takes: .Nothing, id: 14 }, Long { name: "hide", takes: .Value, id: 15 },
+        Long { name: "hide-control-chars", takes: .Nothing, id: 'q' }, Long { name: "human-readable", takes: .Nothing, id: 'h' }, Long { name: "hyperlink", takes: .Maybe, id: 16 },
+        Long { name: "ignore", takes: .Value, id: 'I' }, Long { name: "ignore-backups", takes: .Nothing, id: 'B' }, Long { name: "indicator-style", takes: .Value, id: 17 },
+        Long { name: "inode", takes: .Nothing, id: 'i' }, Long { name: "kibibytes", takes: .Nothing, id: 'k' }, Long { name: "literal", takes: .Nothing, id: 'N' },
+        Long { name: "no-group", takes: .Nothing, id: 'G' }, Long { name: "numeric-uid-gid", takes: .Nothing, id: 'n' }, Long { name: "quote-name", takes: .Nothing, id: 'Q' },
+        Long { name: "quoting-style", takes: .Value, id: 18 }, Long { name: "recursive", takes: .Nothing, id: 'R' }, Long { name: "reverse", takes: .Nothing, id: 'r' },
+        Long { name: "show-control-chars", takes: .Nothing, id: 19 }, Long { name: "si", takes: .Nothing, id: 20 }, Long { name: "size", takes: .Nothing, id: 's' },
+        Long { name: "sort", takes: .Value, id: 21 }, Long { name: "tabsize", takes: .Value, id: 'T' }, Long { name: "time", takes: .Value, id: 22 },
+        Long { name: "time-style", takes: .Value, id: 23 }, Long { name: "width", takes: .Value, id: 'w' }, Long { name: "zero", takes: .Nothing, id: 24 },
     ]
-    let .Some(p) = parse(c.words, 1, b"aA1ldnrh", longs) else {
-        if c.words.len() != 2 || !std.bytes.eq(c.words[1], b"--help") || original_there(c.tool) { return false }
-        c.out.push_str("Usage: ls [-aA1ldnrh] [FILE]...\nList files or directory contents in name order. -a includes hidden entries, -A skips . and .., -1 uses one line per name. -l shows details, -n uses numeric IDs, -h scales sizes, -d lists directories themselves and -r reverses the order.\n")
-        return true
+    let .Some(p) = demand(mut c, 1, b"abcdfghiklmnopqrstuvw:xABCDFGHI:LNQRST:UXZ1", longs, LS_HELP, 2) else { return true }
+    let tty = Sys.sys_isatty(1) == 1
+    let o = Ls {
+        form: if tty { .Columns } else { .Single }, quote: if tty { .Escape } else { .Literal }, ask: tty
+        old: own(b"%b %e  %Y"), recent: own(b"%b %e %H:%M"), size: LsSize { unit: 1 }, block: LsSize { unit: if env_get("POSIXLY_CORRECT\0") is .Some(_) { 512 } else { 1024 } }
+        colors: LsColors { all: [], rules: [] }, utf8: utf8_locale() ?? true, host: std.bytes.Bytes.new()
     }
-    if !order_known() || utf8_locale() is .None || env_get("QUOTING_STYLE\0") is .Some(_) { return false }
-    let opt = Ls { tty: Sys.sys_isatty(1) == 1 }
-    let single = false
-    for h in p.hits {
-        match h.id {
-            'a' | 'A' => opt.hidden = h.id
-            '1' => single = true
-            'd' => opt.directory = true
-            'l' => opt.long = true
-            'n' => { opt.numeric = true; opt.long = true }
-            'r' => opt.reverse = true
-            'h' => opt.human = true
-            'C' => {
-                let .Some(v) = h.value else { return false }
-                if !std.bytes.eq(v, b"never") && (opt.tty || !std.bytes.eq(v, b"auto")) { return false }
+    let styled = false
+    let sorted = false
+    let timed = false
+    let style: Option<std.bytes.Bytes> = .None
+    let width: Option<std.bytes.Bytes> = .None
+    let tab: Option<std.bytes.Bytes> = .None
+    let size: Option<std.bytes.Bytes> = .None
+    let kibi = false
+    let sized = false
+    let shown: Option<bool> = .None
+    for x in p.hits {
+        let v = if x.value is .Some(v) { v.clone() } else { std.bytes.Bytes.new() }
+        match x.id {
+            'a' | 'A' => o.hidden = x.id
+            1 => o.author = true
+            2 => { size = .Some(move v) }
+            3 | 'F' => { let .Some(on) = ls_when(mut c, x.value, "--classify", tty) else { return true }; if on { o.mark = .All } }
+            4 => { let .Some(on) = ls_when(mut c, x.value, "--color", tty) else { return true }; o.color = on }
+            5 => o.follow = 'D'
+            'H' | 'L' => o.follow = x.id
+            'Z' => o.context = true
+            'd' => o.directory = true
+            'D' => { o.dired = true; o.form = .Long; o.link = false }
+            'b' => { o.quote = .Backslash; styled = true }
+            6 => o.mark = .Type
+            7 => {
+                let .Some(k) = choice(mut c, v, ["verbose|long", "commas", "horizontal|across", "vertical", "single-column"], "--format", 1) else { return true }
+                o.form = if k == 0 { .Long } else if k == 1 { .Commas } else if k == 2 { .Across } else if k == 3 { .Columns } else { .Single }
             }
-            _ => return false
+            8 => { o.form = .Long; style = .Some(own(b"full-iso")) }
+            14 => o.groups_first = true
+            15 => o.hide.push(move v)
+            'I' => o.ignore.push(move v)
+            'B' => o.backups = true
+            'q' => shown = .Some(false)
+            19 => shown = .Some(true)
+            'h' => { o.size = LsSize { unit: 1, scale: 1024 }; o.block = LsSize { unit: 1, scale: 1024 }; size = .None; sized = true }
+            20 => { o.size = LsSize { unit: 1, scale: 1000 }; o.block = LsSize { unit: 1, scale: 1000 }; size = .None; sized = true }
+            16 => { let .Some(on) = ls_when(mut c, x.value, "--hyperlink", tty) else { return true }; o.link = on; if on { o.dired = false } }
+            17 => {
+                let .Some(k) = choice(mut c, v, ["none", "slash", "file-type", "classify"], "--indicator-style", 1) else { return true }
+                o.mark = if k == 0 { .None } else if k == 1 { .Slash } else if k == 2 { .Type } else { .All }
+            }
+            'p' => o.mark = .Slash
+            'i' => o.inode = true
+            's' => o.blocks = true
+            'k' => kibi = true
+            'N' => { o.quote = .Literal; styled = true }
+            'Q' => { o.quote = .Text; styled = true }
+            18 => {
+                let .Some(k) = choice(mut c, v, LS_QUOTES, "--quoting-style", 1) else { return true }
+                o.quote = ls_quote_of(k)
+                styled = true
+            }
+            'G' => o.group = false
+            'n' => { o.numeric = true; o.form = .Long }
+            'l' => o.form = .Long
+            'g' => { o.form = .Long; o.owner = false }
+            'o' => { o.form = .Long; o.group = false }
+            '1' => { if o.form != .Long { o.form = .Single } }
+            'C' => o.form = .Columns
+            'x' => o.form = .Across
+            'm' => o.form = .Commas
+            'R' => o.deep = true
+            'r' => o.reverse = true
+            'f' => { o.hidden = 'a'; o.order = .None; sorted = true }
+            'U' => { o.order = .None; sorted = true }
+            't' => { o.order = .Time; sorted = true }
+            'S' => { o.order = .Size; sorted = true }
+            'X' => { o.order = .Extension; sorted = true }
+            'v' => { o.order = .Version; sorted = true }
+            21 => {
+                let .Some(k) = choice(mut c, v, ["none", "size", "time", "version", "extension", "name", "width"], "--sort", 1) else { return true }
+                o.order = if k == 0 { .None } else if k == 1 { .Size } else if k == 2 { .Time } else if k == 3 { .Version } else if k == 4 { .Extension } else if k == 5 { .Name } else { .Width }
+                sorted = true
+            }
+            'c' => { o.time = 'c'; timed = true }
+            'u' => { o.time = 'a'; timed = true }
+            22 => {
+                let .Some(k) = choice(mut c, v, ["atime|access|use", "ctime|status", "mtime|modification", "birth|creation"], "--time", 1) else { return true }
+                o.time = if k == 0 { 'a' } else if k == 1 { 'c' } else if k == 2 { 'm' } else { 'b' }
+                timed = true
+            }
+            23 => { style = .Some(move v) }
+            'T' => { tab = .Some(move v) }
+            'w' => { width = .Some(move v) }
+            24 => { o.end = 0; o.color = false; o.quote = .Literal; styled = true; shown = .Some(true); if o.form != .Long { o.form = .Single } }
+            _ => {}
         }
     }
-    if opt.tty && !single && !opt.long {
-        if env_get("TABSIZE\0") is .Some(_) { return false }
-        let size: [u16; 4] = [0; 4]
-        opt.columns = 80
-        if env_get("COLUMNS\0") is .Some(v) {
-            if lines_digits(v, 0) != v.len() { return false }
-            opt.columns = count_of(v) ?? 0
+    if o.dired && o.end == 0 { c.complain("--dired and --zero are incompatible", 0); c.status = 2; return true }
+    // Sizes: the option, or variables, and `-k` for blocks only.
+    if size is .Some(v) {
+        let .Some(s) = ls_size_of(v) else {
+            let m = own(b"invalid --block-size argument '")
+            m.push_bytes(v)
+            m.push_byte('\'')
+            c.complain(m, 0)
+            c.status = 2
+            return true
         }
-        if Sys.sys_winsize(1, 0x5413, mut size) == 0 && size[1] > 0 { opt.columns = size[1].to_u64() }
-        if opt.columns == 0 || opt.columns > 1024 { return false }
-    }
-    if opt.long {
-        for name in ["TIME_STYLE\0", "TZDIR\0", "LS_BLOCK_SIZE\0", "BLOCK_SIZE\0", "BLOCKSIZE\0"] {
-            if env_get(name) is .Some(_) { return false }
+        o.size = s.clone()
+        o.block = move s
+    } else if !sized {
+        let got = false
+        for name in ["LS_BLOCK_SIZE\0", "BLOCK_SIZE\0", "BLOCKSIZE\0"] {
+            if got { continue }
+            let .Some(v) = env_get(name) else { continue }
+            got = true
+            if ls_size_of(v) is .Some(s) { o.block = s.clone() }
+            if !std.bytes.eq(name, b"BLOCKSIZE\0") { o.size = o.block.clone() }
         }
-        if known_locale(["LC_ALL\0", "LC_TIME\0", "LANG\0"]) is .None || clock_now(0, mut opt.now) != 0 { return false }
-        if env_get("TZ\0") is .Some(tz) && !std.bytes.eq(tz, b"UTC") && !std.bytes.eq(tz, b"UTC0") { return false }
-        if !opt.numeric && (!id_entries(mut c, mut opt.users, false) || !id_entries(mut c, mut opt.groups, true)) { return false }
+        if kibi { o.block = LsSize { unit: 1024 } }
     }
-    if p.rest.len() == 0 { p.rest.push(own(b".")) }
-    let out = LsOutput {}
-    let files = LsBatch {}
-    let dirs: Vec<std.bytes.Bytes> = []
-    for path in p.rest {
-        let st = std.sys.zero_stat()
-        // Directory and missing operands also influence quote alignment.
-        let shown = ls_shown(opt, mut files, path)
-        let code = ls_stat(path, mut st)
-        if code != 0 { ls_error(mut out, "cannot access ", path, code, 2); continue }
-        let kind = info_of(st).mode >> 12
-        let dir = !opt.directory && (kind == 4 || kind == 10 && !opt.long && files_folder(files_look(HERE, path, 0)))
-        if dir { dirs.push(path.clone()) }
-        // Even directories taken out of the first batch contribute to its field widths.
-        if !dir || opt.long {
-            if !ls_add(mut out, opt, mut files, path, shown, path, st, 0, true, dir) { return false }
+    if timed && !sorted && o.form != .Long { o.order = .Time }
+    if shown is .Some(on) { o.ask = !on }
+    if width is .Some(v) {
+        let .Some(n) = ls_number_of(v) else { ls_wrong(mut c, "invalid line width: ", v); return true }
+        o.columns = n
+    } else if o.form == .Columns || o.form == .Across || o.form == .Commas || o.color {
+        let window: [u16; 4] = [0; 4]
+        if tty && Sys.sys_winsize(1, 0x5413, mut window) == 0 && window[1] > 0 { o.columns = window[1].to_u64() } else if env_get("COLUMNS\0") is .Some(v) && v.len() > 0 {
+            if ls_number_of(v) is .Some(n) { o.columns = n } else {
+                let m = own(b"ignoring invalid width in environment variable COLUMNS: ")
+                m.push_bytes(said(v))
+                c.warn(m)
+            }
         }
     }
-    if !ls_print(mut out.text, opt, mut files, false) { return false }
-    dirs.sort_by { (a: std.bytes.Bytes, b: std.bytes.Bytes) -> Ordering => if opt.reverse { std.bytes.cmp(b, a) } else { std.bytes.cmp(a, b) } }
-    for dir in dirs {
-        if !ls_directory(mut out, opt, dir, p.rest.len() > 1) { return false }
+    if tab is .Some(v) {
+        let .Some(n) = ls_number_of(v) else { ls_wrong(mut c, "invalid tab size: ", v); return true }
+        o.tab = n
+    } else if env_get("TABSIZE\0") is .Some(v) {
+        if ls_number_of(v) is .Some(n) { o.tab = n } else {
+            let m = own(b"ignoring invalid tab size in environment variable TABSIZE: ")
+            m.push_bytes(said(v))
+            c.warn(m)
+        }
     }
-
-    c.werr_status = 2
-    let from: u64 = 0
-    let status: u8 = 0
-    for e in out.errors {
-        c.put(out.text.view_range(from, e.at))
-        c.complain(e.message, e.code)
-        if e.status > status { status = e.status }
-        from = e.at
+    if !styled {
+        if env_get("QUOTING_STYLE\0") is .Some(v) {
+            let k: Option<u64> = .None
+            for i in 0..LS_QUOTES.len() { if std.bytes.eq(LS_QUOTES[i], v) { k = .Some(i) } }
+            if k is .Some(i) { o.quote = ls_quote_of(i) } else {
+                let m = own(b"ignoring invalid value of environment variable QUOTING_STYLE: ")
+                m.push_bytes(said(v))
+                c.warn(m)
+            }
+        }
     }
-    c.put(out.text.view_range(from, out.text.len()))
-    c.status = status
+    if o.form == .Long {
+        if style is .None { style = env_get("TIME_STYLE\0").clone() }
+        if style is .Some(v) && !ls_style(mut c, mut o, v) { return true }
+        let _ = clock_now(0, mut o.now)
+        if !o.numeric {
+            if o.owner || o.author { let _ = id_entries(mut c, mut o.users, false) }
+            if o.group { let _ = id_entries(mut c, mut o.groups, true) }
+        }
+    } else { o.dired = false }
+    if o.color && !ls_colors(mut c, mut o) { o.color = false }
+    // Codes in between would throw off what a terminal makes of a tab.
+    if o.color { o.tab = 0 }
+    if o.link { o.host = ls_host() }
+    if o.follow == 0 { o.follow = if o.directory || o.mark == .All || o.form == .Long { 'P' } else { 'D' } }
+    o.look = o.form == .Long || o.order == .Time || o.order == .Size || o.inode || o.blocks || o.mark == .All || o.color || o.context || o.groups_first
+    ls_all(mut c, o, p.rest)
     true
 }
 
-priv fn ls_error(mut out: LsOutput, prefix: str, path: [u8], code: i32, status: u8) needs { Sys, std.os.Libc } {
-    let message = own(prefix)
-    message.push_bytes(quoted(path, true))
-    out.errors.push(LsError { at: out.text.len(), message: move message, code, status })
+priv const LS_QUOTES: [str; 10] = ["literal", "shell", "shell-always", "shell-escape", "shell-escape-always", "c", "c-maybe", "escape", "locale", "clocale"]
+
+priv fn ls_quote_of(k: u64) -> LsQuote {
+    match k { 0 => .Literal, 1 => .Shell, 2 => .ShellAlways, 3 => .Escape, 4 => .EscapeAlways, 5 => .Text, 6 => .TextMaybe, 7 => .Backslash, _ => .Locale }
 }
 
-priv fn ls_stat(path: [u8], mut st: std.sys.CStat) -> i32 needs { Sys, std.os.Libc } {
-    try { let _ = Sys.sys_statat(HERE, cpath(path), mut st, NO_FOLLOW)?; 0 } catch { std.os.Errno { code } => code }
+/// `always`, `auto` or `never`. Without a value it is always.
+priv fn ls_when(mut c: Ctx, value: Option<std.bytes.Bytes>, what: str, tty: bool) -> Option<bool> needs { Sys, std.os.Libc } {
+    let .Some(v) = value else { return .Some(true) }
+    let k = choice(mut c, v, ["always|yes|force", "never|no|none", "auto|tty|if-tty"], what, 1)?
+    .Some(k == 0 || k == 2 && tty)
 }
 
-priv fn ls_directory(mut out: LsOutput, opt: Ls, dir: [u8], heading: bool) -> bool needs { Sys, std.os.Libc } {
-    let fd = files_open(HERE, dir, O_RDONLY | O_DIRECTORY | O_NONBLOCK, 0)
-    if fd < 0 { ls_error(mut out, "cannot open directory ", dir, -fd, 2); return true }
-    defer { let _ = Sys.sys_close(fd) }
-    if out.text.len() > 0 { out.text.push_byte('\n') }
-    if heading {
-        if opt.tty { out.text.push_bytes(quoted(dir, false)) } else { out.text.push_bytes(dir) }
-        out.text.push_str(":\n")
+priv fn ls_wrong(mut c: Ctx, text: str, v: [u8]) needs { Sys, std.os.Libc } {
+    let m = own(text)
+    m.push_bytes(said(v))
+    c.complain(m, 0)
+    c.status = 2
+}
+
+/// A plain number. One that is too large counts as no limit, which is 0.
+priv fn ls_number_of(v: [u8]) -> Option<u64> {
+    let from: u64 = if v.len() > 1 && v[0] == '+' { 1 } else { 0 }
+    if v.len() == from || lines_digits(v, from) != v.len() { return .None }
+    let n = count_of(v[from..]) ?? 0
+    .Some(if n > 1 << 62 { 0 } else { n })
+}
+
+/// `K`, `KB`, `4KiB`, `human-readable` or `si`.
+priv fn ls_size_of(text: [u8]) -> Option<LsSize> {
+    let v = if text.len() > 0 && text[0] == '\'' { text[1..] } else { text }
+    if v.len() == 0 { return .None }
+    if std.bytes.eq(v, b"human-readable") { return .Some(LsSize { unit: 1, scale: 1024 }) }
+    if std.bytes.eq(v, b"si") { return .Some(LsSize { unit: 1, scale: 1000 }) }
+    let i = lines_digits(v, 0)
+    let n: u64 = 1
+    if i > 0 { n = count_of(v[..i])? }
+    let end = own(v[i..])
+    if end.len() == 0 { return if n == 0 { .None } else { .Some(LsSize { unit: n }) } }
+    let power: u64 = 0
+    let letters: [u8] = b"KMGTPE"
+    for k in 0..6 { if v[i] == letters[k] || k < 2 && v[i] == letters[k] + 32 { power = k + 1 } }
+    if power == 0 { return .None }
+    let base: u64 = 1024
+    if end.len() > 1 {
+        if std.bytes.eq(end.view_range(1, end.len()), b"B") { base = 1000 } else if !std.bytes.eq(end.view_range(1, end.len()), b"iB") { return .None }
     }
-    let batch = LsBatch {}
-    let buf = std.bytes.Bytes.zeroed(32768)
-    loop {
-        let got: i64 = try { Sys.sys_getdents(fd, mut buf.slice_mut(0, 32768))? } catch { std.os.Errno { code } => -code.to_i64() }
-        if got <= 0 {
-            if got < 0 && got != -ENOENT.to_i64() { ls_error(mut out, "reading directory ", dir, -got.to_i32(), 2) }
-            break
+    for _k in 0..power { if n > std.u64.MAX / base { return .None }; n *= base }
+    if n == 0 { return .None }
+    // Without a number the unit stays behind each size.
+    if i > 0 { return .Some(LsSize { unit: n }) }
+    if power == 1 && base == 1000 { return .Some(LsSize { unit: n, end: "kB" }) }
+    if v[i] >= 'a' { end.set(0, v[i] - 32) }
+    .Some(LsSize { unit: n, end: end.to_str() ?? "" })
+}
+
+priv fn ls_scaled(n: u64, s: LsSize) -> std.bytes.Bytes {
+    if s.scale == 1024 { return ls_number(n, true) }
+    let b = std.bytes.Bytes.new()
+    if s.scale == 1000 {
+        if n < 1000 { b.push_u64(n); return b }
+        let units: [u8] = b" kMGTPE"
+        let power: u64 = 1
+        let unit: u64 = 1000
+        while power < 6 && n > 999 * unit { power += 1; unit *= 1000 }
+        let tenths = n / unit * 10 + (n % unit * 10 + unit - 1) / unit
+        if tenths < 100 { b.push_u64(tenths / 10); b.push_byte('.'); b.push_u64(tenths % 10) } else { b.push_u64((tenths + 9) / 10) }
+        b.push_byte(units[power])
+        return b
+    }
+    b.push_u64(n / s.unit + (if n % s.unit > 0 { 1 } else { 0 }))
+    b.push_str(s.end)
+    b
+}
+
+/// Blocks of 512 bytes, as they come from the system.
+priv fn ls_blocks(n: u64, s: LsSize) -> std.bytes.Bytes { ls_scaled(if n > std.u64.MAX / 512 { std.u64.MAX } else { n * 512 }, s) }
+
+priv fn ls_style(mut c: Ctx, mut o: Ls, style: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let v = style
+    if v.len() > 0 && v[0] == '+' {
+        let at = std.bytes.find_byte(v, 0, v.len(), '\n')
+        o.old = own(v[1..at])
+        o.recent = if at < v.len() { own(v[at + 1..]) } else { own(v[1..at]) }
+    } else {
+        // Outside of the languages the tools know, `posix-` would mean the usual one.
+        while std.bytes.starts_with(v, b"posix-") {
+            if utf8_locale() is .Some(false) { return true }
+            v = v[6..]
         }
-        let at: u64 = 0
-        while at < got.to_u64() {
-            // Linux dirent64 has a 19-byte header followed by the NUL-terminated name.
-            if got.to_u64() - at < 20 { return false }
-            let next = at + buf.byte(at + 16).to_u64() + (buf.byte(at + 17).to_u64() << 8)
-            if next < at + 20 || next > got.to_u64() { return false }
-            let kind = buf.byte(at + 18)
-            let end = std.bytes.find_byte(buf, at + 19, next, 0)
-            if end == next || end == at + 19 { return false }
-            let name = buf.view_range(at + 19, end)
-            at = next
-            if name[0] == '.' && (opt.hidden == 0 || opt.hidden == 'A' && (std.bytes.eq(name, b".") || std.bytes.eq(name, b".."))) { continue }
-            let path = std.bytes.Bytes.new()
-            let st = std.sys.zero_stat()
-            let missing: u8 = 0
-            if opt.long {
-                path.push_bytes(dir)
-                if dir[dir.len() - 1] != '/' { path.push_byte('/') }
-                path.push_bytes(name)
-                let code = ls_stat(path, mut st)
-                if code != 0 {
-                    ls_error(mut out, "cannot access ", path, code, 1)
-                    missing = if kind == 0 { 255 } else { kind }
-                }
+        let found: Option<u64> = .None
+        let names: [str; 4] = ["full-iso", "long-iso", "iso", "locale"]
+        let several = false
+        for k in 0..4 {
+            if std.bytes.eq(names[k], v) { found = .Some(k); several = false; break }
+            if v.len() > 0 && std.bytes.starts_with(names[k], v) { if found.is_some() { several = true }; found = .Some(k) }
+        }
+        let k = found ?? 9
+        if k == 9 || several {
+            let m = own(if several { "ambiguous argument " } else { "invalid argument " })
+            m.push_bytes(said(v))
+            m.push_str(" for ")
+            m.push_bytes(said(b"time style"))
+            m.push_str("\nValid arguments are:\n  - [posix-]full-iso\n  - [posix-]long-iso\n  - [posix-]iso\n  - [posix-]locale\n  - +FORMAT (e.g., +%H:%M) for a 'date'-style format")
+            return !usage(mut c, m, 2)
+        }
+        if k == 0 { o.old = own(b"%Y-%m-%d %H:%M:%S.%N %z"); o.recent = o.old.clone() }
+        if k == 1 { o.old = own(b"%Y-%m-%d %H:%M"); o.recent = o.old.clone() }
+        if k == 2 { o.old = own(b"%Y-%m-%d "); o.recent = own(b"%m-%d %H:%M") }
+    }
+    // What can't be shown is left empty in this width.
+    let _ = clock_now(0, mut o.now)
+    o.date = ls_when_shown(o, 0, 0).len()
+    true
+}
+
+priv fn ls_when_shown(o: Ls, sec: i64, nano: i64) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    // Half a year of 365.2425 days. What lies ahead isn't recent either.
+    let old = o.now.sec - 15_778_476
+    let recent = (sec > old || sec == old && nano > o.now.nsec) && (sec < o.now.sec || sec == o.now.sec && nano <= o.now.nsec)
+    let tm = Tm { f: [0; 9], pad: 0, offset: 0, zone: 0 }
+    if Sys.sys_localtime([sec], mut tm) == 0 || !date_format(mut b, if recent { o.recent } else { o.old }, DateParts { at: sec, nano, tm, zone: text_at(tm.zone) }) {
+        b.clear()
+        b.push_i64(sec)
+    }
+    b
+}
+
+/// What the machine is called.
+priv fn ls_host() -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let fields = std.bytes.Bytes.zeroed(390)
+    let ok = try { let _ = Sys.sys_uname(63, mut fields.slice_mut(0, 390))?; true } catch { std.os.Errno { .. } => false }
+    if !ok { return std.bytes.Bytes.new() }
+    // Six fields of 65 bytes; the second is the name in the network.
+    own(fields.view_range(65, std.bytes.find_byte(fields, 65, 130, 0)))
+}
+
+// Colors.
+
+/// The codes by kind, as `LS_COLORS` names them, and the ones for names that end in a certain way.
+priv struct LsColors { all: Vec<LsCode>, rules: Vec<LsRule> }
+priv struct LsCode { name: str, code: std.bytes.Bytes, set: bool = false }
+priv struct LsRule { end: std.bytes.Bytes, code: std.bytes.Bytes, exact: bool = false }
+
+/// Puts the codes together. False if there are to be none, for want of a terminal that knows them or for a wrong variable.
+priv fn ls_colors(mut c: Ctx, mut o: Ls) -> bool needs { Sys, std.os.Libc } {
+    let usual: [(str, str); 26] = [
+        ("lc", "\u{1b}["), ("rc", "m"), ("ec", ""), ("rs", "0"), ("no", ""), ("fi", ""), ("di", "01;34"), ("ln", "01;36"), ("pi", "33"), ("so", "01;35"),
+        ("bd", "01;33"), ("cd", "01;33"), ("mi", ""), ("or", ""), ("ex", "01;32"), ("do", "01;35"), ("su", "37;41"), ("sg", "30;43"), ("st", "37;44"), ("ow", "34;42"),
+        ("tw", "30;42"), ("ca", ""), ("mh", ""), ("cl", "\u{1b}[K"), ("zz", ""), ("zz", ""),
+    ]
+    for u in usual { o.colors.all.push(LsCode { name: u.0.clone(), code: own(u.1) }) }
+    let text = std.bytes.Bytes.new()
+    if env_get("LS_COLORS\0") is .Some(v) { text = v.clone() }
+    if text.len() == 0 {
+        // Without the variable, the kind of terminal decides.
+        if env_get("COLORTERM\0") is .Some(v) && v.len() > 0 { return true }
+        let .Some(term) = env_get("TERM\0") else { return false }
+        return ls_terminal(term)
+    }
+    let d: [u8] = text.view_of()
+    let i: u64 = 0
+    let good = true
+    while i < d.len() && good {
+        if d[i] == ':' { i += 1; continue }
+        if d[i] == '*' {
+            i += 1
+            let end = std.bytes.Bytes.new()
+            if !ls_code(d, mut i, mut end, '=') || i >= d.len() || d[i] != '=' { good = false; break }
+            i += 1
+            let code = std.bytes.Bytes.new()
+            if !ls_code(d, mut i, mut code, ':') { good = false; break }
+            o.colors.rules.push(LsRule { end: move end, code: move code })
+            continue
+        }
+        if i + 2 >= d.len() || d[i + 2] != '=' { good = false; break }
+        let name = d[i..i + 2]
+        i += 3
+        let code = std.bytes.Bytes.new()
+        if !ls_code(d, mut i, mut code, ':') { good = false; break }
+        let known = false
+        for k in 0..24 { if std.bytes.eq(o.colors.all[k].name, name) { o.colors.all[k].code = code.clone(); o.colors.all[k].set = true; known = true } }
+        if !known {
+            let m = own(b"unrecognized prefix: ")
+            m.push_bytes(said(name))
+            c.warn(m)
+            good = false
+        }
+    }
+    if !good { c.warn(b"unparsable value for LS_COLORS environment variable"); return false }
+    // Two endings that differ only in case mean what they say. Any other one takes both.
+    for a in 0..o.colors.rules.len() {
+        for b in 0..o.colors.rules.len() {
+            if a == b || o.colors.rules[a].end.len() != o.colors.rules[b].end.len() { continue }
+            if !std.bytes.eq(o.colors.rules[a].end, o.colors.rules[b].end) && ls_ends(o.colors.rules[a].end, o.colors.rules[b].end, false) && !std.bytes.eq(o.colors.rules[a].code, o.colors.rules[b].code) { o.colors.rules[a].exact = true }
+        }
+    }
+    true
+}
+
+/// Terminals that show colors, after the list `dircolors` prints.
+priv fn ls_terminal(term: [u8]) -> bool {
+    for p in LS_TERMINALS { if ls_fits(p, term, false, false) { return true } }
+    false
+}
+
+priv const LS_TERMINALS: [str; 26] = ["Eterm", "ansi", "*color*", "con[0-9]*x[0-9]*", "cons25", "console", "cygwin", "*direct*", "dtterm", "gnome", "hurd", "jfbterm", "konsole", "kterm", "linux", "linux-c", "mlterm", "putty", "rxvt*", "screen*", "st", "terminator", "tmux*", "vt100", "vt220", "xterm*"]
+
+/// One part of the variable, up to `stop` or a colon, with its escapes undone.
+priv fn ls_code(d: [u8], mut i: u64, mut out: std.bytes.Bytes, stop: u8) -> bool {
+    while i < d.len() && d[i] != ':' && d[i] != stop {
+        let b = d[i]
+        i += 1
+        if b == '\\' {
+            if i >= d.len() { return false }
+            let e = d[i]
+            i += 1
+            if e >= '0' && e <= '7' {
+                let v = (e - '0').to_u32()
+                while i < d.len() && d[i] >= '0' && d[i] <= '7' { v = (v * 8 + (d[i] - '0').to_u32()) & 255; i += 1 }
+                out.push_byte(v.to_u8())
+                continue
             }
-            let shown = ls_shown(opt, mut batch, name)
-            if !ls_add(mut out, opt, mut batch, name, shown, path, st, missing, false, false) { return false }
+            if e == 'x' || e == 'X' {
+                let v: u32 = 0
+                while i < d.len() {
+                    let h = d[i]
+                    let n: u32 = if h >= '0' && h <= '9' { (h - '0').to_u32() } else if h >= 'a' && h <= 'f' { (h - 'a').to_u32() + 10 } else if h >= 'A' && h <= 'F' { (h - 'A').to_u32() + 10 } else { 99 }
+                    if n == 99 { break }
+                    v = (v * 16 + n) & 255
+                    i += 1
+                }
+                out.push_byte(v.to_u8())
+                continue
+            }
+            out.push_byte(match e { 'a' => 7, 'b' => 8, 'e' => 27, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, '?' => 127, '_' => 32, _ => e })
+        } else if b == '^' {
+            if i >= d.len() { return false }
+            let e = d[i]
+            i += 1
+            if e >= '@' && e <= '~' { out.push_byte(e & 31) } else if e == '?' { out.push_byte(127) } else { return false }
+        } else { out.push_byte(b) }
+    }
+    true
+}
+
+priv fn ls_ends(name: [u8], end: [u8], exact: bool) -> bool {
+    if end.len() > name.len() { return false }
+    let from = name.len() - end.len()
+    for k in 0..end.len() {
+        let a = name[from + k]
+        let b = end[k]
+        if a == b { continue }
+        if exact || (a | 32) != (b | 32) || (a | 32) < 'a' || (a | 32) > 'z' { return false }
+    }
+    true
+}
+
+/// Where each code is in the table.
+priv const LC: u64 = 0
+priv const RC: u64 = 1
+priv const EC: u64 = 2
+priv const RS: u64 = 3
+priv const NORM: u64 = 4
+priv const FILE: u64 = 5
+priv const DIR: u64 = 6
+priv const LINK: u64 = 7
+priv const MISSING: u64 = 12
+priv const ORPHAN: u64 = 13
+
+priv fn Ls.colored(o: Ls, k: u64) -> bool {
+    let d = o.colors.all[k].code
+    d.len() > 0 && !std.bytes.eq(d, b"0") && !std.bytes.eq(d, b"00") || o.colors.all[k].set && d.len() == 0 && k == DIR
+}
+
+/// The code for a file of this kind and mode. `name` counts for plain files.
+priv fn ls_color(o: Ls, name: [u8], kind: u8, a: CpLook, good: bool) -> std.bytes.Bytes {
+    let k = FILE
+    if kind == 8 || kind == 0 && good {
+        if good {
+            if a.mode & 0x800 != 0 && o.colored(16) { k = 16 } else if a.mode & 0x400 != 0 && o.colored(17) { k = 17 }
+            else if a.mode & 0x49 != 0 && o.colored(14) { k = 14 } else if a.links > 1 && o.colored(22) { k = 22 }
         }
+    } else if kind == 4 {
+        k = DIR
+        if good {
+            if a.mode & 0x202 == 0x202 && o.colored(20) { k = 20 } else if a.mode & 2 != 0 && o.colored(19) { k = 19 } else if a.mode & 0x200 != 0 && o.colored(18) { k = 18 }
+        }
+    } else if kind == 10 { k = LINK } else if kind == 1 { k = 8 } else if kind == 12 { k = 9 } else if kind == 6 { k = 10 } else if kind == 2 { k = 11 } else { k = ORPHAN }
+    if k == FILE {
+        let i = o.colors.rules.len()
+        while i > 0 {
+            i -= 1
+            if ls_ends(name, o.colors.rules[i].end, o.colors.rules[i].exact) { return o.colors.rules[i].code.clone() }
+        }
+    }
+    if o.colored(k) || k != FILE && o.colors.all[k].set { o.colors.all[k].code.clone() } else { std.bytes.Bytes.new() }
+}
+
+priv fn ls_paint(mut c: Ctx, o: Ls, code: [u8]) {
+    c.out.push_bytes(o.colors.all[LC].code)
+    c.out.push_bytes(code)
+    c.out.push_bytes(o.colors.all[RC].code)
+}
+
+priv fn ls_unpaint(mut c: Ctx, o: Ls) {
+    if o.colors.all[EC].code.len() > 0 { c.out.push_bytes(o.colors.all[EC].code) } else { ls_paint(mut c, o, o.colors.all[RS].code) }
+}
+
+// Names.
+
+/// Appends `name` as the style wants it. With `marks`, what could be taken for a mark behind the name counts as special. Answers whether that put something around it.
+priv fn ls_shown(o: Ls, mut out: std.bytes.Bytes, name: [u8], marks: bool) -> bool needs { Sys, std.os.Libc } {
+    match o.quote {
+        .Literal => { ls_visible(o, mut out, name); false }
+        .Shell | .ShellAlways => {
+            let bare = o.quote == .Shell && name.len() > 0
+            let single = false
+            let mixed = false
+            for i in 0..name.len() {
+                let b = name[i]
+                if b == '\'' { single = true; bare = false; continue }
+                if b < 32 || b == 127 { bare = false; mixed = true; continue }
+                if (marks && ls_is_mark(o, b)) { bare = false }
+                match quote_kind(b, i == 0, name.len() == 1) { .Plain => {}, .Quoted => { if b != ':' { bare = false } }, .Single => { bare = false; mixed = true }, .Mixed => { mixed = true } }
+            }
+            if bare { ls_visible(o, mut out, name); return false }
+            if single && !mixed { out.push_byte('"'); ls_visible(o, mut out, name); out.push_byte('"'); return true }
+            out.push_byte('\'')
+            let at: u64 = 0
+            while at <= name.len() {
+                let e = std.bytes.find_byte(name, at, name.len(), '\'')
+                ls_visible(o, mut out, name[at..e])
+                if e < name.len() { out.push_str("'\\''") }
+                at = e + 1
+            }
+            out.push_byte('\'')
+            true
+        }
+        .Escape | .EscapeAlways => {
+            let marked = false
+            for b in name { if (marks && ls_is_mark(o, b)) { marked = true } }
+            let b = shell_name(name, o.quote == .EscapeAlways || marked, false)
+            out.push_bytes(b)
+            b.len() != name.len()
+        }
+        .Text | .Locale => { ls_text(o, mut out, name, true, marks); true }
+        .TextMaybe => {
+            // Without anything special in it, it goes without the quotes. A backslash alone doesn't count.
+            let bare = true
+            let i: u64 = 0
+            while i < name.len() && bare {
+                let n = quote_shown(name, i, o.utf8)
+                if n == 0 || name[i] == '"' || (marks && ls_is_mark(o, name[i])) { bare = false }
+                i += n
+            }
+            if bare { out.push_bytes(name) } else { ls_text(o, mut out, name, true, marks) }
+            !bare
+        }
+        .Backslash => { ls_text(o, mut out, name, false, marks); false }
+    }
+}
+
+/// Whether a byte in a name could be taken for a mark behind it.
+priv fn ls_is_mark(o: Ls, b: u8) -> bool { (o.mark == .Type || o.mark == .All) && (b == '=' || b == '>' || b == '@' || b == '|' || o.mark == .Type && b == '*') }
+
+/// The name itself, with `?` for what can't be shown if that is wanted.
+priv fn ls_visible(o: Ls, mut out: std.bytes.Bytes, name: [u8]) {
+    if !o.ask { out.push_bytes(name); return }
+    let i: u64 = 0
+    while i < name.len() {
+        let n = quote_shown(name, i, o.utf8)
+        if n > 0 { out.push_bytes(name[i..i + n]); i += n; continue }
+        // A character that is well formed counts once, however long it is.
+        let len = if o.utf8 { utf8_len(name, i) } else { 1 }
+        out.push_byte('?')
+        i += if len == 0 { 1 } else { len }
+    }
+}
+
+/// As a text of C, or like it: with backslashes for what can't be shown, and with quotes or with a backslash before spaces.
+priv fn ls_text(o: Ls, mut out: std.bytes.Bytes, name: [u8], quotes: bool, marks: bool) {
+    let curly = o.quote == .Locale && o.utf8
+    let mark: u8 = if o.quote == .Locale { '\'' } else { '"' }
+    if quotes { if curly { out.push_str("‘") } else { out.push_byte(mark) } }
+    let i: u64 = 0
+    while i < name.len() {
+        let n = quote_shown(name, i, o.utf8)
+        if n == 0 { quote_code(mut out, name[i]); i += 1; continue }
+        let b = name[i]
+        if b == '\\' || quotes && !curly && b == mark || !quotes && b == ' ' || o.quote != .TextMaybe && (marks && ls_is_mark(o, b)) { out.push_byte('\\') }
+        out.push_bytes(name[i..i + n])
+        i += n
+    }
+    if quotes { if curly { out.push_str("’") } else { out.push_byte(mark) } }
+}
+
+/// The same for a name. The original counts -1 for one that has something in it that can't be shown, and lines up the rest with that.
+priv fn ls_measured(o: Ls, name: [u8]) -> i64 {
+    let i: u64 = 0
+    if !o.utf8 {
+        let n: i64 = 0
+        for b in name { if b >= 32 && b < 127 { n += 1 } }
+        return n
+    }
+    while i < name.len() {
+        let n = quote_shown(name, i, o.utf8)
+        if n == 0 { return -1 }
+        i += n
+    }
+    ls_width(o, name).to_i64()
+}
+
+/// How many cells of a terminal a text takes.
+priv fn ls_width(o: Ls, name: [u8]) -> u64 {
+    let width: u64 = 0
+    let at: u64 = 0
+    while at < name.len() {
+        let b = name[at]
+        if b < 128 { at += 1; if b >= 32 && b != 127 { width += 1 }; continue }
+        let n = if o.utf8 { utf8_len(name, at) } else { 0 }
+        if n == 0 { at += 1; if o.utf8 { width += 1 }; continue }
+        let cp = (b & (0x7f >> n.to_u8())).to_u32()
+        for i in 1..n { cp = cp << 6 | (name[at + i] & 63).to_u32() }
+        at += n
+        width += if ls_in(LS_FLAT, cp) { 0 } else if ls_in(LS_WIDE, cp) { 2 } else { 1 }
+    }
+    width
+}
+
+priv fn ls_in(all: [u32], cp: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = all.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if all[mid] <= cp { lo = mid + 1 } else { hi = mid }
+    }
+    lo % 2 == 1
+}
+
+/// Whether `name` fits a pattern of the shell. A dot in front has to be named. With `chars` a character of several bytes counts as one; the
+/// original takes a name that fits either way.
+priv fn ls_fits(p: [u8], name: [u8], start: bool, chars: bool) -> bool {
+    if p.len() == 0 { return name.len() == 0 }
+    if start && name.len() > 0 && name[0] == '.' && p[0] != '.' && !(p[0] == '\\' && p.len() > 1 && p[1] == '.') { return false }
+    if p[0] == '*' {
+        for k in 0..name.len() + 1 { if ls_fits(p[1..], name[k..], false, chars) { return true } }
+        return false
+    }
+    if name.len() == 0 { return false }
+    let step = if chars { utf8_len(name, 0) } else { 1 }
+    if step == 0 { step = 1 }
+    if p[0] == '?' { return ls_fits(p[1..], name[step..], false, chars) }
+    if p[0] == '[' {
+        let i: u64 = 1
+        let not = i < p.len() && (p[i] == '!' || p[i] == '^')
+        if not { i += 1 }
+        let first = i
+        let hit = false
+        let closed = false
+        let b = name[0]
+        while i < p.len() {
+            if p[i] == ']' && i > first { closed = true; i += 1; break }
+            if p[i] == '[' && i + 1 < p.len() && p[i + 1] == ':' {
+                let e = i + 2
+                while e + 1 < p.len() && !(p[e] == ':' && p[e + 1] == ']') { e += 1 }
+                if e + 1 < p.len() { if ls_class(p[i + 2..e], b) { hit = true }; i = e + 2; continue }
+            }
+            if p[i] == '\\' && i + 1 < p.len() { i += 1 }
+            let lo = p[i]
+            i += 1
+            let hi = lo
+            if i + 1 < p.len() && p[i] == '-' && p[i + 1] != ']' {
+                hi = p[i + 1]
+                i += 2
+                if hi == '\\' && i < p.len() { hi = p[i]; i += 1 }
+            }
+            if b >= lo && b <= hi { hit = true }
+        }
+        if closed { return hit != not && ls_fits(p[i..], name[step..], false, chars) }
+        return b == '[' && ls_fits(p[1..], name[1..], false, chars)
+    }
+    if p[0] == '\\' && p.len() > 1 { return p[1] == name[0] && ls_fits(p[2..], name[1..], false, chars) }
+    p[0] == name[0] && ls_fits(p[1..], name[1..], false, chars)
+}
+
+priv fn ls_class(name: [u8], b: u8) -> bool {
+    let lower = b >= 'a' && b <= 'z'
+    let upper = b >= 'A' && b <= 'Z'
+    let digit = b >= '0' && b <= '9'
+    match std.bytes.to_str(name) ?? "" {
+        "alpha" => lower || upper, "lower" => lower, "upper" => upper, "digit" => digit, "alnum" => lower || upper || digit
+        "xdigit" => digit || (b | 32) >= 'a' && (b | 32) <= 'f', "space" => std.bytes.is_space(b), "blank" => b == ' ' || b == '\t'
+        "punct" => b > 32 && b < 127 && !(lower || upper || digit), "cntrl" => b < 32 || b == 127, "print" => b >= 32 && b < 127, "graph" => b > 32 && b < 127
+        _ => false
+    }
+}
+
+// The listing.
+
+priv fn ls_new_table() -> LsTable { LsTable { text: std.bytes.Bytes.new() } }
+
+/// Everything the command line names: files first, then each folder.
+priv fn ls_all(mut c: Ctx, o: Ls, rest: Vec<std.bytes.Bytes>) needs { Sys, std.os.Libc } {
+    c.werr_status = 2
+    let r = LsRun { batch: std.bytes.Bytes.new() }
+    let words = rest.clone()
+    if words.len() == 0 { words.push(own(b".")) }
+    let files = ls_new_table()
+    let dirs = ls_new_table()
+    for path in words {
+        let st = std.sys.zero_stat()
+        let name = cpath(path)
+        let follow = o.follow == 'L' || o.follow == 'H' || o.follow == 'D'
+        let code = ls_stat(HERE, name, mut st, if follow { 0 } else { NO_FOLLOW })
+        // A link that leads nowhere is still there, and one that leads to a file is itself.
+        if o.follow == 'D' && (code != 0 || info_of(st).mode >> 12 != 4) { code = ls_stat(HERE, name, mut st, NO_FOLLOW) }
+        if code != 0 {
+            ls_trouble(mut c, mut r, "cannot access ", path, code, 2)
+            // Its quotes would have counted, too.
+            let unused = std.bytes.Bytes.new()
+            if ls_shown(o, mut unused, path, true) && ls_pads(o) { files.pad = true }
+            continue
+        }
+        let a = cp_seen(st, 0)
+        let shown = a.folder() && !o.directory
+        if shown { ls_add(mut c, mut r, o, mut dirs, HERE, path, path, 4, st, true, true) } else { ls_add(mut c, mut r, o, mut files, HERE, path, path, a.kind().to_u8(), st, true, true) }
+    }
+    // Folders are listed on their own, but the files line up with them, too.
+    files.pad = files.pad || dirs.pad
+    files.acl = files.acl || dirs.acl
+    files.inode = ls_max(files.inode, dirs.inode)
+    files.block = ls_max(files.block, dirs.block)
+    files.links = ls_max(files.links, dirs.links)
+    files.user = ls_max(files.user, dirs.user)
+    files.group = ls_max(files.group, dirs.group)
+    files.author = ls_max(files.author, dirs.author)
+    files.size = ls_max(files.size, dirs.size)
+    ls_sort(o, mut files)
+    if files.items.len() > 0 {
+        ls_print(mut c, mut r, o, mut files, HERE, b"")
+        r.any = true
+    }
+    ls_sort(o, mut dirs)
+    let heads = words.len() > 1 || o.deep
+    for i in 0..dirs.items.len() {
+        let path = own(dirs.text.view_range(dirs.items[i].at, dirs.items[i].end))
+        ls_folder(mut c, mut r, o, path, heads, true)
+    }
+    if r.colored && !(std.bytes.eq(o.colors.all[LC].code, b"\x1b[") && std.bytes.eq(o.colors.all[RC].code, b"m")) { c.out.push_bytes(o.colors.all[LC].code); c.out.push_bytes(o.colors.all[RC].code) }
+    if o.dired { ls_places(mut c, r, o) }
+    c.status = r.status
+}
+
+/// How far the listing has come. Colors don't count.
+priv fn ls_at(c: Ctx, r: LsRun) -> u64 { (r.sent + c.out.len().to_i64()).to_u64() }
+
+/// `--dired`: where the names are, for a program that reads the listing.
+priv fn ls_places(mut c: Ctx, r: LsRun, o: Ls) needs { Sys, std.os.Libc } {
+    for k in 0..2 {
+        let all = if k == 0 { r.names } else { r.heads }
+        if all.len() == 0 { continue }
+        c.out.push_str(if k == 0 { "//DIRED//" } else { "//SUBDIRED//" })
+        for v in all { c.out.push_byte(' '); c.out.push_u64(v) }
+        c.out.push_byte('\n')
+    }
+    c.out.push_str("//DIRED-OPTIONS// --quoting-style=")
+    let k: u64 = 0
+    while k < 9 && ls_quote_of(k) != o.quote { k += 1 }
+    c.out.push_str(LS_QUOTES[k])
+    c.out.push_byte('\n')
+}
+
+priv fn ls_stat(dir: i32, name: [u8], mut st: std.sys.CStat, flags: i32) -> i32 needs { Sys, std.os.Libc } {
+    try { let _ = Sys.sys_statat(dir, name, mut st, flags)?; 0 } catch { std.os.Errno { code } => code }
+}
+
+priv fn ls_trouble(mut c: Ctx, mut r: LsRun, text: str, path: [u8], code: i32, status: u8) needs { Sys, std.os.Libc } {
+    r.sent += c.out.len().to_i64()
+    c.complain(named(text, path), code)
+    r.sent -= c.out.len().to_i64()
+    if status > r.status { r.status = status }
+}
+
+/// Adds an entry. `dir` and `name` are where to look, `path` is for messages; `st` is filled in already if `known`.
+priv fn ls_add(mut c: Ctx, mut r: LsRun, o: Ls, mut t: LsTable, dir: i32, name: [u8], path: [u8], kind: u8, st: std.sys.CStat, known: bool, operand: bool) needs { Sys, std.os.Libc } {
+    let i = LsItem { at: t.text.len(), end: 0, from: 0, to: 0, kind }
+    t.text.push_bytes(name)
+    i.end = t.text.len()
+    if known || o.look || kind == 0 || o.follow == 'L' && kind == 10 && (o.deep || o.mark != .None) {
+        let s = LsStat { a: cp_seen(st, 0), good: known }
+        let raw = st
+        if !known {
+            let of = cpath(name)
+            let code = ls_stat(dir, of, mut raw, if o.follow == 'L' { 0 } else { NO_FOLLOW })
+            if code != 0 { ls_trouble(mut c, mut r, "cannot access ", path, code, 1) } else { s.a = cp_seen(raw, 0); s.good = true }
+        }
+        if s.good {
+            i.kind = s.a.kind().to_u8()
+            let w = raw.words
+            if o.time == 'm' { s.time = w[11]; s.nano = w[12] } else if o.time == 'a' { s.time = w[9]; s.nano = w[10] } else if o.time == 'c' { s.time = w[13]; s.nano = w[14] } else { ls_birth(dir, name, o.follow == 'L' || operand && !s.a.link(), mut s) }
+            t.blocks += w[8].to_u64()
+            if s.a.link() && (o.form == .Long || o.color || o.groups_first) { ls_leads(mut c, mut r, o, mut t, mut s, dir, name, path, operand) }
+            if o.form == .Long && !s.a.link() { s.acl = ls_listed(cp_proc(dir, cpath(name)), operand && o.follow != 'P' || o.follow == 'L'); if s.acl { t.acl = true } }
+        }
+        ls_measure(o, mut t, s)
+        i.stat = t.stats.len()
+        t.stats.push(s)
+    }
+    if o.quote != .Literal || o.ask {
+        i.from = t.text.len()
+        let text = own(name)
+        i.quoted = ls_shown(o, mut t.text, text, true)
+        i.to = t.text.len()
+        if i.quoted && ls_pads(o) { t.pad = true }
+    } else { i.from = i.at; i.to = i.end }
+    if o.form == .Columns || o.form == .Across || o.form == .Commas || o.order == .Width { i.width = ls_measured(o, t.text.view_range(i.from, i.to)) }
+    t.items.push(i)
+}
+
+/// Whether names without quotes get a space where others have one.
+priv fn ls_pads(o: Ls) -> bool { (o.form == .Long || (o.form == .Columns || o.form == .Across) && o.columns != 0) && (o.quote == .Shell || o.quote == .Escape || o.quote == .TextMaybe) }
+
+/// The time a file was made, which only a newer call tells.
+priv fn ls_birth(dir: i32, name: [u8], follow: bool, mut s: LsStat) needs { Sys, std.os.Libc } {
+    let x = StatX {}
+    let ok = try { let _ = Sys.sys_statx(332, dir.to_i64(), cpath(name), if follow { 0x800 } else { 0x900 }, 0xfff, mut x)?; true } catch { std.os.Errno { .. } => false }
+    if ok && x.mask & 0x800 != 0 { s.time = x.times[2]; s.nano = x.times[3] & 0xffff_ffff } else { s.time = std.i64.MIN; s.nano = -1 }
+}
+
+/// Whether a file has an access list. `path` ends in a NUL.
+priv fn ls_listed(path: [u8], follow: bool) -> bool needs { Sys, std.os.Libc } {
+    let none: [u8; 1] = [0]
+    let nr: i64 = if follow { 194 } else { 195 }
+    // Most files have none at all.
+    if (try { Sys.sys_xattr_names_at(nr, path, mut none, 0)? } catch { std.os.Errno { .. } => 0 }) <= 0 { return false }
+    let names = std.bytes.Bytes.zeroed(65536)
+    let n: i64 = try { Sys.sys_xattr_names_at(nr, path, mut names.slice_mut(0, 65536), 65536)? } catch { std.os.Errno { .. } => 0 }
+    if n <= 0 { return false }
+    names.truncate(n.to_u64())
+    let at: u64 = 0
+    while at < names.len() {
+        let end = std.bytes.find_byte(names, at, names.len(), 0)
+        if std.bytes.starts_with(names.view_range(at, end), b"system.posix_acl_") { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// What a link says and what it leads to.
+priv fn ls_leads(mut c: Ctx, mut r: LsRun, o: Ls, mut t: LsTable, mut s: LsStat, dir: i32, name: [u8], path: [u8], operand: bool) needs { Sys, std.os.Libc } {
+    let of = cpath(name)
+    if o.form == .Long {
+        let buf = std.bytes.Bytes.zeroed(4097)
+        let n: i64 = try { Sys.sys_readlinkat(dir, of, mut buf.slice_mut(0, 4096))? } catch { std.os.Errno { code } => { ls_trouble(mut c, mut r, "cannot read symbolic link ", path, code, if operand { 2 } else { 1 }); -1 } }
+        if n >= 0 {
+            s.linked = true
+            s.to = t.text.len()
+            let _ = ls_shown(o, mut t.text, buf.view_range(0, n.to_u64()), true)
+            s.to_end = t.text.len()
+        }
+    }
+    if o.color || o.mark != .None || o.groups_first {
+        let end = cp_look(dir, of, 0)
+        s.there = end.code == 0
+        s.target = end.mode
+    }
+}
+
+/// Widens the columns of a long listing for this entry.
+priv fn ls_measure(o: Ls, mut t: LsTable, s: LsStat) {
+    if o.inode { t.inode = ls_max(t.inode, if s.good { ls_number(s.a.id.ino, false).len() } else { 1 }) }
+    if o.blocks { t.block = ls_max(t.block, if s.good { ls_blocks(ls_blocks_of(s), o.block).len() } else { 1 }) }
+    if o.form != .Long { return }
+    t.links = ls_max(t.links, if s.good { ls_number(s.a.links, false).len() } else { 1 })
+    if o.owner { t.user = ls_max(t.user, if s.good { ls_width(o, ls_owner(o.users, s.a.uid).0) } else { 1 }) }
+    if o.group { t.group = ls_max(t.group, if s.good { ls_width(o, ls_owner(o.groups, s.a.gid).0) } else { 1 }) }
+    if o.author { t.author = ls_max(t.author, if s.good { ls_width(o, ls_owner(o.users, s.a.uid).0) } else { 1 }) }
+    if s.good && (s.a.kind() == 2 || s.a.kind() == 6) {
+        t.major = ls_max(t.major, ls_number(ls_major(s.a.rdev), false).len())
+        t.minor = ls_max(t.minor, ls_number(ls_minor(s.a.rdev), false).len())
+        t.size = ls_max(t.size, t.major + 2 + t.minor)
+    } else { t.size = ls_max(t.size, if s.good { ls_scaled(s.a.i.size, o.size).len() } else { 1 }) }
+}
+
+priv fn ls_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+priv fn ls_major(dev: u64) -> u64 { (dev >> 8 & 0xfff) | (dev >> 32 & 0xffff_f000) }
+priv fn ls_minor(dev: u64) -> u64 { (dev & 255) | (dev >> 12 & 0xffff_ff00) }
+priv fn ls_blocks_of(s: LsStat) -> u64 { s.a.blocks }
+
+/// Puts the entries in order. Those that are equal otherwise go by their names.
+priv fn ls_sort(o: Ls, mut t: LsTable) {
+    // Unsorted means that folders don't come first, either.
+    if o.order == .None { return }
+    let items = std.mem.take(mut t.items)
+    let text = t.text.view_of()
+    let stats = t.stats
+    let order = o.order
+    let first = o.groups_first
+    let back = o.reverse
+    let pad = t.pad
+    items.sort_by { (a: LsItem, b: LsItem) -> Ordering => ls_before(text, stats, order, first, back, pad, a, b) }
+    t.items = move items
+}
+
+priv fn ls_is_folder(stats: Vec<LsStat>, i: LsItem) -> bool {
+    i.kind == 4 || i.kind == 10 && i.stat < stats.len() && stats[i.stat].there && stats[i.stat].target >> 12 == 4
+}
+
+priv fn ls_before(text: [u8], stats: Vec<LsStat>, order: LsOrder, first: bool, back: bool, pad: bool, a: LsItem, b: LsItem) -> Ordering {
+    if first {
+        let x = ls_is_folder(stats, a)
+        let y = ls_is_folder(stats, b)
+        if x != y { return if x { .Less } else { .Greater } }
+    }
+    let how: Ordering = .Equal
+    let x = text[a.at..a.end]
+    let y = text[b.at..b.end]
+    match order {
+        .Size => how = ls_size_at(stats, b).cmp(ls_size_at(stats, a))
+        .Time => {
+            let p = ls_time_at(stats, a)
+            let q = ls_time_at(stats, b)
+            how = if p.0 != q.0 { q.0.cmp(p.0) } else { q.1.cmp(p.1) }
+        }
+        .Version => how = sort_versions(x, y)
+        .Extension => how = std.bytes.cmp(ls_extension(x), ls_extension(y))
+        .Width => how = (if pad && !a.quoted { a.width + 1 } else { a.width }).cmp(if pad && !b.quoted { b.width + 1 } else { b.width })
+        _ => {}
+    }
+    if how == .Equal { how = std.bytes.cmp(x, y) }
+    if !back { return how }
+    if how == .Less { .Greater } else if how == .Greater { .Less } else { .Equal }
+}
+
+priv fn ls_size_at(stats: Vec<LsStat>, i: LsItem) -> u64 { if i.stat < stats.len() && stats[i.stat].good { stats[i.stat].a.i.size } else { 0 } }
+priv fn ls_time_at(stats: Vec<LsStat>, i: LsItem) -> (i64, i64) { if i.stat < stats.len() && stats[i.stat].good { (stats[i.stat].time, stats[i.stat].nano) } else { (0, 0) } }
+
+/// From the last dot on; nothing for a name without one.
+priv fn ls_extension(name: [u8]) -> [u8] { if std.bytes.rfind_byte(name, '.') is .Some(k) { name[k..] } else { name[name.len()..] } }
+
+/// One folder, and with `-R` those in it.
+priv fn ls_folder(mut c: Ctx, mut r: LsRun, o: Ls, path: [u8], head: bool, operand: bool) needs { Sys, std.os.Libc } {
+    let status: u8 = if operand { 2 } else { 1 }
+    let fd = files_open(HERE, path, O_RDONLY | O_DIRECTORY | O_NONBLOCK, 0)
+    if fd < 0 { ls_trouble(mut c, mut r, "cannot open directory ", path, -fd, status); return }
+    if o.deep {
+        let id = cp_look_fd(fd).id
+        for up in r.above {
+            if up == id {
+                r.sent += c.out.len().to_i64()
+                c.complain(ending(quoted(path, false), ": not listing already-listed directory"), 0)
+                r.sent -= c.out.len().to_i64()
+                r.status = 2
+                let _ = Sys.sys_close(fd)
+                return
+            }
+        }
+        r.above.push(id)
+        files_deep(r.above.len())
+    }
+    let names = files_names(fd, mut r.batch)
+    let t = ls_new_table()
+    let full = std.bytes.Bytes.new()
+    let st = std.sys.zero_stat()
+    if o.hidden == 'a' {
+        for dots in [".", ".."] {
+            full.clear()
+            full.push_bytes(path)
+            files_join(mut full, dots)
+            ls_add(mut c, mut r, o, mut t, fd, dots, full, 4, st, false, false)
+        }
+    }
+    for n in names.all {
+        let name = names.text.view_range(n.at, n.end - 1)
+        if o.hidden == 0 && (name[0] == '.' || ls_left_out(o.hide, name, o.utf8)) || ls_left_out(o.ignore, name, o.utf8) || o.backups && name[name.len() - 1] == '~' { continue }
+        full.clear()
+        if !std.bytes.eq(path, b".") { full.push_bytes(path) }
+        files_join(mut full, name)
+        ls_add(mut c, mut r, o, mut t, fd, name, full, n.kind, st, false, false)
+    }
+    if names.code != 0 { ls_trouble(mut c, mut r, "reading directory ", path, names.code, status) }
+    ls_sort(o, mut t)
+    if r.any { c.out.push_byte('\n') }
+    r.any = true
+    if head {
+        if o.dired { c.out.push_str("  "); r.heads.push(ls_at(c, r)) }
+        ls_heading(mut c, o, path)
+        if o.dired { r.heads.push(ls_at(c, r)) }
+        c.out.push_str(":\n")
+    }
+    if o.form == .Long || o.blocks {
+        if o.dired { c.out.push_str("  ") }
+        c.out.push_str("total ")
+        c.out.push_bytes(ls_blocks(t.blocks, o.block))
+        c.out.push_byte(o.end)
+    }
+    ls_print(mut c, mut r, o, mut t, fd, path)
+    let _ = Sys.sys_close(fd)
+    if !o.deep { return }
+    let below: Vec<std.bytes.Bytes> = []
+    for i in t.items {
+        let name = t.text.view_range(i.at, i.end)
+        if i.kind != 4 || std.bytes.eq(name, b".") || std.bytes.eq(name, b"..") { continue }
+        let next = own(path)
+        files_join(mut next, name)
+        below.push(move next)
+    }
+    // The table isn't needed any more, and there can be many levels.
+    t = ls_new_table()
+    for next in below { ls_folder(mut c, mut r, o, next, true, false) }
+    r.above.truncate(r.above.len() - 1)
+}
+
+priv fn ls_left_out(patterns: Vec<std.bytes.Bytes>, name: [u8], utf8: bool) -> bool {
+    for p in patterns { if ls_fits(p, name, true, false) || utf8 && !std.bytes.is_ascii(name) && ls_fits(p, name, true, true) { return true } }
+    false
+}
+
+/// The name of a folder above what it holds. There a colon needs quotes, for one follows.
+priv fn ls_heading(mut c: Ctx, o: Ls, path: [u8]) needs { Sys, std.os.Libc } {
+    if o.link { ls_link_start(mut c, o, HERE, b"", path) }
+    if o.quote == .Escape { c.out.push_bytes(quoted(path, false)) } else {
+        let b = std.bytes.Bytes.new()
+        let put = ls_shown(o, mut b, path, false)
+        if o.quote == .Backslash || o.quote == .Text || o.quote == .Locale {
+            let raw = std.mem.take(mut b)
+            for i in 0..raw.len() {
+                let x = raw.byte(i)
+                if x == ':' { b.push_byte('\\') }
+                // A space needs no backslash here.
+                if x == '\\' && o.quote == .Backslash && i + 1 < raw.len() && raw.byte(i + 1) == ' ' && (i == 0 || raw.byte(i - 1) != '\\') { continue }
+                b.push_byte(x)
+            }
+        }
+        if !put && o.quote == .TextMaybe && std.bytes.find_byte(path, 0, path.len(), ':') < path.len() { b.clear(); ls_text(o, mut b, path, true, false) }
+        if !put && o.quote == .Shell && std.bytes.find_byte(path, 0, path.len(), ':') < path.len() { b = own(b"'"); b.push_bytes(path); b.push_byte('\'') }
+        c.out.push_bytes(b)
+    }
+    if o.link { c.out.push_str("\u{1b}]8;;\u{7}") }
+}
+
+/// Starts a link to a file, for terminals that can open one.
+priv fn ls_link_start(mut c: Ctx, o: Ls, dir: i32, above: [u8], name: [u8]) needs { Sys, std.os.Libc } {
+    let path = own(above)
+    if name.len() > 0 && name[0] == '/' { path = own(name) } else { files_join(mut path, name) }
+    let real = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.zeroed(4096)
+    if names_resolve(path, .Nothing, names_cwd() ?? std.bytes.Bytes.new(), mut real, mut buf) != 0 { real = path.clone() }
+    c.out.push_str("\u{1b}]8;;file://")
+    ls_encoded(mut c.out, o.host, false)
+    if real.len() == 0 || real.view_of()[0] != '/' { c.out.push_byte('/') }
+    ls_encoded(mut c.out, real, true)
+    c.out.push_byte(7)
+    let _ = dir
+}
+
+priv fn ls_encoded(mut out: std.bytes.Bytes, d: [u8], path: bool) {
+    let hex: [u8] = b"0123456789abcdef"
+    for b in d {
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '.' || b == '_' || b == '~' || path && b == '/' { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 15).to_u64()])
+        }
+    }
+}
+
+/// The name of an entry with all that belongs to it: space to line up with quoted ones, color, link and mark. Answers its width.
+priv fn ls_name(mut c: Ctx, mut r: LsRun, o: Ls, t: LsTable, i: LsItem, dir: i32, above: [u8], start: u64) needs { Sys, std.os.Libc } {
+    if t.pad && !i.quoted { c.out.push_byte(' ') }
+    let known = i.stat < t.stats.len()
+    let s = if known { t.stats[i.stat] } else { LsStat { a: CpLook { code: 1, mode: 0, uid: 0, gid: 0, links: 0, rdev: 0, blocks: 0, id: FileId { dev: 0, ino: 0 }, times: [0; 4], i: info_of(std.sys.zero_stat()) } } }
+    let painted = false
+    if o.color {
+        let name = t.text.view_range(i.at, i.end)
+        let code = std.bytes.Bytes.new()
+        if i.kind == 10 && s.good {
+            if !s.there && o.colored(ORPHAN) { code = o.colors.all[ORPHAN].code.clone() }
+            else if std.bytes.eq(o.colors.all[LINK].code, b"target") { if s.there { code = ls_target_color(o, name, s) } }
+            else { code = ls_color(o, name, 10, s.a, true) }
+        } else if known && !s.good && o.colored(ORPHAN) { code = o.colors.all[ORPHAN].code.clone() }
+        else { code = ls_color(o, name, i.kind, s.a, s.good) }
+        painted = code.len() > 0 || i.kind == 4 && o.colors.all[DIR].set
+        if painted { ls_start(mut c, mut r, o, code) } else if o.colored(NORM) { painted = true }
+    }
+    let from = i.from
+    let to = i.to
+    // Where quotes are lined up they stay outside of the link.
+    let outside = o.link && t.pad && i.quoted && t.text.byte(from) == t.text.byte(to - 1)
+    if outside { c.out.push_byte(t.text.byte(from)); from += 1; to -= 1 }
+    if o.link { ls_link_start(mut c, o, dir, above, t.text.view_range(i.at, i.end)) }
+    if o.dired { r.names.push(ls_at(c, r)) }
+    c.out.push_bytes(t.text.view_range(from, to))
+    if o.dired { r.names.push(ls_at(c, r)) }
+    if o.link { c.out.push_str("\u{1b}]8;;\u{7}") }
+    if outside { c.out.push_byte(t.text.byte(to)) }
+    if painted { ls_stop(mut c, mut r, o, start, (i.to - i.from).to_i64()) }
+    if !(o.form == .Long && (s.linked || known && !s.good)) {
+        let mark = ls_mark(o, i.kind.to_u32() << 12 | (if s.good { s.a.mode & 0xfff } else { 0 }))
+        if mark != 0 { c.out.push_byte(mark) }
+    }
+}
+
+priv fn ls_start(mut c: Ctx, mut r: LsRun, o: Ls, code: [u8]) {
+    let had = c.out.len()
+    if !r.colored { ls_unpaint(mut c, o); r.colored = true }
+    if o.colored(NORM) { ls_paint(mut c, o, b"") }
+    ls_paint(mut c, o, code)
+    r.sent -= (c.out.len() - had).to_i64()
+}
+
+/// Ends a color. Where the name reached into the next line of the terminal, the rest of that is cleared of it.
+priv fn ls_stop(mut c: Ctx, mut r: LsRun, o: Ls, start: u64, width: i64) {
+    let had = c.out.len()
+    ls_unpaint(mut c, o)
+    if o.columns != 0 && width > 0 && start / o.columns != (start + width.to_u64() - 1) / o.columns { c.out.push_bytes(o.colors.all[23].code) }
+    r.sent -= (c.out.len() - had).to_i64()
+}
+
+priv fn ls_target_color(o: Ls, name: [u8], s: LsStat) -> std.bytes.Bytes {
+    let a = s.a
+    a.mode = s.target
+    a.links = 1
+    ls_color(o, name, (s.target >> 12).to_u8(), a, true)
+}
+
+/// The sign behind a name.
+priv fn ls_mark(o: Ls, mode: u32) -> u8 {
+    if o.mark == .None { return 0 }
+    let kind = mode >> 12
+    if kind == 4 { return '/' }
+    if o.mark == .Slash { return 0 }
+    if kind == 10 { '@' } else if kind == 1 { '|' } else if kind == 12 { '=' } else if o.mark == .All && kind == 8 && mode & 0x49 != 0 { '*' } else { 0 }
+}
+
+priv fn ls_print(mut c: Ctx, mut r: LsRun, o: Ls, mut t: LsTable, dir: i32, above: [u8]) needs { Sys, std.os.Libc } {
+    if o.form == .Columns || o.form == .Across { ls_columns(mut c, mut r, o, t, dir, above); return }
+    if o.form == .Commas { ls_commas(mut c, mut r, o, t, dir, above); return }
+    for i in t.items {
+        let from = c.out.len()
+        ls_normal(mut c, mut r, o)
+        if o.dired { c.out.push_str("  ") }
+        ls_before_name(mut c, o, t, i, false)
+        // The original counts from the last thing it printed by itself, which the owners are.
+        if o.form == .Long { let cut = ls_long(mut c, mut r, o, t, i); if cut > 0 { from = cut } }
+        from = c.out.len() - from
+        ls_name(mut c, mut r, o, t, i, dir, above, from)
+        from += i.to - i.from + 4
+        if o.form == .Long && i.stat < t.stats.len() && t.stats[i.stat].linked {
+            let s = t.stats[i.stat]
+            c.out.push_str(" -> ")
+            let code = std.bytes.Bytes.new()
+            // The original only knows what it had a reason to look at.
+            let looked = o.groups_first || o.mark == .Type || o.mark == .All || o.color && (o.colored(ORPHAN) || o.colored(MISSING) || std.bytes.eq(o.colors.all[LINK].code, b"target"))
+            let looked_at = looked && s.there
+            if o.color {
+                let to = t.text.view_range(s.to, s.to_end)
+                if s.there && !looked {} else if s.there { code = ls_target_color(o, to, s) } else if o.colored(MISSING) { code = o.colors.all[MISSING].code.clone() }
+            }
+            let painted = code.len() > 0 || o.color && looked_at && s.target >> 12 == 4 && o.colors.all[DIR].set
+            if painted { ls_start(mut c, mut r, o, code) } else if o.color && o.colored(NORM) { painted = true }
+            let a = s.to
+            let b = s.to_end
+            let outside = o.link && t.pad && b > a + 1 && t.text.byte(a) == t.text.byte(b - 1) && (t.text.byte(a) == '\'' || t.text.byte(a) == '"')
+            if outside { c.out.push_byte(t.text.byte(a)); a += 1; b -= 1 }
+            if o.link { ls_link_start(mut c, o, dir, above, t.text.view_range(i.at, i.end)) }
+            c.out.push_bytes(t.text.view_range(a, b))
+            if o.link { c.out.push_str("\u{1b}]8;;\u{7}") }
+            if outside { c.out.push_byte(t.text.byte(b)) }
+            if painted { ls_stop(mut c, mut r, o, from, (s.to_end - s.to).to_i64()) }
+            if looked_at { let mark = ls_mark(o, s.target); if mark != 0 && mark != '@' { c.out.push_byte(mark) } }
+        }
+        c.out.push_byte(o.end)
+        if c.out.len() >= OUT_FULL { r.sent += c.out.len().to_i64(); c.room(); r.sent -= c.out.len().to_i64() }
+    }
+}
+
+/// Text that isn't a name can have a color, too.
+priv fn ls_normal(mut c: Ctx, mut r: LsRun, o: Ls) {
+    if !o.color || !o.colored(NORM) { return }
+    let had = c.out.len()
+    if !r.colored { ls_unpaint(mut c, o); r.colored = true }
+    ls_paint(mut c, o, o.colors.all[NORM].code)
+    r.sent -= (c.out.len() - had).to_i64()
+}
+
+/// Number and blocks, in front of everything. In lines without columns they aren't lined up. Answers their width.
+priv fn ls_before_name(mut c: Ctx, o: Ls, t: LsTable, i: LsItem, loose: bool) -> u64 {
+    let from = c.out.len()
+    let s: Option<LsStat> = if i.stat < t.stats.len() && t.stats[i.stat].good { .Some(t.stats[i.stat]) } else { .None }
+    if o.inode { ls_field(mut c.out, if s is .Some(x) { ls_number(x.a.id.ino, false) } else { own(b"?") }, if loose { 0 } else { t.inode }, true) }
+    if o.blocks { ls_field(mut c.out, if s is .Some(x) { ls_blocks(ls_blocks_of(x), o.block) } else { own(b"?") }, if loose { 0 } else { t.block }, true) }
+    if o.context && o.form != .Long { c.out.push_str("? ") }
+    c.out.len() - from
+}
+
+priv fn ls_field(mut text: std.bytes.Bytes, b: [u8], width: u64, right: bool) {
+    if right { for i in b.len()..width { text.push_byte(' ') } }
+    text.push_bytes(b)
+    if !right { for i in b.len()..width { text.push_byte(' ') } }
+    text.push_byte(' ')
+}
+
+/// A name of an owner, which may be wider or narrower than its bytes.
+priv fn ls_who(mut c: Ctx, o: Ls, all: Vec<IdEntry>, id: u64, width: u64) {
+    let (name, number) = ls_owner(all, id)
+    let gap = width - ls_width(o, name)
+    if number { for _k in 0..gap { c.out.push_byte(' ') } }
+    c.out.push_bytes(name)
+    if !number { for _k in 0..gap { c.out.push_byte(' ') } }
+    c.out.push_byte(' ')
+}
+
+priv fn ls_long(mut c: Ctx, mut r: LsRun, o: Ls, t: LsTable, i: LsItem) -> u64 needs { Sys, std.os.Libc } {
+    let _ = r.any
+    let s = t.stats[i.stat]
+    if !s.good {
+        c.out.push_byte(LS_KINDS[i.kind.to_u64() & 15])
+        c.out.push_str("?????????")
+        if t.acl { c.out.push_byte('?') }
+        c.out.push_byte(' ')
+        ls_field(mut c.out, b"?", t.links, true)
+        if o.owner { ls_field(mut c.out, b"?", t.user, false) }
+        if o.group { ls_field(mut c.out, b"?", t.group, false) }
+        if o.author { ls_field(mut c.out, b"?", t.author, false) }
+        if o.context { c.out.push_str("? ") }
+        ls_field(mut c.out, b"?", t.size, true)
+        ls_field(mut c.out, b"?", o.date, true)
+        return 0
+    }
+    c.out.push_bytes(ls_mode(s.a.mode))
+    if t.acl { c.out.push_byte(if s.acl { '+' } else { ' ' }) }
+    c.out.push_byte(' ')
+    ls_field(mut c.out, ls_number(s.a.links, false), t.links, true)
+    if o.owner { ls_who(mut c, o, o.users, s.a.uid, t.user) }
+    if o.group { ls_who(mut c, o, o.groups, s.a.gid, t.group) }
+    if o.author { ls_who(mut c, o, o.users, s.a.uid, t.author) }
+    if o.context { c.out.push_str("? ") }
+    let cut = if o.owner || o.group || o.author || o.context { c.out.len() } else { 0 }
+    if s.a.kind() == 2 || s.a.kind() == 6 {
+        let major = ls_number(ls_major(s.a.rdev), false)
+        major.push_byte(',')
+        ls_field(mut c.out, major, t.size - t.minor - 1, true)
+        ls_field(mut c.out, ls_number(ls_minor(s.a.rdev), false), t.minor, true)
+    } else { ls_field(mut c.out, ls_scaled(s.a.i.size, o.size), t.size, true) }
+    if s.nano < 0 { ls_field(mut c.out, b"?", o.date, true) } else { ls_field(mut c.out, ls_when_shown(o, s.time, s.nano), 0, true) }
+    cut
+}
+
+/// The whole width of an entry in a column.
+priv fn ls_cell(o: Ls, t: LsTable, i: LsItem) -> i64 {
+    let w = i.width
+    if t.pad && !i.quoted { w += 1 }
+    if o.inode { w += t.inode.to_i64() + 1 }
+    if o.blocks { w += t.block.to_i64() + 1 }
+    if o.context { w += 2 }
+    if o.mark != .None && ls_mark(o, i.kind.to_u32() << 12 | (if i.stat < t.stats.len() && t.stats[i.stat].good { t.stats[i.stat].a.mode & 0xfff } else { 0 })) != 0 { w += 1 }
+    w
+}
+
+/// Fills as many columns as fit, downwards or across. Skips a one-space tab unless another tab follows.
+priv fn ls_columns(mut c: Ctx, mut r: LsRun, o: Ls, t: LsTable, dir: i32, above: [u8]) needs { Sys, std.os.Libc } {
+    let count = t.items.len()
+    if count == 0 { return }
+    let cells: Vec<i64> = Vec.with_capacity(count)
+    for i in t.items { cells.push(ls_cell(o, t, i)) }
+    let down = o.form == .Columns
+    let limit = if o.columns == 0 { std.u64.MAX / 4 } else { o.columns }
+    let cols = if o.columns == 0 || (limit + 2) / 3 > count { count } else { (limit + 2) / 3 }
+    let widths: Vec<u64> = Vec.filled(cols, 3)
+    let rows = count
+    loop {
+        rows = (count + cols - 1) / cols
+        let total = cols * 3
+        for j in 0..cols { widths[j] = 3 }
+        let fit = true
+        for k in 0..count {
+            let j = if down { k / rows } else { k % cols }
+            let whole = cells[k] + (if j + 1 < cols { 2 } else { 0 })
+            let need = if whole > 0 { whole.to_u64() } else { 0 }
+            if need > widths[j] {
+                total += need - widths[j]
+                widths[j] = need
+                if total >= limit && cols > 1 { fit = false; break }
+            }
+        }
+        if fit || cols == 1 { break }
+        cols -= 1
         continue()
     }
-    ls_print(mut out.text, opt, mut batch, true)
-}
-
-priv fn ls_shown(opt: Ls, mut batch: LsBatch, name: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
-    let shown = if opt.tty { shell_name(name, false, false) } else { own(name) }
-    if shown.len() != name.len() && (opt.long || opt.columns > 0) { batch.pad = true }
-    shown
-}
-
-priv fn ls_add(mut out: LsOutput, opt: Ls, mut batch: LsBatch, name: [u8], shown: std.bytes.Bytes, path: [u8],
-               st: std.sys.CStat, missing: u8, operand: bool, skip: bool) -> bool needs { Sys, std.os.Libc } {
-    let entry = LsEntry { name: own(name), shown: shown.clone() }
-    if opt.long {
-        let .Some(d) = ls_detail(mut out, opt, mut batch, path, st, missing, operand) else { return false }
-        if d.links.len() > batch.links { batch.links = d.links.len() }
-        if d.user.len() > batch.user { batch.user = d.user.len() }
-        if d.group.len() > batch.group { batch.group = d.group.len() }
-        if d.major.len() > 0 {
-            if d.major.len() > batch.major { batch.major = d.major.len() }
-            if d.size.len() > batch.minor { batch.minor = d.size.len() }
-            if batch.major + 2 + batch.minor > batch.size { batch.size = batch.major + 2 + batch.minor }
-        } else if d.size.len() > batch.size { batch.size = d.size.len() }
-        entry.detail = .Some(move d)
+    for row in 0..rows {
+        let col: u64 = 0
+        let j: u64 = 0
+        loop {
+            let k = if down { row + j * rows } else { row * cols + j }
+            if k >= count || j >= cols { break }
+            ls_normal(mut c, mut r, o)
+            let _ = ls_before_name(mut c, o, t, t.items[k], false)
+            ls_name(mut c, mut r, o, t, t.items[k], dir, above, col)
+            let next = if down { row + (j + 1) * rows } else { k + 1 }
+            if next >= count || j + 1 >= cols { break }
+            if o.columns == 0 { c.out.push_str("  "); j += 1; continue() }
+            let from = col.to_i64() + cells[k]
+            col += widths[j]
+            // Less than nothing counts as very far.
+            let at: u64 = if from < 0 { col } else { from.to_u64() }
+            while at < col {
+                let tab = if o.tab > 0 { (at / o.tab + 1) * o.tab } else { 0 }
+                if tab > 0 && tab <= col && (tab > at + 1 || tab + o.tab <= col) { c.out.push_byte('\t'); at = tab } else { c.out.push_byte(' '); at += 1 }
+            }
+            j += 1
+            continue()
+        }
+        c.out.push_byte(o.end)
+        c.room()
     }
-    if !skip { batch.entries.push(move entry) }
-    true
+}
+
+priv fn ls_commas(mut c: Ctx, mut r: LsRun, o: Ls, t: LsTable, dir: i32, above: [u8]) needs { Sys, std.os.Libc } {
+    let at: i64 = 0
+    let count = t.items.len()
+    for k in 0..count {
+        let i = t.items[k]
+        let plain = LsTable { text: std.bytes.Bytes.new(), pad: t.pad }
+        let w = ls_cell(Ls { inode: false, blocks: false, context: false, old: std.bytes.Bytes.new(), recent: std.bytes.Bytes.new(), size: LsSize { unit: 1 }, block: LsSize { unit: 1 }, colors: LsColors { all: [], rules: [] }, host: std.bytes.Bytes.new(), mark: o.mark }, plain, i)
+        let s: Option<LsStat> = if i.stat < t.stats.len() { .Some(t.stats[i.stat]) } else { .None }
+        if s is .Some(x) && x.good {
+            if o.mark == .All && x.a.plain() && x.a.mode & 0x49 != 0 { w += 1 }
+            if o.inode { w += ls_number(x.a.id.ino, false).len().to_i64() + 1 }
+            if o.blocks { w += ls_blocks(ls_blocks_of(x), o.block).len().to_i64() + 1 }
+        }
+        if o.context { w += 2 }
+        if k > 0 {
+            c.out.push_byte(',')
+            // Two for the separator, and one more for the comma behind this one.
+            if o.columns == 0 || at >= 0 && at + 2 + w < o.columns.to_i64() { c.out.push_byte(' '); at += 2 } else { c.out.push_byte(o.end); at = 0 }
+        }
+        ls_normal(mut c, mut r, o)
+        let _ = ls_before_name(mut c, o, t, i, true)
+        ls_name(mut c, mut r, o, t, i, dir, above, if at > 0 { at.to_u64() } else { 0 })
+        at += w
+        c.room()
+    }
+    if count > 0 { c.out.push_byte(o.end) }
 }
 
 priv const LS_KINDS: [u8] = b"?pc?d?b?-?l?s???"
@@ -212,47 +1411,6 @@ priv fn ls_mode(mode: u32) -> std.bytes.Bytes {
     if mode & 0x400 != 0 { bits.set(6, if mode & 8 != 0 { 's' } else { 'S' }) }
     if mode & 0x200 != 0 { bits.set(9, if mode & 1 != 0 { 't' } else { 'T' }) }
     bits
-}
-
-priv fn ls_detail(mut out: LsOutput, opt: Ls, mut batch: LsBatch, path: [u8], st: std.sys.CStat, missing: u8, operand: bool) -> Option<LsDetail> needs { Sys, std.os.Libc } {
-    if missing != 0 {
-        let mode = own(b"??????????")
-        if missing < LS_KINDS.len().to_u8() { mode.set(0, LS_KINDS[missing.to_u64()]) }
-        return .Some(LsDetail { mode: move mode, links: own(b"?"), user: own(b"?"), group: own(b"?"), uid: false, gid: false, size: own(b"?"), date: own(b"           ?") })
-    }
-    // Linux x86-64 llistxattr. ACLs and security contexts need extra mode columns.
-    // A kernel without xattrs (including bernel) reports ENOSYS or EOPNOTSUPP.
-    let attrs = try { Sys.sys_llistxattr(195, cpath(path), 0, 0)? } catch { std.os.Errno { code } => if code == 38 || code == 95 { 0 } else { -1 } }
-    if attrs != 0 { return .None }
-    let w = st.words
-    let mode = info_of(st).mode
-    let kind = (mode >> 12).to_u64()
-    let bits = ls_mode(mode)
-    let (user, uid) = ls_owner(opt.users, w[3].to_u64() >> 32)
-    let (group, gid) = ls_owner(opt.groups, w[4].to_u64() & 0xffff_ffff)
-    if !std.bytes.is_ascii(user) || !std.bytes.is_ascii(group) { return .None }
-    if w[8] < 0 || w[6] < 0 || w[8].to_u64() > std.u64.MAX / 512 - batch.blocks { return .None }
-    batch.blocks += w[8].to_u64()
-    let d = LsDetail {
-        mode: move bits, links: ls_number(w[2].to_u64(), false), user: move user, group: move group, uid, gid
-        size: ls_number(w[6].to_u64(), opt.human), date: ls_date(std.sys.stat_mtime(st), opt.now)?
-    }
-    if kind == 2 || kind == 6 {
-        let dev = w[5].to_u64()
-        d.major = ls_number((dev >> 8 & 0xfff) | (dev >> 32 & 0xffff_f000), false)
-        d.size = ls_number((dev & 255) | (dev >> 12 & 0xffff_ff00), false)
-    }
-    if kind == 10 {
-        let buf = std.bytes.Bytes.zeroed(256)
-        let n = names_link(cpath(path), mut buf)
-        if n < 0 {
-            ls_error(mut out, "cannot read symbolic link ", path, -n.to_i32(), if operand { 2 } else { 1 })
-        } else {
-            let target = buf.view_range(0, n.to_u64())
-            d.target = if opt.tty { shell_name(target, false, false) } else { own(target) }
-        }
-    }
-    .Some(move d)
 }
 
 priv fn ls_owner(entries: Vec<IdEntry>, id: u64) -> (std.bytes.Bytes, bool) {
@@ -281,125 +1439,58 @@ priv fn ls_number(n: u64, human: bool) -> std.bytes.Bytes {
     b
 }
 
-priv fn ls_date(t: std.os.Timespec, now: std.os.Timespec) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
-    if t.sec < -30_578_000_000 || t.sec > 253_370_000_000 { return .None }
-    let tm = Tm { f: [0; 9], pad: 0, offset: 0, zone: 0 }
-    if Sys.sys_localtime([t.sec], mut tm) == 0 { return .None }
-    let old = now.sec - 15_778_476
-    let recent = (t.sec > old || t.sec == old && t.nsec > now.nsec) && (t.sec < now.sec || t.sec == now.sec && t.nsec <= now.nsec)
-    let b = std.bytes.Bytes.new()
-    let d = DateParts { at: t.sec, nano: t.nsec, tm, zone: std.bytes.Bytes.new() }
-    if !date_format(mut b, if recent { "%b %e %H:%M" } else { "%b %e  %Y" }, d) { return .None }
-    .Some(move b)
-}
-
-priv fn ls_field(mut text: std.bytes.Bytes, b: [u8], width: u64, right: bool) {
-    if right { for i in b.len()..width { text.push_byte(' ') } }
-    text.push_bytes(b)
-    if !right { for i in b.len()..width { text.push_byte(' ') } }
-    text.push_byte(' ')
-}
-
-priv fn ls_print(mut text: std.bytes.Bytes, opt: Ls, mut batch: LsBatch, directory: bool) -> bool {
-    if opt.long && directory {
-        text.push_str("total ")
-        text.push_bytes(ls_number(if opt.human { batch.blocks * 512 } else { (batch.blocks + 1) / 2 }, opt.human))
-        text.push_byte('\n')
-    }
-    let rev = opt.reverse
-    batch.entries.sort_by { (a: LsEntry, b: LsEntry) -> Ordering => if rev { std.bytes.cmp(b.name, a.name) } else { std.bytes.cmp(a.name, b.name) } }
-    if opt.columns > 0 && batch.entries.len() > 1 { return ls_columns(mut text, mut batch, opt.columns) }
-    for e in batch.entries {
-        if e.detail is .Some(d) {
-            ls_field(mut text, d.mode, 10, false)
-            ls_field(mut text, d.links, batch.links, true)
-            ls_field(mut text, d.user, batch.user, d.uid)
-            ls_field(mut text, d.group, batch.group, d.gid)
-            if d.major.len() > 0 {
-                let major = d.major.clone()
-                major.push_byte(',')
-                ls_field(mut text, major, batch.size - batch.minor - 1, true)
-                ls_field(mut text, d.size, batch.minor, true)
-            } else { ls_field(mut text, d.size, batch.size, true) }
-            ls_field(mut text, d.date, 12, true)
-        }
-        if batch.pad && e.shown.len() == e.name.len() { text.push_byte(' ') }
-        text.push_bytes(e.shown)
-        if e.detail is .Some(d) && d.target.len() > 0 { text.push_str(" -> "); text.push_bytes(d.target) }
-        text.push_byte('\n')
-    }
-    true
-}
-
-/// Fill columns downwards. Skip a one-space tab unless another tab follows.
-priv fn ls_columns(mut text: std.bytes.Bytes, mut batch: LsBatch, limit: u64) -> bool {
-    let count = batch.entries.len()
-    for i in 0..count {
-        let .Some(w) = ls_width(batch.entries[i].shown) else { return false }
-        let pad = batch.pad && batch.entries[i].shown.len() == batch.entries[i].name.len()
-        batch.entries[i].width = if pad { w + 1 } else { w }
-    }
-    let widths: [u64; 342] = [0; 342]
-    let cols = (limit + 2) / 3
-    if cols > count { cols = count }
-    let rows = count
-    while cols > 1 {
-        rows = (count + cols - 1) / cols
-        let total = cols * 3
-        for j in 0..cols { widths[j] = 3 }
-        let fit = true
-        for i in 0..count {
-            let j = i / rows
-            let need = batch.entries[i].width + (if j + 1 < cols { 2 } else { 0 })
-            if need > widths[j] {
-                total += need - widths[j]
-                widths[j] = need
-                if total >= limit { fit = false; break }
-            }
-        }
-        if fit { break }
-        cols -= 1
-    }
-    if cols == 1 { rows = count }
-    for i in 0..rows {
-        let k = i
-        let col: u64 = 0
-        while k < count {
-            let e = batch.entries[k]
-            if batch.pad && e.shown.len() == e.name.len() { text.push_byte(' ') }
-            text.push_bytes(e.shown)
-            if k + rows >= count { break }
-            let at = col + e.width
-            col += widths[k / rows]
-            while at < col {
-                let tab = (at / 8 + 1) * 8
-                if tab <= col && (tab > at + 1 || tab + 8 <= col) { text.push_byte('\t'); at = tab }
-                else { text.push_byte(' '); at += 1 }
-            }
-            k += rows
-        }
-        text.push_byte('\n')
-    }
-    true
-}
-
-/// Only count cells where the width of a printable character is known. Other
-/// characters are fine in -1 and long output, which need no filename widths.
-priv fn ls_width(name: [u8]) -> Option<u64> {
-    let width: u64 = 0
-    let at: u64 = 0
-    while at < name.len() {
-        let b = name[at]
-        if b < 128 { at += 1; width += 1; continue }
-        let n = utf8_len(name, at)
-        if n == 0 { return .None }
-        let cp = (b & (0x7f >> n.to_u8())).to_u32()
-        for i in 1..n { cp = cp << 6 | (name[at + i] & 63).to_u32() }
-        at += n
-        if cp < 0x300 || cp >= 0x370 && cp < 0x483 { width += 1 }
-        else if cp >= 0x300 && cp < 0x370 { continue }
-        else if cp >= 0x4e00 && cp <= 0x9fff || cp >= 0xac00 && cp <= 0xd7a3 || cp >= 0x30a0 && cp <= 0x30ff { width += 2 }
-        else { return .None }
-    }
-    .Some(width)
-}
+/// Where characters without a width of their own begin and end, in turn, and where those that take two cells do. Asked of glibc 2.41
+/// in C.UTF-8 for every character.
+priv const LS_FLAT: [u32; 668] = [
+    0x300, 0x370, 0x483, 0x48a, 0x591, 0x5be, 0x5bf, 0x5c0, 0x5c1, 0x5c3, 0x5c4, 0x5c6, 0x5c7, 0x5c8, 0x610, 0x61b, 0x61c, 0x61d, 0x64b, 0x660, 0x670,
+    0x671, 0x6d6, 0x6dd, 0x6df, 0x6e5, 0x6e7, 0x6e9, 0x6ea, 0x6ee, 0x711, 0x712, 0x730, 0x74b, 0x7a6, 0x7b1, 0x7eb, 0x7f4, 0x7fd, 0x7fe, 0x816, 0x81a,
+    0x81b, 0x824, 0x825, 0x828, 0x829, 0x82e, 0x859, 0x85c, 0x897, 0x8a0, 0x8ca, 0x8e2, 0x8e3, 0x903, 0x93a, 0x93b, 0x93c, 0x93d, 0x941, 0x949, 0x94d,
+    0x94e, 0x951, 0x958, 0x962, 0x964, 0x981, 0x982, 0x9bc, 0x9bd, 0x9c1, 0x9c5, 0x9cd, 0x9ce, 0x9e2, 0x9e4, 0x9fe, 0xa03, 0xa3c, 0xa3d, 0xa41, 0xa52,
+    0xa70, 0xa72, 0xa75, 0xa76, 0xa81, 0xa83, 0xabc, 0xabd, 0xac1, 0xac9, 0xacd, 0xace, 0xae2, 0xae4, 0xafa, 0xb02, 0xb3c, 0xb3d, 0xb3f, 0xb40, 0xb41,
+    0xb45, 0xb4d, 0xb57, 0xb62, 0xb64, 0xb82, 0xb83, 0xbc0, 0xbc1, 0xbcd, 0xbce, 0xc00, 0xc01, 0xc04, 0xc05, 0xc3c, 0xc3d, 0xc3e, 0xc41, 0xc46, 0xc57,
+    0xc62, 0xc64, 0xc81, 0xc82, 0xcbc, 0xcbd, 0xcbf, 0xcc0, 0xcc6, 0xcc7, 0xccc, 0xcce, 0xce2, 0xce4, 0xd00, 0xd02, 0xd3b, 0xd3d, 0xd41, 0xd45, 0xd4d,
+    0xd4e, 0xd62, 0xd64, 0xd81, 0xd82, 0xdca, 0xdcb, 0xdd2, 0xdd7, 0xe31, 0xe32, 0xe34, 0xe3b, 0xe47, 0xe4f, 0xeb1, 0xeb2, 0xeb4, 0xebd, 0xec8, 0xecf,
+    0xf18, 0xf1a, 0xf35, 0xf36, 0xf37, 0xf38, 0xf39, 0xf3a, 0xf71, 0xf7f, 0xf80, 0xf85, 0xf86, 0xf88, 0xf8d, 0xfbd, 0xfc6, 0xfc7, 0x102d, 0x1031,
+    0x1032, 0x1038, 0x1039, 0x103b, 0x103d, 0x103f, 0x1058, 0x105a, 0x105e, 0x1061, 0x1071, 0x1075, 0x1082, 0x1083, 0x1085, 0x1087, 0x108d, 0x108e,
+    0x109d, 0x109e, 0x1160, 0x1200, 0x135d, 0x1360, 0x1712, 0x1715, 0x1732, 0x1734, 0x1752, 0x1754, 0x1772, 0x1774, 0x17b4, 0x17b6, 0x17b7, 0x17be,
+    0x17c6, 0x17c7, 0x17c9, 0x17d4, 0x17dd, 0x17de, 0x180b, 0x1810, 0x1885, 0x1887, 0x18a9, 0x18aa, 0x1920, 0x1923, 0x1927, 0x1929, 0x1932, 0x1933,
+    0x1939, 0x193c, 0x1a17, 0x1a19, 0x1a1b, 0x1a1c, 0x1a56, 0x1a57, 0x1a58, 0x1a61, 0x1a62, 0x1a63, 0x1a65, 0x1a6d, 0x1a73, 0x1a80, 0x1ab0, 0x1b04,
+    0x1b34, 0x1b35, 0x1b36, 0x1b3b, 0x1b3c, 0x1b3d, 0x1b42, 0x1b43, 0x1b6b, 0x1b74, 0x1b80, 0x1b82, 0x1ba2, 0x1ba6, 0x1ba8, 0x1baa, 0x1bab, 0x1bae,
+    0x1be6, 0x1be7, 0x1be8, 0x1bea, 0x1bed, 0x1bee, 0x1bef, 0x1bf2, 0x1c2c, 0x1c34, 0x1c36, 0x1c38, 0x1cd0, 0x1cd3, 0x1cd4, 0x1ce1, 0x1ce2, 0x1ce9,
+    0x1ced, 0x1cee, 0x1cf4, 0x1cf5, 0x1cf8, 0x1cfa, 0x1dc0, 0x1e00, 0x200b, 0x2010, 0x202a, 0x202f, 0x2060, 0x2070, 0x20d0, 0x20f1, 0x2cef, 0x2cf2,
+    0x2d7f, 0x2d80, 0x2de0, 0x2e00, 0x302a, 0x302e, 0x3099, 0x309b, 0x3164, 0x3165, 0xa66f, 0xa673, 0xa674, 0xa67e, 0xa69e, 0xa6a0, 0xa6f0, 0xa6f2,
+    0xa802, 0xa803, 0xa806, 0xa807, 0xa80b, 0xa80c, 0xa825, 0xa827, 0xa82c, 0xa82d, 0xa8c4, 0xa8c6, 0xa8e0, 0xa8f2, 0xa8ff, 0xa900, 0xa926, 0xa92e,
+    0xa947, 0xa952, 0xa980, 0xa983, 0xa9b3, 0xa9b4, 0xa9b6, 0xa9ba, 0xa9bc, 0xa9be, 0xa9e5, 0xa9e6, 0xaa29, 0xaa2f, 0xaa31, 0xaa33, 0xaa35, 0xaa37,
+    0xaa43, 0xaa44, 0xaa4c, 0xaa4d, 0xaa7c, 0xaa7d, 0xaab0, 0xaab1, 0xaab2, 0xaab5, 0xaab7, 0xaab9, 0xaabe, 0xaac0, 0xaac1, 0xaac2, 0xaaec, 0xaaee,
+    0xaaf6, 0xaaf7, 0xabe5, 0xabe6, 0xabe8, 0xabe9, 0xabed, 0xabee, 0xd7b0, 0xd7fc, 0xfb1e, 0xfb1f, 0xfe00, 0xfe10, 0xfe20, 0xfe30, 0xfeff, 0xff00,
+    0xffa0, 0xffa1, 0x101fd, 0x101fe, 0x102e0, 0x102e1, 0x10376, 0x1037b, 0x10a01, 0x10a10, 0x10a38, 0x10a40, 0x10ae5, 0x10ae7, 0x10d24, 0x10d28,
+    0x10d69, 0x10d6e, 0x10eab, 0x10ead, 0x10efc, 0x10f00, 0x10f46, 0x10f51, 0x10f82, 0x10f86, 0x11001, 0x11002, 0x11038, 0x11047, 0x11070, 0x11071,
+    0x11073, 0x11075, 0x1107f, 0x11082, 0x110b3, 0x110b7, 0x110b9, 0x110bb, 0x110c2, 0x110c3, 0x11100, 0x11103, 0x11127, 0x1112c, 0x1112d, 0x11135,
+    0x11173, 0x11174, 0x11180, 0x11182, 0x111b6, 0x111bf, 0x111c9, 0x111cd, 0x111cf, 0x111d0, 0x1122f, 0x11232, 0x11234, 0x11235, 0x11236, 0x11238,
+    0x1123e, 0x1123f, 0x11241, 0x11242, 0x112df, 0x112e0, 0x112e3, 0x112eb, 0x11300, 0x11302, 0x1133b, 0x1133d, 0x11340, 0x11341, 0x11366, 0x11375,
+    0x113bb, 0x113c1, 0x113ce, 0x113cf, 0x113d0, 0x113d1, 0x113d2, 0x113d3, 0x113e1, 0x113e3, 0x11438, 0x11440, 0x11442, 0x11445, 0x11446, 0x11447,
+    0x1145e, 0x1145f, 0x114b3, 0x114b9, 0x114ba, 0x114bb, 0x114bf, 0x114c1, 0x114c2, 0x114c4, 0x115b2, 0x115b6, 0x115bc, 0x115be, 0x115bf, 0x115c1,
+    0x115dc, 0x115de, 0x11633, 0x1163b, 0x1163d, 0x1163e, 0x1163f, 0x11641, 0x116ab, 0x116ac, 0x116ad, 0x116ae, 0x116b0, 0x116b6, 0x116b7, 0x116b8,
+    0x1171d, 0x1171e, 0x1171f, 0x11720, 0x11722, 0x11726, 0x11727, 0x1172c, 0x1182f, 0x11838, 0x11839, 0x1183b, 0x1193b, 0x1193d, 0x1193e, 0x1193f,
+    0x11943, 0x11944, 0x119d4, 0x119dc, 0x119e0, 0x119e1, 0x11a01, 0x11a0b, 0x11a33, 0x11a39, 0x11a3b, 0x11a3f, 0x11a47, 0x11a48, 0x11a51, 0x11a57,
+    0x11a59, 0x11a5c, 0x11a8a, 0x11a97, 0x11a98, 0x11a9a, 0x11c30, 0x11c3e, 0x11c3f, 0x11c40, 0x11c92, 0x11ca8, 0x11caa, 0x11cb1, 0x11cb2, 0x11cb4,
+    0x11cb5, 0x11cb7, 0x11d31, 0x11d46, 0x11d47, 0x11d48, 0x11d90, 0x11d92, 0x11d95, 0x11d96, 0x11d97, 0x11d98, 0x11ef3, 0x11ef5, 0x11f00, 0x11f02,
+    0x11f36, 0x11f3b, 0x11f40, 0x11f41, 0x11f42, 0x11f43, 0x11f5a, 0x11f5b, 0x13440, 0x13441, 0x13447, 0x13456, 0x1611e, 0x1612a, 0x1612d, 0x16130,
+    0x16af0, 0x16af5, 0x16b30, 0x16b37, 0x16f4f, 0x16f50, 0x16f8f, 0x16f93, 0x16fe4, 0x16fe5, 0x1bc9d, 0x1bc9f, 0x1bca0, 0x1bca4, 0x1cf00, 0x1cf47,
+    0x1d167, 0x1d16a, 0x1d173, 0x1d183, 0x1d185, 0x1d18c, 0x1d1aa, 0x1d1ae, 0x1d242, 0x1d245, 0x1da00, 0x1da37, 0x1da3b, 0x1da6d, 0x1da75, 0x1da76,
+    0x1da84, 0x1da85, 0x1da9b, 0x1dab0, 0x1e000, 0x1e02b, 0x1e08f, 0x1e090, 0x1e130, 0x1e137, 0x1e2ae, 0x1e2af, 0x1e2ec, 0x1e2f0, 0x1e4ec, 0x1e4f0,
+    0x1e5ee, 0x1e5f0, 0x1e8d0, 0x1e8d7, 0x1e944, 0x1e94b, 0xe0001, 0xe01f0,
+]
+priv const LS_WIDE: [u32; 172] = [
+    0x1100, 0x1160, 0x231a, 0x231c, 0x2329, 0x232b, 0x23e9, 0x23ed, 0x23f0, 0x23f1, 0x23f3, 0x23f4, 0x25fd, 0x25ff, 0x2614, 0x2616, 0x2630, 0x2638,
+    0x2648, 0x2654, 0x267f, 0x2680, 0x268a, 0x2690, 0x2693, 0x2694, 0x26a1, 0x26a2, 0x26aa, 0x26ac, 0x26bd, 0x26bf, 0x26c4, 0x26c6, 0x26ce, 0x26cf,
+    0x26d4, 0x26d5, 0x26ea, 0x26eb, 0x26f2, 0x26f4, 0x26f5, 0x26f6, 0x26fa, 0x26fb, 0x26fd, 0x26fe, 0x2705, 0x2706, 0x270a, 0x270c, 0x2728, 0x2729,
+    0x274c, 0x274d, 0x274e, 0x274f, 0x2753, 0x2756, 0x2757, 0x2758, 0x2795, 0x2798, 0x27b0, 0x27b1, 0x27bf, 0x27c0, 0x2b1b, 0x2b1d, 0x2b50, 0x2b51,
+    0x2b55, 0x2b56, 0x2e80, 0x302a, 0x302e, 0x303f, 0x3041, 0x3097, 0x309b, 0x3164, 0x3165, 0xa4c7, 0xa960, 0xa97d, 0xac00, 0xd7a4, 0xf900, 0xfada,
+    0xfe10, 0xfe1a, 0xfe30, 0xfe6c, 0xff01, 0xff61, 0xffe0, 0xffe7, 0x16fe0, 0x16fe4, 0x16ff0, 0x1b2fc, 0x1d300, 0x1d377, 0x1f004, 0x1f005, 0x1f0cf,
+    0x1f0d0, 0x1f18e, 0x1f18f, 0x1f191, 0x1f19b, 0x1f200, 0x1f321, 0x1f32d, 0x1f336, 0x1f337, 0x1f37d, 0x1f37e, 0x1f394, 0x1f3a0, 0x1f3cb, 0x1f3cf,
+    0x1f3d4, 0x1f3e0, 0x1f3f1, 0x1f3f4, 0x1f3f5, 0x1f3f8, 0x1f43f, 0x1f440, 0x1f441, 0x1f442, 0x1f4fd, 0x1f4ff, 0x1f53e, 0x1f54b, 0x1f54f, 0x1f550,
+    0x1f568, 0x1f57a, 0x1f57b, 0x1f595, 0x1f597, 0x1f5a4, 0x1f5a5, 0x1f5fb, 0x1f650, 0x1f680, 0x1f6c6, 0x1f6cc, 0x1f6cd, 0x1f6d0, 0x1f6d3, 0x1f6d5,
+    0x1f6e0, 0x1f6eb, 0x1f6ed, 0x1f6f4, 0x1f6fd, 0x1f7e0, 0x1f7f1, 0x1f90c, 0x1f93b, 0x1f93c, 0x1f946, 0x1f947, 0x1fa00, 0x1fa70, 0x1faf9, 0x20000,
+    0x323b0,
+]

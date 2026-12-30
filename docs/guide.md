@@ -101,9 +101,11 @@ Widths up to 256 and left alignment with `-` work except on `%N` and times. Nume
 
 ## Directory, system and identity
 
-`ls` lists the current directory or the paths you give it. A pipe gets literal names, one per line. A terminal gets columns and shell quoting. Use `-1` for a single column, `-a` for hidden entries including `.` and `..`, `-A` to leave out those two, `-r` for reverse order or `-d` to list directories themselves.
+`ls` has all options of GNU 9.7. It sorts by name, time (`-t`), size (`-S`), extension (`-X`), version (`-v`) or name width, forwards and backwards, lists trees with `-R`, and follows links with `-L` and `-H`. A plain listing to a pipe looks at no file at all.
 
-`ls -la` includes modes, link counts, local owner and group names, byte sizes, modification times and symlink targets. Use `-n` for numeric IDs or `-h` for scaled sizes. A symlink operand pointing to a directory normally lists its contents. With `-l` or `-d` it lists the link itself unless a trailing slash asks for the directory. A missing operand gives status 2, and the other paths are still listed.
+Long listings show modes with a `+` for access lists, owners from the local account files, sizes in the units you choose, and times in the zone that `TZ` or `/etc/localtime` names. `--time-style` and `TIME_STYLE` take formats as in `date`. Colors follow `LS_COLORS`, or the built-in set on a terminal that knows them. Names are quoted as GNU does it on a terminal, or as `-Q`, `-b`, `-N`, `--quoting-style` or `QUOTING_STYLE` say. A missing operand gives status 2, an entry that can't be looked at status 1, and the rest is still listed.
+
+`-Z` prints `?`, as GNU does on a kernel without SELinux.
 
 The external `pwd` prints the physical path by default. `pwd -L` preserves the spelling in `PWD` only if it is absolute, contains no `.` or `..` components and names the current directory. The last of `-L` and `-P` wins. Setting `POSIXLY_CORRECT` makes `-L` the default.
 
