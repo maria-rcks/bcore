@@ -159,6 +159,47 @@ def _(w):
                                 first.read(), second.read(), src.read()))
     return got
 
+@example("head -c -N reports a failed position check and continues with the next file")
+def _(w):
+    write("next", b"second file\n")
+    got = []
+    for name in ("source", "-"):
+        for error, start, size in (("EIO", 0, 65536), ("EIO", 37, 4096), ("ESPIPE", 37, 65536), ("EINVAL", 37, 65536)):
+            write("source", (bytes(range(251)) * 262)[:size])
+            with open("source", "rb", buffering=0) as src:
+                src.seek(start)
+                cmd = ["strace", "-f", "-qq", "--argv0=head", "-o", "log", "-e", "trace=execve,execveat,lseek",
+                       "-e", "inject=execve:error=ENOENT:when=1+", "-e", f"inject=lseek:error={error}:when=1",
+                       f"{WHO[w]}/head", "-c", "-5", name]
+                if start: cmd.extend([name, "next"])
+                p = subprocess.run(cmd, stdin=src, env=ENV, capture_output=True, timeout=10)
+                with open("log") as f: trace = f.read()
+                assert trace.count("execve(") == 1 and "execveat(" not in trace
+                assert any("0, SEEK_CUR)" in l and "INJECTED" in l for l in trace.splitlines())
+                got.append((name, error, start, p.returncode, p.stderr, src.tell(), src.read(16), p.stdout))
+    return got
+
+@example("head -c -N leaves shared stdin at the failed output block")
+def _(w):
+    write("source", bytes(range(251)) * 1300)
+    got = []
+    for start, rest in ((0, []), (37, []), (37, ["-", "missing"])):
+        for kb in (None, 5, 8, 17, 64, 265):
+            def before():
+                signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+                limits(FSIZE=kb)()
+            with open("source", "rb", buffering=0) as src, open("/dev/full" if kb is None else "out", "w+b") as dst:
+                src.seek(start)
+                cmd = ["strace", "-f", "-qq", "--argv0=head", "-o", "log", "-e", "trace=execve,execveat",
+                       "-e", "inject=execve:error=ENOENT:when=1+", f"{WHO[w]}/head", "-c", "-5", *rest]
+                p = subprocess.run(cmd, stdin=src, stdout=dst, stderr=subprocess.PIPE, env=ENV,
+                                   preexec_fn=before if kb else None, timeout=5)
+                with open("log") as f: trace = f.read()
+                assert trace.count("execve(") == 1 and "execveat(" not in trace
+                if kb: dst.seek(0)
+                got.append((start, rest, kb, p.returncode, p.stderr, src.tell(), src.read(16), dst.read() if kb else b""))
+    return got
+
 # A file that changes while it is read.
 
 def cut(who, words, name, size, to, wait=.15):

@@ -113,7 +113,8 @@ priv fn tail_file(mut c: Ctx, fd: i32, want: TailWant, name: [u8]) needs { Sys, 
         } catch { std.os.Errno { code } => c.die(lines_unread(mut c, name), code) }
         return
     }
-    let .Some(span) = lines_span(fd) else { tail_keep(mut c, fd, want, mut buf)?; return }
+    let extent = try { lines_span(fd, false)? } catch { std.os.Errno { .. } => .None }
+    let .Some(span) = extent else { tail_keep(mut c, fd, want, mut buf)?; return }
     if span.at >= span.end { return }
     let start = span.at
     if want.bytes {

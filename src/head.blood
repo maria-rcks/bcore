@@ -79,12 +79,56 @@ priv fn head_file(mut c: Ctx, fd: i32, want: HeadWant, name: [u8]) needs { Sys, 
         } else { head_lines(mut c, fd, want.count, want.eol)? }
         return
     }
-    let .Some(span) = lines_span(fd) else { head_hold(mut c, fd, want)?; return }
+    let extent = try { lines_span(fd, true)? } catch {
+        std.os.Errno { code } => {
+            let m = quoted(lines_name(name), false)
+            m.push_str(": cannot seek to relative offset 0")
+            c.complain(m, code)
+            return
+        }
+    }
+    let .Some(span) = extent else { head_hold(mut c, fd, want)?; return }
     if span.at >= span.end { return }
     let buf = std.bytes.Bytes.new()
     let size = span.end - span.at
     if want.bytes {
-        if want.count < size && c.copy_rest(fd, size - want.count, mut buf)? > 0 { head_shrunk(mut c, name) }
+        if want.count >= size { return }
+        let left = size - want.count
+        if fd == 0 {
+            // A failed write leaves shared stdin just past the 8192-byte block that failed.
+            // Keep those boundaries with a pending title or a pipe whose reader can go away.
+            let most: u64 = 8192
+            let first = true
+            while left > 0 {
+                let got = fill(mut buf, fd, if left < most { left } else { most })?
+                if got == 0 { break }
+                left -= got
+                if most > 8192 {
+                    // Whole blocks leave nothing buffered. On a short write give back the
+                    // blocks after the one that failed, including any partial last block.
+                    let whole = got / 8192 * 8192
+                    let taken: u64 = 0
+                    let code = if whole > 0 { ctx_write(mut c, buf.view_range(0, whole), mut taken) } else { 0 }
+                    if code != 0 {
+                        let end = taken / 8192 * 8192 + 8192
+                        if end < got { let _ = seek(fd, 0 - (got - end).to_i64(), std.os.SEEK_CUR) }
+                        let message = c.werr
+                        c.die(message, code)
+                    }
+                    if whole == got { continue }
+                    buf.consume(whole)
+                    most = 8192
+                }
+                c.put_block(buf)
+                c.settle()
+                if first && got == 8192 && left >= 8192 && c.out.len() == 0 && (c.held ?? 0) == 0 {
+                    let out = file_info(1)
+                    if out is .Some(o) && (o.regular() || o.memory) { most = block_for(out) }
+                }
+                first = false
+            }
+        } else { left = c.copy_rest(fd, left, mut buf)? }
+        if left > 0 { head_shrunk(mut c, name) }
         return
     }
     let found = lines_cut(mut c, fd, span, want.count, want.eol, mut buf)?
@@ -240,10 +284,12 @@ pub struct LinesSpan { at: u64, end: u64 }
 
 /// `None` for anything but a file whose size can be trusted. Files in `/proc` claim to be empty and those
 /// in `/sys` to fill one block, so small files are better read to their end.
-pub fn lines_span(fd: i32) -> Option<LinesSpan> needs { Sys, std.os.Libc } {
+/// `head` checks the position even on small regular files. Only `tail` treats a failed seek as a stream.
+pub fn lines_span(fd: i32, check_small: bool) -> Option<LinesSpan> needs { Sys, std.os.Libc } fails { std.os.Errno } {
     let .Some(i) = file_info(fd) else { return .None }
-    if !i.regular() || i.size <= i.block { return .None }
-    let .Some(at) = seek(fd, 0, std.os.SEEK_CUR) else { return .None }
+    if !i.regular() || (!check_small && i.size <= i.block) { return .None }
+    let at = Sys.sys_lseek(fd, 0, std.os.SEEK_CUR)?.to_u64()
+    if i.size <= i.block { return .None }
     .Some(LinesSpan { at, end: i.size })
 }
 

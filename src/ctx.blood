@@ -377,7 +377,7 @@ pub fn Ctx.close(mut c: Ctx, fd: i32) needs { Sys, std.os.Libc } {
 priv fn ctx_sorts(c: Ctx) -> bool { std.bytes.eq(c.tool, b"sort") }
 
 /// Writes to standard output and answers the error's number, or 0.
-priv fn ctx_write(mut c: Ctx, data: [u8], mut taken: u64) -> i32 needs { Sys, std.os.Libc } {
+pub fn ctx_write(mut c: Ctx, data: [u8], mut taken: u64) -> i32 needs { Sys, std.os.Libc } {
     c.wrote = true
     Sys.sys_memory_firm()
     let code: i32 = try { write_on(1, data, mut taken)?; 0 } catch {
