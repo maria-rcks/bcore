@@ -28,6 +28,14 @@ tail -z -n 2 f1
 tail -n 3
 tail -n 0 lines
 tail lines missing f1
+tail --retry f1
+tail --pid=1 f1
+tail -s x f1
+tail -5x f1
+tail -n x f1
+tail --follow=name -
+tail -f missing
+tail --pid=999999999 -f f1
 cat f1
 cat f1 f2 - f3
 cat -n lines
@@ -132,6 +140,21 @@ sort --sort=numeric nums
 sort --parallel=2 lines
 sort
 sort -k2,2V -k1n lines
+sort -g nums
+sort -R f1
+sort -o out lines
+sort -m lines f1
+sort -m - lines
+sort -S 1M lines
+sort -T . lines
+sort --debug -k2n lines
+sort --files0-from=gone
+sort --batch-size=3 lines f1
+sort --compress-program=gzip lines
+sort +1 -2 lines
+sort -ng nums
+sort -k0 nums
+sort --nope
 basename /a/b.c
 basename /a/b.c .c
 basename -a /a/b /c/d/

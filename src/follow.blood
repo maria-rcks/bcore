@@ -91,7 +91,9 @@ priv fn tail_follow(mut c: Ctx, w: Follow, mut files: Vec<TailFile>, titled: boo
         }
         calls += 1
         if n <= 0 || calls % 16 == 0 { for i in 0..files.len() { files[i].quiet = false } }
-        if n > 0 && bell >= 0 {
+        if n > 0 && bell >= 0 && asks[if heard { 1u64 } else { 0u64 }] >> 48 != 0 {
+            // Somebody may have written into a pipe that had nothing more.
+            for i in 0..files.len() { files[i].quiet = false }
             let told = std.bytes.Bytes.new()
             let _done: i32 = try { while fill(mut told, bell, 16384)? == 16384 {}; 0 } catch { std.os.Errno { .. } => 0 }
         }
