@@ -3,9 +3,9 @@
   <img src="logo/wordmark-light.svg" alt="bcore" height="56">
 </picture>
 
-`cat`, `sort`, `cp` and 52 more everyday utilities, written in [Blood](https://blood-lang.org). One file answers to all the names, with the same answers as GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs` and debianutils 5.23.2 for `which` but for [a few rare cases](docs/guide.md#known-differences).
+`cat`, `sort`, `cp` and 57 more everyday utilities, written in [Blood](https://blood-lang.org). One file answers to all the names, with the same answers as GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs` and debianutils 5.23.2 for `which` but for [a few rare cases](docs/guide.md#known-differences).
 
-It is young, and it includes commands that delete and overwrite files. What it can't answer as the reference does, it leaves to the original.
+It never starts the programs it replaces, so it also works where there are none. It is young, and it includes commands that delete and overwrite files.
 
 ## Tools in the bos image
 
@@ -32,7 +32,7 @@ Fastest in 89 of 102 tests, tied in 9, behind in 4. It is furthest behind, up to
 ln -s "$PWD/bcore" ~/bin/sort     # start it through a link with the tool's name
 ```
 
-Leave the programs in `/usr/bin` where they are.
+`./build.sh ./bcore x86-64` makes one for processors without AVX2.
 
 [In detail](docs/guide.md)
 

@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 52 more everyday utilities, written in [Blood](https://blood-lang.org). One static file answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs` and debianutils 5.23.2 for `which`.
+`cat`, `sort`, `cp` and 57 more everyday utilities, written in [Blood](https://blood-lang.org). One static file answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs` and debianutils 5.23.2 for `which`.
 
 ## How much faster
 
@@ -10,9 +10,9 @@ Fastest in 89 of 102 tests, tied in 9, behind in 4. It is furthest behind, up to
 
 ## What to know first
 
-When bcore cannot match the reference, it starts the original in `/usr/bin` with the same words. So it works beside coreutils and doesn't replace it. It is young, and it includes commands that delete and overwrite files.
+bcore replaces the programs it is named after and never starts them. It works where there are none. It is young, and it includes commands that delete and overwrite files.
 
-[What it answers itself, and what goes to the original](coverage.md)
+[What it answers, and where it differs](coverage.md)
 
 ## Build and use
 
@@ -28,9 +28,9 @@ Then put links to it in a folder that comes before `/usr/bin` in your `PATH`, su
     mkdir -p ~/bin && cp bcore ~/bin/
     for t in cat head sort cp; do ln -s bcore ~/bin/$t; done
 
-Leave the programs in `/usr/bin` where they are, because bcore needs them. Where there is no original, such a call ends with a message and the status 127. With `BLOOD_TOOLS_OFF=1` in the environment, every call goes to the original.
+The programs in `/usr/bin` can stay or go. bcore doesn't use them.
 
-If your coreutils isn't 9.7, a few answers can differ between what bcore does itself and what it hands over. On a processor without AVX2 the original does everything.
+This build needs a processor with AVX2. `./build.sh ./bcore x86-64` makes one for every 64-bit processor. It gives the same answers, and is slower on large inputs.
 
 ## Relative paths
 
@@ -48,7 +48,7 @@ Use `realpath -Le` to require every component to exist, including directories re
 
 Use `realpath -s` (`--no-symlinks` or `--strip`) to keep symbolic links in the path. If `src/link` points to a directory, `realpath -s src/link/../new` prints the absolute path to `src/new`, even if `new` does not exist. A trailing slash on an existing regular file is an error.
 
-With `-s`, a missing parent can be part of the result. For example, `realpath -s --relative-to=. missing/dir/` prints `missing/dir` even if `missing` does not exist. A final `.` or a `..` step requires the preceding directory to exist, so `missing/dir/.` and `missing/dir/..` fail in this example. These checks also apply to reference paths. If a diagnostic is needed, bcore passes the whole command to the original before printing anything.
+With `-s`, a missing parent can be part of the result. For example, `realpath -s --relative-to=. missing/dir/` prints `missing/dir` even if `missing` does not exist. A final `.` or a `..` step requires the preceding directory to exist, so `missing/dir/.` and `missing/dir/..` fail in this example. These checks also apply to reference paths.
 
 Use `realpath -se` to require every component to exist while keeping link names. A final link must have an existing target. With `--relative-to` or `--relative-base`, each reference must point to a directory. For example, `realpath -se --relative-to=src src/link` prints `link` if its target exists.
 
@@ -62,7 +62,7 @@ Use `realpath -ms` (`--canonicalize-missing --no-symlinks`) to simplify paths wi
 
 The device label and mount point come from `/proc/self/mountinfo`. Where the kernel supplies no mount ID, bcore uses the longest enclosing mount point on the same device after resolving symbolic links. Used space excludes all free blocks. Available space also excludes blocks reserved for privileged users. The percentage is used space divided by used plus available space, rounded up.
 
-Native listings cover ext2, ext3, ext4, xfs, overlay, tmpfs and devtmpfs. They also recognize common kernel mounts such as proc, sysfs, devpts and cgroups. If a listing requires the original `df`, bcore hands over before printing anything. An explicit path can still work on another file system.
+Native listings cover ext2, ext3, ext4, xfs, overlay, tmpfs and devtmpfs. They also recognize common kernel mounts such as proc, sysfs, devpts and cgroups. An explicit path can still work on another file system.
 
 ## Disk usage
 
@@ -139,11 +139,11 @@ When reading from a regular file, `xargs` can read ahead of the current argument
 
 `printenv` prints the environment in its original order. With names, it prints only the values, in argument order. An empty value prints an empty line. A missing name prints nothing and sets the exit status to 1, even if later names are found. Put `-0` or `--null` before the first name for NUL separators. An invalid option exits with status 2. After `--` or the first name, even a word starting with `-` is a name.
 
-Both tools have short `--help` text when there is no original, including in a standalone bos image.
+Both tools have a short `--help` text.
 
 ## Modes and owners
 
-`chmod`, `chown` and `mkdir` have all options of GNU 9.7 and never start the original. `chmod` takes numbers and letters, `-w` and the like in place of a mode, `--reference`, and `-R` with `-H`, `-L` or `-P`. `chown` takes names and numbers, `OWNER:` for the login group and `--from`. Names come from `/etc/passwd` and `/etc/group`; accounts that only another service knows have to be given as numbers.
+`chmod`, `chown` and `mkdir` have all options of GNU 9.7. `chmod` takes numbers and letters, `-w` and the like in place of a mode, `--reference`, and `-R` with `-H`, `-L` or `-P`. `chown` takes names and numbers, `OWNER:` for the login group and `--from`. Names come from `/etc/passwd` and `/etc/group`; accounts that only another service knows have to be given as numbers.
 
 A walk with `-R` goes through open folders. It never follows a link that it wasn't told to follow, even if somebody swaps a folder for a link while it runs, and a folder that two paths lead to isn't walked in a circle.
 
@@ -165,7 +165,7 @@ bcore and GNU disagree about the hour in a few cases: where a relative date land
 
 ## Copying, moving and removing
 
-`cp`, `mv` and `rm` have all options of GNU 9.7 and never start the original. `cp -a`, `cp -r` and moves to another disk keep hard links between the files they copy, holes in sparse files, times to the nanosecond, owners, extended attributes and access lists, as far as the options ask for them and the disk can hold them.
+`cp`, `mv` and `rm` have all options of GNU 9.7. `cp -a`, `cp -r` and moves to another disk keep hard links between the files they copy, holes in sparse files, times to the nanosecond, owners, extended attributes and access lists, as far as the options ask for them and the disk can hold them.
 
 Both sides of a copy are walked through open folders, so a name that somebody swaps for a link meanwhile leads nowhere else. A file that was replaced between being looked at and being opened is reported and skipped. New files and folders are closed to others until they have their owner. `mv` removes a source from another disk only once all of the operand has been copied, and then only the files that it copied itself: what somebody put beside them in the meantime stays, and `mv` says that the folder isn't empty.
 

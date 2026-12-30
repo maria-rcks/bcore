@@ -21,11 +21,13 @@ Four limits hold for all of it:
 
 | Files in `src/` | What its author read besides the pages, the manual, Blood's documentation and the running programs |
 |---|---|
-| `head` `tail` `cat` `nl` | nothing else |
+| `head` `tail` `cat` `nl` | nothing else. `follow` is by a Claude Opus 5.6 agent, from Linux's manual page inotify(7) and what GNU tail 9.7 printed while its files were changed in some 60 ways |
+| `regex`, `big` | A Claude Opus 5.6 agent used POSIX and the answers of GNU expr 9.7 to generated patterns and numbers. The way it matches is that of the pattern code that was in `expr` before |
 | `cut` `wc` `uniq` `tr` | nothing else |
-| `sort` | nothing else |
+| `sort` | nothing else. `sortargs` and `sortruns` are by a Claude Opus 5.6 agent, from the help and messages of GNU sort 9.7, its system calls, and its answers to tens of thousands of generated calls. That `-R` hashes with MD5 was found by trying it. Which keys `--debug` warns about was read off a table of 684 keys; the author noticed that it remembered such a rule, and wrote down the table's |
 | `names` (`basename`, `dirname`, `readlink`, `realpath`), `base` (`base64`), `seq` | nothing else |
 | `launch` (`env`, `timeout`, `nice`, `sleep`) | nothing else. While planning `timeout -k`, the author noticed that it was assuming how GNU's code handles it. It dropped that and took the rules from experiments |
+| `od`, and the present `df`, `du`, `stat`, `cmp`, `id`, `change` and `digest` | A Claude Opus 5.6 agent extended or rewrote them until no option was missing, from the help, messages, output and system calls of the programs named below, for many generated calls. The rows below are about the first versions, of which parts remain. No GNU or BusyBox source or tests were consulted. SHA-1, SHA-2 and SM3 in `sum.c` follow FIPS 180-4 and GB/T 32905. That `shasum -U` looks whether a file is text, and how, follows Perl's manual page perlfunc and its answers |
 | `df` | A GPT-6.3 Astra agent used Linux mountinfo and statx, musl's statfs declarations, bernel's file system interfaces and bcore's path and formatting routines. GNU coreutils 9.7 was observed through its help, system calls, output and exit status. No GNU or BusyBox source or tests were consulted. |
 | `du` | A GPT-6.3 Astra agent used bcore's directory and file routines, its size formatting and diagnostics, and observations of GNU coreutils 9.7 through its help, output and exit status. No GNU or BusyBox source or tests were consulted. |
 | `xargs` | A Claude Opus 5.6 agent rewrote it from the help, output and input position of GNU findutils 4.10.0 for many generated calls. The reading of quotes and batches began with the first version, for which a GPT-6.3 Astra agent used bcore's process launcher, musl's spawn declarations and observations of GNU findutils 4.10.0 through its help, output, exit status, input position and system calls. No reference source or tests were consulted. |
