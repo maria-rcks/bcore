@@ -6,6 +6,7 @@ change.py ask OURS ORIGINALS SECONDS [DIR]     `rm` and `mv` with questions: ans
                                                as root also as another user, or with one real and another effective user, with another owner's files and a disk for reading only
 change.py guard OURS [SECONDS]                 what must never happen: a walk led out of its tree by a name swapped for a link, a source gone from a full disk,
                                                very deep trees with few descriptors, a file lost that was put into a folder while `mv` copied it
+change.py faults OURS SECONDS                  every system call fails once, with four errors; checks that what was lost shows in the status (needs strace)
 change.py crash OURS ORIGINALS [DIR]           kills both at every file operation (needs strace); checks that no data is lost
 """
 import collections, hashlib, multiprocessing as mp, os, pty, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
@@ -284,6 +285,89 @@ $1/rm -rf far/full far/big far/again far/x || exit 7; $1/mkdir far/many; $1/cp -
     p = subprocess.run(["unshare", "-Urm", "sh", "-c", script.replace("diff -r full keep", "diff -r -x big full keep"), "_", top + "/bin"], cwd=top, capture_output=True, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}) if not shutil.copy(top + "/big", top + "/keep/big") is None else None
     told("a full disk", 8, [] if p.returncode == 0 else [(p.returncode, p.stderr[-300:])]); shutil.rmtree(top, ignore_errors=True); return bad
 
+def faults(ours, limit):
+    """Every system call of some calls fails once, with each of four errors. Whatever was lost must show in the status, and `mv` may lose nothing."""
+    ns = os.getuid() == 0; top = tempfile.mkdtemp(prefix="bt-faults-", dir="/dev/shm" if ns else None); far = tempfile.mkdtemp(prefix="bt-faults-", dir=os.environ.get("BCORE_FAR") or "/dev/shm")
+    closed = []
+    def snap(p, meta=True):
+        out = {}
+        def one(q, rel):
+            s = os.lstat(q); k = stat.S_IFMT(s.st_mode)
+            if k == stat.S_IFREG and not s.st_mode & 0o400 or k == stat.S_IFDIR and s.st_mode & 0o500 != 0o500: closed.append((rel, oct(s.st_mode))); os.chmod(q, 0o700)
+            body = os.readlink(q) if k == stat.S_IFLNK else hashlib.md5(open(q, "rb").read()).hexdigest() if k == stat.S_IFREG else ""
+            x = {a: os.getxattr(q, a, follow_symlinks=False) for a in os.listxattr(q, follow_symlinks=False)} if k in (stat.S_IFREG, stat.S_IFDIR) else {}
+            out[rel] = (k, body, oct(s.st_mode & 0o7777), s.st_mtime_ns == 10**18 + 123456789, s.st_nlink if k == stat.S_IFREG else 0, (s.st_uid, s.st_gid), tuple(x.items())) if meta else (k, body)
+            if k == stat.S_IFDIR:
+                for n in sorted(os.listdir(q)): one(q + "/" + n, rel + "/" + n)
+        if os.path.lexists(p): one(p, "")
+        return out
+    def reset():
+        for d in (top + "/s", top + "/d", far + "/d"): shutil.rmtree(d, ignore_errors=True)
+        for d in (top, far): os.makedirs(d + "/d")
+        s = top + "/s"; os.makedirs(s + "/t/sub/deep"); os.mkdir(s + "/t/closed")
+        def w(n, b, m=0o644): open(s + "/" + n, "wb").write(b); os.chmod(s + "/" + n, m); os.utime(s + "/" + n, ns=(10**18, 10**18 + 123456789))
+        w("t/a", b"alpha\n" * 50); w("t/sub/big", bytes(range(256)) * 1200, 0o600); w("t/sub/x", b"run", 0o4755); w("t/sub/deep/e", b""); w("t/closed/k", b"key", 0o640)
+        with open(s + "/t/hole", "wb") as f: f.write(b"start"); f.seek(400000); f.write(b"end"); f.truncate(500000)
+        os.link(s + "/t/a", s + "/t/sub/a2"); os.symlink("a", s + "/t/ln"); os.setxattr(s + "/t/a", "user.k", b"v"); os.chmod(s + "/t/closed", 0o700); os.mkfifo(s + "/t/pipe"); [os.utime(f"{s}/t/{q}", ns=(10**18, 10**18 + 123456789), follow_symlinks=False) for q in ("hole", "ln", "pipe", "sub/deep", "sub", "closed", "")]
+        w("one", b"0123456789" * 9000, 0o640); w("two", b"second", 0o600); ns and [os.chown(s + "/" + q, 5, 6, follow_symlinks=False) or (q == "t/sub/x" and os.chmod(s + "/" + q, 0o4755)) for q in ("one", "t/a", "t/sub/x", "t/sub", "t/ln", "t/closed/k")]
+        for d in (top + "/d", far + "/d"):
+            open(d + "/old", "wb").write(b"old content"); os.makedirs(d + "/has/t"); open(d + "/has/t/a", "wb").write(b"OLD A")
+    CASES = [ # name, args, place of the result (None: changed where it is)
+     ("cp", "-a s/t FAR/new", "FAR/new"), ("cp", "-r s/t d/new", "d/new"), ("cp", "s/one FAR/new", "FAR/new"), ("cp", "-p s/one d/old", "d/old"), ("cp", "-pf s/one FAR/old", "FAR/old"), ("cp", "-a s/t d/has", "d/has"), ("cp", "-b s/one d/old", "d"), ("cp", "--remove-destination s/one FAR/old", "FAR/old"),
+     ("mv", "s/t FAR/new", "FAR/new"), ("mv", "s/one FAR/new", "FAR/new"), ("mv", "s/one FAR/old", "FAR/old"), ("mv", "s/one s/two FAR", "FAR"), ("mv", "-b s/one FAR/old", "FAR"), ("mv", "s/t s/one FAR/has/t", "FAR/has/t"), ("mv", "s/t d/new", "d/new"), ("mv", "-b s/one d/old", "d"),
+     ("rm", "-r s/t", "s"), ("rm", "-rf s/t s/one", "s"), ("chmod", "-R go-rwx,u+w s/t", "s"), ("mkdir", "-p -m 700 d/p/q/r", "d"), ("chmod", "-R 755 s/t", "s")]
+    SKIP = {"execve", "exit_group", "exit", "arch_prctl", "set_tid_address", "rt_sigaction", "rt_sigprocmask", "brk", "munmap", "rt_sigreturn", "sched_getaffinity", "umask", "geteuid", "getuid", "poll"}
+    env = {**os.environ, "LC_ALL": "C"}
+    def go(tool, args, inject=None, log=None):
+        c = [STRACE, "-qq", "-f", "-o", log or "/dev/null"] + (["-e", "trace=" + inject[0], "-e", f"inject={inject[0]}:error={inject[1]}:when={inject[2]}"] if inject else []) + [top + "/bin/" + tool] + args.replace("FAR", far + "/d").split()
+        return subprocess.run(c, cwd=top, env=env, stdin=subprocess.DEVNULL, capture_output=True)
+    os.mkdir(top + "/bin"); [os.symlink(ours, f"{top}/bin/{t}") for t in ("cp", "mv", "rm", "chmod", "mkdir")]
+    runs = 0; wrong = collections.OrderedDict(); quiet = collections.Counter(); failed = 0; end = time.time() + limit; full = True
+    jobs = []
+    for ci, (tool, args, where) in enumerate(CASES):
+        reset(); r = go(tool, args, None, top + "/log")
+        assert r.returncode == 0, (tool, args, r.stderr)
+        names = collections.Counter(m[1] for l in open(top + "/log") if (m := re.match(r"(?:\d+ +)?(\w+)\(", l))); p = where.replace("FAR", far + "/d"); p = p if p[0] == "/" else top + "/" + p
+        ref = snap(p); jobs += [(ci, p, ref, n, k, e) for n, c in names.items() if n not in SKIP for k in range(1, c + 1) for e in (("ENOMEM",) if n in ("mmap", "mremap") else ("EIO", "ENOSPC", "EINTR", "EPERM"))]
+    random.Random().shuffle(jobs); total = len(jobs); 
+    def times(t): return t
+    for ci, p, ref, name, k, err in jobs:
+        if time.time() > end: full = False; break
+        tool, args, where = CASES[ci]; reset(); src = snap(top + "/s"); r = go(tool, args, (name, err, k)); runs += 1
+        say = lambda why: wrong.setdefault((tool, args, name, err, why), (k, r.returncode, r.stderr[-160:]))
+        if r.returncode not in (0, 1): say(f"status {r.returncode}")
+        failed += r.returncode != 0
+        closed.clear(); now, got = snap(top + "/s"), snap(p)
+        if closed: say(f"left closed {closed[0]}")
+        if r.returncode == 0:
+            a, b = times(got), times(ref)
+            if a != b:
+                diff = [(q, a.get(q), b.get(q)) for q in set(a) | set(b) if a.get(q) != b.get(q)]
+                only_x = all(x and y and x[:-1] == y[:-1] for _, x, y in diff)
+                if only_x and "-a" in args: quiet["xattr lost, cp -a says nothing, as GNU"] += 1
+                elif err == "EPERM" and (name == "fchownat" and not ns or "attr" in name and b"not permitted" in r.stderr): quiet["not allowed, as GNU"] += 1
+                else: say("status 0 but the result differs: " + str(diff[0])[:200])
+        elif not r.stderr: say("failed without a word")
+        if tool == "cp" and times(now) != times(src): say("cp changed the source")
+        if tool == "mv":
+            # Every file with its content must be somewhere.
+            have = collections.Counter(v[1] for t in (snap(top + "/s"), snap(top + "/d"), snap(far + "/d")) for v in t.values())
+            for q, v in src.items():
+                if v[0] in (stat.S_IFREG, stat.S_IFLNK) and have[v[1]] < 1: say("LOST " + q)
+            whole = lambda t: {q: v[1] for q, v in t.items() if v[0] == stat.S_IFREG}
+            for part in ("/t", "/one", "/two"):
+                if part[1:] in args.replace("s/", "").split() :
+                    s0 = {q: v for q, v in whole(src).items() if (q + "/").startswith(part + "/")}; s1 = {q: v for q, v in whole(now).items() if (q + "/").startswith(part + "/")}
+                    if s1 != s0:
+                        # Something of it is gone, so all of it must be there.
+                        h = collections.Counter(v[1] for t in (snap(top + "/d"), snap(far + "/d")) for v in t.values())
+                        if any(h[v] < 1 for v in s0.values()): say("source removed before the copy was whole: " + part)
+            if b"old content" and "-b" in args and r.returncode and hashlib.md5(b"old content").hexdigest() not in have: say("the old file is lost")
+    print(f"{runs} of {len(jobs)} ({total} in all), {'all done' if full else 'time over'}; {failed} failed as they should; {dict(quiet)}; wrong {len(wrong)}")
+    for k, v in list(wrong.items())[:40]: print("  ", k, v)
+    shutil.rmtree(top); shutil.rmtree(far)
+    return len(wrong)
+
 ANSWERS = [b"y\n", b"y\n", b"y\n", b"n\n", b"n\n", b"Yes\n", b"\n", b" y\n", b"1\n"]
 
 def ask_setup(d, seed):
@@ -364,6 +448,7 @@ if __name__ == "__main__":
             shutil.rmtree(place); shutil.rmtree(run)
         bad = [x for _, b in got for x in b]; print("cases", sum(n for n, _ in got), "differences", len(bad))
         for x in sorted(bad, key=lambda x: len(str(x[:3])))[:8]: print(f"\n{x[0]} {x[1]} {x[2]} {x[3]}\n  gnu  {x[4]}\n  ours {x[5]}")
+    elif mode == "faults": sys.exit(1 if faults(ours, float(orig)) else 0)
     elif mode == "guard": sys.exit(1 if guard(ours, float(orig)) else 0)
     else:
         base = sys.argv[4] if len(sys.argv) > 4 else "/dev/shm"; lost = 0

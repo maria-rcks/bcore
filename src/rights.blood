@@ -208,8 +208,10 @@ priv fn rights_below(mut c: Ctx, mut j: RightsJob, dir: i32, name: [u8], mut pat
     if cut == 0 { cut = 1 }
     path.truncate(cut)
     j.above.push(a.id)
-    files_deep(j.above.len())
+    let room = files_deep(j.above.len())
+    if !room { rights_wrong(mut c, j, named("cannot read directory ", path), ENAMETOOLONG) }
     for n in names.all {
+        if !room { break }
         files_join(mut path, names.text.view_range(n.at, n.end - 1))
         rights_item(mut c, mut j, fd, names.text.view_range(n.at, n.end), mut path, false)
         path.truncate(cut)

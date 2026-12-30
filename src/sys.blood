@@ -48,6 +48,7 @@ pub shareable extern service Sys {
     fn sys_kill(pid: i32, sig: i32) -> i32 = "kill";
     fn sys_fork() -> i32 fails { std.os.Errno } = "fork";
     fn sys_waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
+    fn sys_waitpid_try(pid: i32, mut status: i32, flags: i32) -> i32 fails { std.os.Errno } = "waitpid";
     fn sys_clock_gettime(id: i32, mut t: std.os.Timespec) -> i32 = "clock_gettime";
     @target(os: "linux") fn sys_clock_call(nr: i64, ...id: i64, mut t: std.os.Timespec) -> i64 = "syscall";
     @target(os: "linux") fn sys_clock_try(nr: i64, ...id: i64, mut t: std.os.Timespec) -> i64 fails { std.os.Errno } = "syscall";

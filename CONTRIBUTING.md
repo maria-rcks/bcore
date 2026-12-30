@@ -50,6 +50,7 @@ The tests compare with GNU coreutils **9.7**, GNU diffutils **3.10** for `cmp`, 
     BCORE_FAR=/tmp python3 test/change.py fuzz ./bcore /usr/bin 60   # the same with a second disk, attributes, access lists and owners
     python3 test/change.py ask ./bcore /usr/bin 60           # rm and mv with questions; as root also other owners and a read-only disk
     python3 test/change.py crash ./bcore /usr/bin            # killed at every system call: no data may be lost
+    python3 test/change.py faults ./bcore 300               # every system call fails once: what was lost must show
     python3 test/change.py guard ./bcore                     # names swapped for links, deep trees, a full disk, files added while mv works
     python3 test/live.py ./bcore /usr/bin                    # output of a slow pipe must not come later
     python3 test/pipes.py ./bcore /usr/bin                   # large pipes, long lines, short writes

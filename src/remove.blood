@@ -280,8 +280,10 @@ priv fn rm_folder(mut c: Ctx, mut j: RmJob, dir: i32, name: [u8], mut path: std.
     if cut == 0 { cut = 1 }
     path.truncate(cut)
     j.depth += 1
-    files_deep(j.depth)
+    let room = files_deep(j.depth)
+    if !room { rm_failed(mut c, path, ENAMETOOLONG); good = false }
     for n in names.all {
+        if !room { break }
         files_join(mut path, names.text.view_range(n.at, n.end - 1))
         match rm_item(mut c, mut j, fd, names.text.view_range(n.at, n.end), mut path, false) {
             .Failed => good = false

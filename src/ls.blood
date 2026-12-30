@@ -1013,7 +1013,7 @@ priv fn ls_folder(mut c: Ctx, mut r: LsRun, o: Ls, path: [u8], head: bool, opera
             }
         }
         r.above.push(id)
-        files_deep(r.above.len())
+        let _ = files_deep(r.above.len())
     }
     let names = files_names(fd, mut r.batch)
     let t = ls_new_table()

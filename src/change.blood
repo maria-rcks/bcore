@@ -473,7 +473,7 @@ priv fn rm_tree_in(top: [u8], force: bool, mut stack: Vec<Level>) -> bool needs 
             continue
         }
         if d + 1 >= RM_DEEP { let _ = Sys.sys_close(below); return false }
-        files_deep(d + 1)
+        let _ = files_deep(d + 1)
         let fresh = if (try spare.pop()) is .Ok(b) { b } else { std.bytes.Bytes.zeroed(RM_BATCH) }
         stack.push(Level { fd: below, name: move called, list: move fresh })
     }

@@ -169,13 +169,24 @@ priv fn files_names(fd: i32, mut batch: std.bytes.Bytes) -> FileNames needs { Sy
     n
 }
 
-/// A walk holds two folders open on each level. Asks for as many descriptors as the system allows.
-priv fn files_deep(depth: u64) needs { Sys, std.os.Libc } {
-    if depth != 16 { return }
+/// A walk holds two folders open on each level and some of the stack. Asks for as many descriptors as the system allows and
+/// for more stack, which Linux gives as it is needed. False once there is no room for another level.
+priv fn files_deep(depth: u64) -> bool needs { Sys, std.os.Libc } {
+    if depth != 16 && depth % 128 != 0 { return true }
     let limits: [u64; 2] = [0, 0]
-    if Sys.sys_getrlimit(97, 7, mut limits) != 0 || limits[0] >= limits[1] { return }
-    limits[0] = limits[1]
-    let _ = Sys.sys_setrlimit(160, 7, limits)
+    if depth == 16 {
+        if Sys.sys_getrlimit(97, 7, mut limits) == 0 && limits[0] < limits[1] { limits[0] = limits[1]; let _ = Sys.sys_setrlimit(160, 7, limits) }
+        // Nothing else is put within 128 MB of where the stack begins.
+        let want: u64 = 120 << 20
+        if Sys.sys_getrlimit(97, 3, mut limits) == 0 && limits[0] < want && limits[0] < limits[1] {
+            limits[0] = if limits[1] < want { limits[1] } else { want }
+            let _ = Sys.sys_setrlimit(160, 3, limits)
+        }
+        return true
+    }
+    if Sys.sys_getrlimit(97, 3, mut limits) != 0 { return depth < 1000 }
+    let most: u64 = 120 << 20
+    (depth + 128) * 7168 < (if limits[0] < most { limits[0] } else { most })
 }
 
 /// An operand with one slash at most behind it, as the tools that walk trees name it.
@@ -567,6 +578,14 @@ priv fn cp_item(mut c: Ctx, mut j: CpJob, s: CpSpot, mut from: std.bytes.Bytes, 
             if h.update == .Skip { return true }
             if h.update == .Refuse { c.complain(named("not replacing ", to), 0); return false }
         }
+        if h.hard && !a.folder() && !(h.follow == 'P' && h.follow_said) {
+            // The new name is one of what a link leads to, or the link itself.
+            let named_ = cp_look(s.from_dir, s.from, NO_FOLLOW)
+            if named_.link() {
+                if cp_look(s.from_dir, s.from, 0).id == b.id { return true }
+                if named_.id == b.id && !h.force && !h.clear && h.backup == .Off { c.complain(named_two("cannot create hard link ", to, " to ", from), EEXIST); return false }
+            }
+        }
         // For `mv`, other complaints and the question about a backup come first where a folder is involved.
         let early = if h.move_ { if a.folder() { h.backup == .Off || files_base(from).len() == 0 || cp_same_name(s) } else { !b.folder() } } else { !a.folder() }
         if early && cp_same(h, s, a, b) {
@@ -682,8 +701,15 @@ priv fn cp_make(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, b: CpLook, there
         }
     }
     let good = if h.soft { cp_soft(mut c, h, s, there, from, to) } else if h.hard {
-        let code = cp_link(s.from_dir, s.from, s, if h.follow == 'P' && h.follow_said { 0 } else { 0x400 }, there, h.force)
+        // What wasn't a link when it was looked at isn't followed if it has become one since.
+        let looked = !a.link() && !(h.follow == 'L' || h.follow == 'H' && s.top)
+        let code = cp_link(s.from_dir, s.from, s, if looked || h.follow == 'P' && h.follow_said { 0 } else { 0x400 }, there, h.force)
         if code != 0 { c.complain(named_two("cannot create hard link ", to, " to ", from), code) }
+        if code == 0 && looked && !(cp_look(s.to_dir, s.to, NO_FOLLOW).id == a.id) {
+            let _ = files_unlink(s.to_dir, s.to, 0)
+            c.complain(ending(named("skipping file ", from), ", as it was replaced while being copied"), 0)
+            code = ENOENT
+        }
         code == 0
     } else if data {
         if h.say && h.move_ { cp_said(mut c, word, from, to, kept) }
@@ -966,7 +992,8 @@ priv fn cp_folder(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, b: CpLook, the
         // The order on the disk is that of the inodes, more or less.
         names.all.sort_by { (x: FileName, y: FileName) -> Ordering => x.ino.cmp(y.ino) }
         j.above.push(a.id)
-        files_deep(j.above.len())
+        let room = files_deep(j.above.len())
+        if !room { c.complain(named("cannot access ", from), ENAMETOOLONG); good = false }
         let from_len = from.len()
         let to_len = to.len()
         while from.len() > 1 && from.view_of()[from.len() - 1] == '/' { from.truncate(from.len() - 1) }
@@ -974,6 +1001,7 @@ priv fn cp_folder(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, b: CpLook, the
         let from_cut = from.len()
         let to_cut = to.len()
         for n in names.all {
+            if !room { break }
             let name = names.text.view_range(n.at, n.end)
             files_join(mut from, name[..name.len() - 1])
             files_join(mut to, name[..name.len() - 1])

@@ -259,7 +259,9 @@ priv fn XargsJob.wait(mut j: XargsJob, mut c: Ctx) -> bool needs { Sys, std.os.L
     let pid: i32 = 0
     loop {
         // One of its own if there is only one, for a process that came along with this one isn't ours to collect.
-        pid = Sys.sys_waitpid(if j.pids.len() == 1 { j.pids[0].0 } else { -1 }, mut status, 0)
+        pid = try { Sys.sys_waitpid_try(if j.pids.len() == 1 { j.pids[0].0 } else { -1 }, mut status, 0)? } catch { std.os.Errno { code } => -code }
+        // A signal came in between. The process is still there to be asked about.
+        if pid == -4 { continue() }
         if pid < 0 { j.pids.clear(); return false }
         let k: u64 = 0
         while k < j.pids.len() && j.pids[k].0 != pid { k += 1 }
@@ -269,7 +271,7 @@ priv fn XargsJob.wait(mut j: XargsJob, mut c: Ctx) -> bool needs { Sys, std.os.L
     let sig = status & 127
     let exit = (status >> 8) & 255
     if sig == 0 && exit != 255 {
-        if exit != 0 && c.status != 124 && c.status != 125 { c.status = 123 }
+        if exit != 0 && c.status < 124 { c.status = 123 }
         return true
     }
     let msg = j.words[0].clone()
