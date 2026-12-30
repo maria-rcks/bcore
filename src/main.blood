@@ -10,7 +10,7 @@ priv fn truth(mut c: Ctx, status: u8) -> bool needs { Sys, std.os.Libc } {
 }
 
 /// Every name this program answers to, with a space around each.
-priv const MAIN_NAMES: str = " [ base64 basename b2sum cat chmod chown cksum cmp cp cut date df dirname du echo env expr false head id ln ls md5sum mkdir mktemp mv nice nl nproc od printenv printf pwd readlink realpath rm rmdir seq sha1sum sha256sum sha384sum sha512sum shasum sleep sort stat tail tee test timeout touch tr true uname uniq wc which xargs "
+priv const MAIN_NAMES: str = " [ base64 basename b2sum cat chmod chown cksum cmp cp cut date df dirname du echo env expr false head id ln ls md5sum mkdir mktemp mv nice nl nproc od printenv printf pwd readlink realpath rm rmdir seq sha1sum sha224sum sha256sum sha384sum sha512sum shasum sleep sort stat tail tee test timeout touch tr true uname uniq wc which xargs "
 
 /// Where the originals are, in the order they are looked for. Never `PATH`, which leads back here.
 priv const MAIN_FOLDERS: [str; 4] = ["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"]
@@ -139,6 +139,7 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "rmdir" => rmdir(mut c)
         "seq" => seq(mut c)
         "sha1sum" => sums(mut c, .Sha1)
+        "sha224sum" => sums(mut c, .Sha224)
         "sha256sum" => sums(mut c, .Sha256)
         "sha384sum" => sums(mut c, .Sha384)
         "sha512sum" => sums(mut c, .Sha512)

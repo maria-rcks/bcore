@@ -437,9 +437,9 @@ static void blake_blocks(word *h, const byte *p, word n, word size, word step, w
     }
 }
 
-void blake_start(struct blake *b) {
+void blake_start(struct blake *b, word size) {
     memcpy(b->h, blake_first, 64);
-    b->h[0] ^= 0x01010040; /* 64 bytes of sum, no key, one leaf */
+    b->h[0] ^= 0x01010000 | size; /* so many bytes of sum, no key, one leaf */
     b->size = 0;
 }
 
@@ -467,4 +467,106 @@ void blake_finish(struct blake *b, byte *sum) {
     memset(b->rest + had, 0, 128 - had);
     blake_blocks(b->h, b->rest, 1, b->size, 0, ~0ul);
     memcpy(sum, b->h, 64);
+}
+
+/* The sums that are asked for less often, or end in the middle of a byte: SHA-1, SHA-224, SHA-256, SHA-384, SHA-512, SHA-512/224 and
+ * SHA-512/256 from FIPS 180-4, and SM3 from GB/T 32905. Short rather than fast. Blood keeps this as 25 words. */
+struct small { word h[8], size; byte rest[128]; };
+
+static inline half rot(half x, int n) { return x << n | x >> (32 - n); }
+
+/* The keys of SHA-256 are the upper halves of the first 64 of SHA-512's. */
+static half small_key(int k) { return sha_keys[k] >> 32; }
+
+static void small_block(struct small *m, const byte *p, int kind) {
+    if (kind > 3) {
+        word w[80], v[8];
+        for (int i = 0; i < 16; i++) { memcpy(&w[i], p + i * 8, 8); w[i] = __builtin_bswap64(w[i]); }
+        for (int i = 16; i < 80; i++) w[i] = w[i - 16] + (ROR(w[i - 15], 1) ^ ROR(w[i - 15], 8) ^ w[i - 15] >> 7) + w[i - 7] + (ROR(w[i - 2], 19) ^ ROR(w[i - 2], 61) ^ w[i - 2] >> 6);
+        memcpy(v, m->h, 64);
+        for (int i = 0; i < 80; i++) {
+            const word x = v[7] + (ROR(v[4], 14) ^ ROR(v[4], 18) ^ ROR(v[4], 41)) + ((v[4] & v[5]) ^ (~v[4] & v[6])) + sha_keys[i] + w[i];
+            const word y = (ROR(v[0], 28) ^ ROR(v[0], 34) ^ ROR(v[0], 39)) + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+            for (int k = 7; k; k--) v[k] = v[k - 1];
+            v[4] += x;
+            v[0] = x + y;
+        }
+        for (int i = 0; i < 8; i++) m->h[i] += v[i];
+        return;
+    }
+    half w[80], v[8];
+    for (int i = 0; i < 8; i++) v[i] = m->h[i];
+    for (int i = 0; i < 16; i++) { memcpy(&w[i], p + i * 4, 4); w[i] = __builtin_bswap32(w[i]); }
+    if (kind == 0) {
+        for (int i = 16; i < 80; i++) w[i] = rot(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        for (int i = 0; i < 80; i++) {
+            const half f = i < 20 ? (v[1] & v[2]) | (~v[1] & v[3]) : i < 40 || i >= 60 ? v[1] ^ v[2] ^ v[3] : (v[1] & v[2]) | (v[1] & v[3]) | (v[2] & v[3]);
+            const half t = rot(v[0], 5) + f + v[4] + w[i] + (i < 20 ? 0x5a827999 : i < 40 ? 0x6ed9eba1 : i < 60 ? 0x8f1bbcdc : 0xca62c1d6);
+            v[4] = v[3]; v[3] = v[2]; v[2] = rot(v[1], 30); v[1] = v[0]; v[0] = t;
+        }
+        for (int i = 0; i < 5; i++) m->h[i] = (half)(m->h[i] + v[i]);
+        return;
+    }
+    if (kind == 3) {
+        for (int i = 16; i < 68; i++) { const half x = w[i - 16] ^ w[i - 9] ^ rot(w[i - 3], 15); w[i] = x ^ rot(x, 15) ^ rot(x, 23) ^ rot(w[i - 13], 7) ^ w[i - 6]; }
+        for (int i = 0; i < 64; i++) {
+            const half t = i < 16 ? 0x79cc4519 : 0x7a879d8a, a = rot(v[0], 12), x = rot(a + v[4] + (i % 32 ? rot(t, i % 32) : t), 7), y = x ^ a;
+            const half f = i < 16 ? v[0] ^ v[1] ^ v[2] : (v[0] & v[1]) | (v[0] & v[2]) | (v[1] & v[2]), g = i < 16 ? v[4] ^ v[5] ^ v[6] : (v[4] & v[5]) | (~v[4] & v[6]);
+            const half b = f + v[3] + y + (w[i] ^ w[i + 4]), c = g + v[7] + x + w[i];
+            v[3] = v[2]; v[2] = rot(v[1], 9); v[1] = v[0]; v[0] = b;
+            v[7] = v[6]; v[6] = rot(v[5], 19); v[5] = v[4]; v[4] = c ^ rot(c, 9) ^ rot(c, 17);
+        }
+        for (int i = 0; i < 8; i++) m->h[i] = (half)m->h[i] ^ v[i];
+        return;
+    }
+    for (int i = 16; i < 64; i++) w[i] = w[i - 16] + (rot(w[i - 15], 25) ^ rot(w[i - 15], 14) ^ w[i - 15] >> 3) + w[i - 7] + (rot(w[i - 2], 15) ^ rot(w[i - 2], 13) ^ w[i - 2] >> 10);
+    for (int i = 0; i < 64; i++) {
+        const half x = v[7] + (rot(v[4], 26) ^ rot(v[4], 21) ^ rot(v[4], 7)) + ((v[4] & v[5]) ^ (~v[4] & v[6])) + small_key(i) + w[i];
+        const half y = (rot(v[0], 30) ^ rot(v[0], 19) ^ rot(v[0], 10)) + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+        for (int k = 7; k; k--) v[k] = v[k - 1];
+        v[4] += x;
+        v[0] = x + y;
+    }
+    for (int i = 0; i < 8; i++) m->h[i] = (half)(m->h[i] + v[i]);
+}
+
+void small_start(struct small *m, int kind) {
+    static const word first[8][8] = {
+        {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0},
+        {0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4},
+        {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19},
+        {0x7380166f, 0x4914b2b9, 0x172442d7, 0xda8a0600, 0xa96f30bc, 0x163138aa, 0xe38dee4d, 0xb0fb0e4e},
+        {0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939, 0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4},
+        {0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1, 0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179},
+        {0x8c3d37c819544da2, 0x73e1996689dcd4d6, 0x1dfab7ae32ff9c82, 0x679dd514582f9fcf, 0x0f6d2b697bd44da8, 0x77e36f7304c48942, 0x3f9d85a86a1d36c8, 0x1112e6ad91d692a1},
+        {0x22312194fc2bf72c, 0x9f555fa3c84c64c2, 0x2393b86b6f53b151, 0x963877195940eabd, 0x96283ee2a88effe3, 0xbe5e1e2553863992, 0x2b0199fc2c85b8aa, 0x0eb72ddc81c52ca2}};
+    memcpy(m->h, first[kind], 64);
+    m->size = 0;
+}
+
+void small_more(struct small *m, int kind, const byte *p, word n) {
+    const word block = kind > 3 ? 128 : 64;
+    word had = m->size % block;
+    m->size += n;
+    if (had) {
+        const word take = n < block - had ? n : block - had;
+        memcpy(m->rest + had, p, take);
+        if (had + take < block) return;
+        small_block(m, m->rest, kind);
+        p += take;
+        n -= take;
+    }
+    for (; n >= block; p += block, n -= block) small_block(m, p, kind);
+    memcpy(m->rest, p, n);
+}
+
+/* `bits` more bits stand at the top of `last`. */
+void small_finish(struct small *m, int kind, byte *sum, word n, word last, word bits) {
+    const word block = kind > 3 ? 128 : 64, tail = kind > 3 ? 16 : 8, all = m->size * 8 + bits, had = m->size % block;
+    byte pad[256] = {0};
+    const word fill = (had + 1 + tail <= block ? block : 2 * block) - had;
+    pad[0] = (byte)((last & (0xff00 >> bits)) | 0x80 >> bits);
+    for (int i = 0; i < 8; i++) pad[fill - 1 - i] = (byte)(all >> (8 * i));
+    small_more(m, kind, pad, fill);
+    for (word i = 0; i < n; i++) sum[i] = kind > 3 ? (byte)(m->h[i / 8] >> (56 - 8 * (i % 8))) : (byte)(m->h[i / 4] >> (24 - 8 * (i % 4)));
 }

@@ -320,6 +320,18 @@ pub fn choice(mut c: Ctx, value: [u8], names: [str], what: str, status: u8) -> O
         }
     }
     if found is .Some(k) && !several { return .Some(k) }
+    choice_wrong(mut c, value, names, what, status, several)
+    .None
+}
+
+/// The same where a value can't be shortened.
+pub fn choice_whole(mut c: Ctx, value: [u8], names: [str], what: str, status: u8) -> Option<u64> needs { Sys, std.os.Libc } {
+    for k in 0..names.len() { if std.bytes.eq(names[k], value) { return .Some(k) } }
+    choice_wrong(mut c, value, names, what, status, false)
+    .None
+}
+
+priv fn choice_wrong(mut c: Ctx, value: [u8], names: [str], what: str, status: u8, several: bool) needs { Sys, std.os.Libc } {
     let m = own(if several { "ambiguous argument " } else { "invalid argument " })
     m.push_bytes(said(value))
     m.push_str(" for ")
@@ -337,5 +349,4 @@ pub fn choice(mut c: Ctx, value: [u8], names: [str], what: str, status: u8) -> O
         }
     }
     let _ = usage(mut c, m, status)
-    .None
 }

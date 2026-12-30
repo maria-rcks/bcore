@@ -164,7 +164,10 @@ pub shareable extern service Sys {
     @target(os: "linux") fn sys_memory_ahead(most: u64) = "memory_ahead";
     /// The processor's own clock, and BLAKE2b without its vector units.
     @target(os: "linux") fn sys_sum_clock() -> u64 = "sum_clock";
-    fn sys_blake_start(@ptr mut b: [u64]) = "blake_start";
+    fn sys_blake_start(@ptr mut b: [u64], size: u64) = "blake_start";
+    fn sys_small_start(@ptr mut m: [u64], kind: i32) = "small_start";
+    fn sys_small_more(@ptr mut m: [u64], kind: i32, data: [u8]) = "small_more";
+    fn sys_small_finish(@ptr mut m: [u64], kind: i32, @ptr mut sum: [u8], size: u64, last: u64, bits: u64) = "small_finish";
     fn sys_blake_more(@ptr mut b: [u64], data: [u8]) = "blake_more";
     fn sys_blake_finish(@ptr mut b: [u64], @ptr mut sum: [u8]) = "blake_finish";
     /// Ours, in `memory.c`: reads and writes once, for a small file.
