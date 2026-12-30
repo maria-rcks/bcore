@@ -1,0 +1,225 @@
+/// `tail -f` and `-F`: prints what is added to files, and with names goes on with whatever file has a name now. The kernel tells when
+/// something happens to a file or in its folder, by inotify. That only wakes this up: what has changed is found by looking, which
+/// also happens once in every interval, for file systems of other machines tell nothing.
+namespace bcore
+
+/// How to follow. `by_name` is `--follow=name`; `pid` is 0 for none.
+priv struct Follow { on: bool = false, by_name: bool = false, retry: bool = false, pid: i32 = 0, wait: u64 = 1_000_000_000 }
+
+/// A file that is followed. `code` is why it can't be read, `gone` says that nobody looks for it any more, and `quiet` that a pipe
+/// or a terminal had nothing more to give. One that is `lost` had its name taken away: it counts as gone, but is taken up again if the name comes back.
+priv struct TailFile { name: std.bytes.Bytes, fd: i32 = -1, dev: u64 = 0, ino: u64 = 0, at: u64 = 0, regular: bool = false, code: i32 = 0, gone: bool = false, quiet: bool = false, lost: bool = false, folder: bool = false }
+
+/// A folder, as the reason not to follow a file. No system call is told to have failed then.
+priv const UNTAILABLE: i32 = 21
+
+/// Takes in a file once its end is printed, up to `at`. A `code` other than 0 says why it couldn't be opened.
+priv fn tail_added(mut c: Ctx, mut files: Vec<TailFile>, w: Follow, name: [u8], fd: i32, at: Option<u64>, code: i32) needs { Sys, std.os.Libc } {
+    let f = TailFile { name: own(name), fd, code }
+    if fd < 0 {
+        f.gone = !w.retry
+        files.push(move f)
+        return
+    }
+    let info = file_info(fd)
+    if info is .Some(i) {
+        f.dev = i.dev
+        f.ino = i.ino
+        f.regular = i.regular()
+        if !tail_able(i) {
+            let m = quoted(lines_name(name), false)
+            m.push_str(": cannot follow end of this type of file")
+            if !w.retry { m.push_str("; giving up on this name") }
+            c.complain(m, 0)
+            f.gone = !w.retry
+            f.code = UNTAILABLE
+        }
+    } else { f.gone = true }
+    if f.code != 0 || f.gone { c.close(fd); f.fd = -1 }
+    f.at = at ?? 0
+    files.push(move f)
+}
+
+/// Folders and disks have no end that anything is added to.
+priv fn tail_able(i: Info) -> bool { let kind = i.mode >> 12; kind == 8 || kind == 1 || kind == 2 || kind == 12 }
+
+/// Goes on until no file is left, the process it waits for has ended, or nobody reads the output any more.
+priv fn tail_follow(mut c: Ctx, w: Follow, mut files: Vec<TailFile>, titled: bool) needs { Sys, std.os.Libc } {
+    c.werr = "write error"
+    c.flush()
+    // inotify_init1, with a number that other programs don't get and that never waits.
+    let bell = Sys.sys_bell_new(294, 0x80800).to_i32()
+    for f in files { tail_watch(bell, f) }
+    for i in 0..files.len() { tail_watch_folder(bell, w, mut files[i]) }
+    let out = file_info(1)
+    let heard = out is .Some(o) && (o.pipe() || o.mode >> 12 == 12)
+    let last = if files.len() > 0 { files.len() - 1 } else { 0 }
+    let calls: u64 = 0
+    loop {
+        // Asked before the files are read, so that nothing it wrote is missed.
+        let over = w.pid != 0 && tail_ended(w.pid)
+        let left = false
+        for i in 0..files.len() {
+            if files[i].gone && !files[i].lost { continue }
+            if w.by_name || files[i].fd < 0 { tail_look(mut c, w, bell, mut files, i, titled, mut last) }
+            if files[i].fd >= 0 { tail_more(mut c, mut files, i, titled, mut last) }
+            if !files[i].gone { left = true }
+        }
+        if !left { c.complain("no files remaining", 0); return }
+        if over {
+            // How it began no longer counts once it has followed them.
+            if calls > 0 { c.status = 0 }
+            return
+        }
+        // Each entry is the descriptor, 16 bits for what to wait for, and 16 for the answer.
+        let asks: Vec<u64> = []
+        if heard { asks.push(1) }
+        if bell >= 0 { asks.push(bell.to_u64() | 1 << 32) }
+        for f in files { if f.fd >= 0 && !f.regular && !f.quiet { asks.push(f.fd.to_u64() | 1 << 32) } }
+        let wait = w.wait / 1_000_000
+        // Without any pause a processor would be busy all the time.
+        if wait < 5 { wait = 5 }
+        if wait > 1 << 30 { wait = 1 << 30 }
+        let count = asks.len()
+        let n = Sys.sys_poll_back(mut asks, count, wait.to_i32())
+        if n > 0 && heard && asks[0] >> 48 & 0x8 != 0 {
+            // POLLERR: the reader is gone. The original ends as a write would have ended it.
+            Sys.sys_raise(13)
+            c.complain("write error", 32)
+            c.status = 1
+            return
+        }
+        calls += 1
+        if n <= 0 || calls % 16 == 0 { for i in 0..files.len() { files[i].quiet = false } }
+        if n > 0 && bell >= 0 {
+            let told = std.bytes.Bytes.new()
+            let _done: i32 = try { while fill(mut told, bell, 16384)? == 16384 {}; 0 } catch { std.os.Errno { .. } => 0 }
+        }
+        continue()
+    }
+}
+
+priv fn tail_ended(pid: i32) -> bool needs { Sys, std.os.Libc } {
+    let code: i32 = try { let _ = Sys.sys_kill_try(pid, 0)?; 0 } catch { std.os.Errno { code } => code }
+    // ESRCH. One that belongs to somebody else is still there.
+    code == 3
+}
+
+/// Asks to be told when a file is written to, cut or renamed.
+priv fn tail_watch(bell: i32, f: TailFile) needs { Sys, std.os.Libc } {
+    if bell < 0 || f.fd < 0 { return }
+    let path = own(b"/proc/self/fd/")
+    path.push_u64(f.fd.to_u64())
+    // IN_MODIFY, IN_ATTRIB, IN_DELETE_SELF, IN_MOVE_SELF
+    if Sys.sys_bell_watch(254, bell.to_i64(), cpath(path), 0xc06) < 0 && !std.bytes.eq(f.name, b"-") { let _ = Sys.sys_bell_watch(254, bell.to_i64(), cpath(f.name), 0xc06) }
+}
+
+/// The same for the folder a name is in.
+priv fn tail_watch_folder(bell: i32, w: Follow, mut f: TailFile) needs { Sys, std.os.Libc } {
+    if bell < 0 || f.folder || f.gone && !f.lost || !(w.by_name || w.retry) || std.bytes.eq(f.name, b"-") { return }
+    let k = std.bytes.rfind_byte(f.name, '/')
+    let folder = if k is .Some(n) { if n == 0 { own(b"/") } else { own(f.name.view_range(0, n)) } } else { own(b".") }
+    // IN_CREATE, IN_DELETE, IN_MOVED_FROM, IN_MOVED_TO, IN_ATTRIB, IN_DELETE_SELF, IN_MOVE_SELF, and only for a folder
+    f.folder = Sys.sys_bell_watch(254, bell.to_i64(), cpath(folder), 0x1000fc4) >= 0
+}
+
+/// Whether a name still leads to the same file, and what to do if not.
+priv fn tail_look(mut c: Ctx, w: Follow, bell: i32, mut files: Vec<TailFile>, i: u64, titled: bool, mut last: u64) needs { Sys, std.os.Libc } {
+    let name = files[i].name.clone()
+    if std.bytes.eq(name, b"-") { return }
+    tail_watch_folder(bell, w, mut files[i])
+    let st = std.sys.zero_stat()
+    let code: i32 = try { let _ = Sys.sys_stat(cpath(name), mut st)?; 0 } catch { std.os.Errno { code } => code }
+    let info = info_of(st)
+    if code == 0 && files[i].fd >= 0 && info.dev == files[i].dev && info.ino == files[i].ino { return }
+    let fd: i32 = -1
+    if code == 0 && !tail_able(info) { code = UNTAILABLE } else if code == 0 {
+        fd = try { Sys.sys_openat(std.os.AT_FDCWD, cpath(name), O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0)? } catch { std.os.Errno { code: why } => { code = why; -1 } }
+        if fd >= 0 && file_info(fd) is .Some(x) { info = x; if !tail_able(x) { let _ = Sys.sys_close(fd); fd = -1; code = UNTAILABLE } }
+    }
+    let had = files[i].fd >= 0
+    if had {
+        // What was written to the old file until now.
+        tail_more(mut c, mut files, i, titled, mut last)
+        if files[i].fd >= 0 { c.close(files[i].fd); files[i].fd = -1 }
+    }
+    let m = quoted(name, true)
+    if fd < 0 {
+        // With the folder gone, the next one of that name has to be watched anew.
+        files[i].folder = false
+        if code == UNTAILABLE {
+            if files[i].code != UNTAILABLE {
+                m.push_str(" has been replaced with an untailable file")
+                if !w.retry { m.push_str("; giving up on this name"); files[i].gone = true }
+                c.warn(m)
+            }
+        } else if had && w.retry {
+            m.push_str(" has become inaccessible")
+            c.warn_code(m, code)
+        } else if had {
+            c.warn_code(quoted(name, false), code)
+            files[i].gone = true
+            files[i].lost = true
+        }
+        files[i].code = code
+        return
+    }
+    m.push_str(if had { " has been replaced;  following new file" } else if files[i].code == ENOENT { " has appeared;  following new file" } else { " has become accessible" })
+    c.warn(m)
+    files[i].gone = false
+    files[i].lost = false
+    files[i].fd = fd
+    files[i].dev = info.dev
+    files[i].ino = info.ino
+    files[i].regular = info.regular()
+    files[i].at = 0
+    files[i].code = 0
+    files[i].quiet = false
+    tail_watch(bell, files[i])
+}
+
+/// Prints what has been added to a file.
+priv fn tail_more(mut c: Ctx, mut files: Vec<TailFile>, i: u64, titled: bool, mut last: u64) needs { Sys, std.os.Libc } {
+    let fd = files[i].fd
+    if files[i].regular {
+        let .Some(info) = file_info(fd) else { return }
+        if info.size < files[i].at {
+            let m = quoted(lines_name(files[i].name), false)
+            m.push_str(": file truncated")
+            c.warn(m)
+            files[i].at = 0
+        }
+        if info.size == files[i].at || seek(fd, files[i].at.to_i64(), std.os.SEEK_SET) is .None { return }
+    }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if !files[i].regular {
+            // A terminal or a pipe would wait for more.
+            let ask: [u64; 1] = [fd.to_u64() | 1 << 32]
+            if files[i].quiet || Sys.sys_poll_back(mut ask, 1, 0) <= 0 { return }
+            if ask[0] >> 48 & 1 == 0 { files[i].quiet = true; return }
+        }
+        let code: i32 = 0
+        let n: u64 = try { fill(mut buf, fd, 65536)? } catch { std.os.Errno { code: why } => { code = why; 0 } }
+        if code == EAGAIN { return }
+        if code != 0 {
+            c.complain(lines_unread(mut c, files[i].name), code)
+            c.close(fd)
+            files[i].fd = -1
+            files[i].gone = true
+            return
+        }
+        if n == 0 { files[i].quiet = true; return }
+        files[i].at += n
+        if titled && last != i {
+            let t = own(b"\n==> ")
+            t.push_bytes(lines_name(files[i].name))
+            t.push_str(" <==\n")
+            c.put(t)
+        }
+        last = i
+        c.put(buf)
+        c.flush()
+        continue()
+    }
+}

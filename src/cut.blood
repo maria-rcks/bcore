@@ -181,6 +181,11 @@ priv fn cut_whole(mut c: Ctx, job: Cut, fd: i32) needs { Sys, std.os.Libc } fail
     while fill_more(mut all, fd, CUT_BLOCK)? > 0 {}
     if all.len() == 0 { return }
     let d = all.view_of()
+    // Without a single delimiter it is a line like any other that has none.
+    if std.bytes.find_byte(d, 0, d.len(), job.eol) == d.len() {
+        if !job.only_delimited { c.put(d); c.put([job.eol]) }
+        return
+    }
     let end = if d[d.len() - 1] == job.eol { d.len() - 1 } else { d.len() }
     let whole = std.bytes.find_byte(d, 0, end, job.delim) == end
     if whole && (job.only_delimited || cut_wants(job.ranges, 1)) || whole && end == d.len() {

@@ -206,7 +206,7 @@ priv fn expr_function(mut e: ExprState, live: bool) -> ExprValue needs { Sys, st
             1 => {
                 let a = expr_prefix(mut e, live)?
                 if !live { return expr_number(0) }
-                let places: Vec<u64> = []
+                let places: Vec<u32> = []
                 return expr_number(expr_letters(e, expr_shown(a), mut places).len().to_i64())
             }
             2 => {
@@ -218,7 +218,7 @@ priv fn expr_function(mut e: ExprState, live: bool) -> ExprValue needs { Sys, st
                 let a = expr_prefix(mut e, live)?
                 let b = expr_prefix(mut e, live)?
                 if !live { return a }
-                let places: Vec<u64> = []
+                let places: Vec<u32> = []
                 let text = expr_letters(e, expr_shown(a), mut places)
                 let some = expr_letters(e, expr_shown(b), mut places)
                 for i in 0..text.len() { for x in some { if x == text[i] { return expr_number(i.to_i64() + 1) } } }
@@ -230,7 +230,7 @@ priv fn expr_function(mut e: ExprState, live: bool) -> ExprValue needs { Sys, st
                 let d = expr_prefix(mut e, live)?
                 if !live { return a }
                 let shown = expr_shown(a)
-                let places: Vec<u64> = []
+                let places: Vec<u32> = []
                 let n = expr_letters(e, shown, mut places).len().to_i64()
                 let .Some(from_big) = expr_value(b) else { return expr_text(b"") }
                 let .Some(size_big) = expr_value(d) else { return expr_text(b"") }
@@ -238,7 +238,7 @@ priv fn expr_function(mut e: ExprState, live: bool) -> ExprValue needs { Sys, st
                 let size = size_big.near()
                 if from <= 0 || size <= 0 || from > n { return expr_text(b"") }
                 let to = if size > n - from + 1 { n } else { from - 1 + size }
-                return expr_text(shown.view_of()[places[(from - 1).to_u64()]..places[to.to_u64()]])
+                return expr_text(shown.view_of()[re_place(places, (from - 1).to_u64())..re_place(places, to.to_u64())])
             }
             5 => {
                 // Without the brackets' own level the depth wouldn't show here.
@@ -256,7 +256,7 @@ priv fn expr_function(mut e: ExprState, live: bool) -> ExprValue needs { Sys, st
 }
 
 /// The letters of a text, and where each begins.
-priv fn expr_letters(e: ExprState, t: [u8], mut places: Vec<u64>) -> Vec<u32> { re_letters(t, e.utf8, mut places) }
+priv fn expr_letters(e: ExprState, t: [u8], mut places: Vec<u32>) -> Vec<u32> { re_letters(t, e.utf8, mut places) }
 
 /// `TEXT : PATTERN`. The match begins at the start of the text and is the longest there is.
 priv fn expr_found(e: ExprState, text: [u8], pattern: [u8]) -> ExprValue fails { ExprStop } {

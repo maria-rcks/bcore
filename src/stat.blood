@@ -195,6 +195,7 @@ priv fn stat_one(mut c: Ctx, name: [u8], follow: bool, fresh: u64, plan: StatPla
         let _ = Sys.sys_statx(332, if stdin { 0 } else { HERE.to_i64() }, path, flags, 0x1fff, mut st)?
         0
     } catch { std.os.Errno { code } => code }
+    if stdin && c.shut & 1 != 0 { code = 9 }
     // Kernels before 4.11, and some sandboxes, don't have it. Without it nobody knows when a file was born.
     if code == 38 { code = stat_older(if stdin { 0 } else { HERE }, path, if stdin { 0x1000 } else if follow { 0 } else { NO_FOLLOW }, mut st) }
     if code != 0 {

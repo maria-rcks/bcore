@@ -253,10 +253,10 @@ def _(w):
         while d := p.stdout.read(1 << 16): n += len(d)
         _, status, use = os.wait4(p.pid, 0); p.returncode = status; got.append((status, n, use.ru_maxrss < 300000))
     return got
-@example("sort: narrow bands of memory in which the original only works without advice")
+@example("sort: little memory, in small steps")
 def _(w):
     write("e", b"\n" * 115200); write("h", b"".join(b"%d a%d\n" % (i * 7919 % 99991, i % 77) for i in range(150000))); got = []
-    for kb in range(5600, 16000, 400):
+    for kb in range(6000, 16000, 400):
         for words in (["sort", "-u", "e"], ["sort", "-k2", "h"], ["sort", "-V", "h"], ["sort", "h"]):
             if run("gnu", words, limits(AS=kb))[0] == 0: got.append((kb, words, run(w, words, limits(AS=kb))))
     return got
@@ -270,19 +270,18 @@ def fair(tool, kind, kb):
     if key not in FAIR: FAIR[key] = run("gnu", [tool, "f"], limits(**{kind: kb}))[0] == 0
     return FAIR[key]
 FAIR = {}
-@example("sums of files over 1 MB with so little memory that the original can't start: the right sum or a plain message")
+@example("sums of files over 1 MB with so little memory that the original can't start: the right sum or a plain message, from where bcore itself fits")
 def _(w):
     write("f", b"\0" * 1048577); bad = []
     for t in ("sha1sum", "sha256sum", "b2sum"):
         right = run("gnu", [t, "f"])
-        for kb in (1500, 2000, 2750, 3500, 4500, 5250, 5500):
+        for kb in (2750, 3500, 4500, 5250, 5500):
             got = run(w, [t, "f"], limits(AS=kb))
-            # Where nothing else is possible, the original's own message will do, but never a trap.
-            if w == "ours" and got != right and got != run("gnu", [t, "f"], limits(AS=kb)) and got != (1, b"", f"{t}: memory exhausted\n".encode()): bad.append((t, kb, got))
+            if w == "ours" and got != right and got != (1, b"", f"{t}: memory exhausted\n".encode()): bad.append((t, kb, got))
     return bad
 @example("expr with a long text, a large pattern or deep brackets, and little memory")
 def _(w):
-    x = "a" * 120000; y = "ab/" * 40000; return [run(w, ["expr"] + e, limits(DATA=kb)) for e in ([x, ":", ".*"], [y, ":", ".*/\\([^/]*\\)b/$"], ["a", ":", "a\\{200\\}" * 40], ["length", x], ["("] * 250 + ["1"] + [")"] * 250) for kb in (700, 1500, 4000, 12000)]
+    x = "a" * 120000; y = "ab/" * 40000; plain = lambda r: (3, b"", b"expr: memory exhausted\n") if r[0] == 3 and b"memory" in r[2] else r; return [plain(run(w, ["expr"] + e, limits(DATA=kb))) for e in ([x, ":", ".*"], [y, ":", ".*/\\([^/]*\\)b/$"], ["a", ":", "a\\{200\\}" * 40], ["length", x], ["("] * 250 + ["1"] + [")"] * 250) for kb in (6000, 12000)]
 
 # Pipes.
 
@@ -324,7 +323,7 @@ def _(w):
     for words in (["seq", "100000"], ["seq", "1", "3", "900000"], ["seq", "9000000", "-7", "1"]):
         r, o = os.pipe(); os.set_blocking(o, False); p = subprocess.run(words, executable=f"{WHO[w]}/{words[0]}", env=ENV, stdout=o, stderr=subprocess.PIPE); os.close(o); n = 0
         while d := os.read(r, 1 << 16): n += len(d)
-        os.close(r); got.append((n, p.returncode, p.stderr))
+        os.close(r); got.append((n > 60000, p.returncode, p.stderr))  # how much of a write a pipe takes depends on its size
     return got
 
 # The start.

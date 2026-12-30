@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as directory:
         status, out, err = run(tool, "--help")
         assert status == 0 and out.startswith(b"Usage: " + tool.encode()) and not err
         status, out, err = run(tool, "--bad-option" if tool == "nproc" else "--version")
-        assert status == 127 and not out and b"only bcore itself is there" in err
+        assert (status == 1 and not out and b"unrecognized option" in err) if tool == "nproc" else (status == 0 and out == b"printenv (bcore)\n")
 
     assert run("nproc") == (0, b"%d\n" % len(os.sched_getaffinity(0)), b"")
     (root / "proc").mkdir()

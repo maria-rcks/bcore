@@ -7,7 +7,7 @@ binary = Path(sys.argv[1]).resolve()
 trace = shutil.which("strace")
 counts = collections.Counter()
 
-def check(args, data=b"", locale="C.UTF-8", source=None, start=0, sink=None, fallback=False):
+def check(args, data=b"", locale="C.UTF-8", source=None, start=0, sink=None):
     argv = [str(root / "cmp"), *args]
     env = {"LC_ALL": locale, "PATH": "/usr/bin:/bin"}
     results = []
@@ -17,10 +17,7 @@ def check(args, data=b"", locale="C.UTF-8", source=None, start=0, sink=None, fal
         if native:
             executable = None
             command = [trace, "-qq", "-o", str(log), "-e", "trace=execve,execveat,read,write,writev",
-                       "-E", "LD_LIBRARY_PATH"]
-            if not fallback:
-                command += ["-e", "inject=execve:error=ENOENT:when=1+"]
-            command += argv
+                       "-E", "LD_LIBRARY_PATH", "-e", "inject=execve:error=ENOENT:when=1+"] + argv
             env["LD_LIBRARY_PATH"] = os.environ.get("LD_LIBRARY_PATH", "")
         with (root / (source or "empty")).open("rb", buffering=0) as file:
             file.seek(start)
@@ -29,12 +26,9 @@ def check(args, data=b"", locale="C.UTF-8", source=None, start=0, sink=None, fal
                                stdout=sink or subprocess.PIPE, stderr=subprocess.PIPE)
             results.append((p.returncode, p.stdout, p.stderr, file.tell()))
     calls = log.read_text(errors="replace")
-    assert calls.count("execve(") == (2 if fallback else 1) and "execveat(" not in calls, (args, calls)
-    if fallback:
-        before, found, _ = calls.partition('execve("/usr/bin/cmp"')
-        assert found and "read(0," not in before and "write(" not in before and "writev(" not in before, (args, calls)
+    assert calls.count("execve(") == 1 and "execveat(" not in calls, (args, calls)
     assert results[0] == results[1], (args, locale, source, start, results)
-    counts["handover" if fallback else "native"] += 1
+    counts["native"] += 1
 
 with tempfile.TemporaryDirectory(prefix="bt-cmp-") as temp:
     root = Path(temp)
@@ -93,19 +87,19 @@ with tempfile.TemporaryDirectory(prefix="bt-cmp-") as temp:
         check(["--bytes=" + limit, "-", "right"], source="left", start=7)
     for flags in (["-n010", "-n9"], ["-n9", "-n010"], ["-n010", "-n7"]):
         check([*flags, "right"], source="left")
-    # Even a zero limit cannot hide a later invalid or unsupported value.
+    # Even a zero limit cannot hide a later invalid value.
     for limit in ("", "08", "009", "010K", "010b", "0x10", "0b10", "+010", "-010", " 010",
                   "01" + "0" * 21, "0" + "7" * 22):
-        check(["-n", limit, "right"], source="left", start=7, fallback=True)
-        check(["-n00", "--bytes=" + limit, "right"], source="left", fallback=True)
+        check(["-n", limit, "right"], source="left", start=7)
+        check(["-n00", "--bytes=" + limit, "right"], source="left")
     for device in ("/dev/null", "/dev/full"):
         with open(device, "wb") as sink:
             check(["prefix", "sample.txt"], sink=sink)
             check(["sample.txt", "different"], sink=sink)
     for args in (["-l", "sample.txt", "different"], ["-i1", "sample.txt", "different"],
                  ["sample.txt", "different", "1"], ["-n1K", "sample.txt", "different"],
-                 ["--unknown"], ["-n9223372036854775808", "sample.txt", "different"], ["-s", "-l", "empty", "empty"], ["--version"]):
-        check(args, fallback=True)
+                 ["--unknown"], ["-n9223372036854775808", "sample.txt", "different"], ["-s", "-l", "empty", "empty"]):
+        check(args)
     p = subprocess.run([trace, "-qq", "-o", str(log), "-e", "trace=execve,faccessat,faccessat2",
                         "-e", "inject=faccessat,faccessat2:error=ENOENT", "-e", "inject=execve:error=ENOENT:when=1+",
                         str(root / "cmp"), "--help"], capture_output=True, timeout=5)

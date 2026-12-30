@@ -29,10 +29,14 @@ pub struct Ctx {
     /// What a failed write is called while the tool is still at work, and the status after lost output.
     werr: str = "write error"
     werr_status: i32 = 1
+    /// What `sort` writes to, as its messages name it.
+    out_name: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Messages begin with the first word as it is, not only with its last part.
     full_name: bool = false
     /// The tool goes on after a failed write and reports it at the end.
     unseen: bool = false
+    /// Which of standard input (1), output (2) and error (4) were closed at the start.
+    shut: u64 = 0
     /// The tool is `shasum`, and how many lines got lost, in part or whole.
     deaf: bool = false
     missed: u64 = 0
@@ -46,10 +50,6 @@ pub struct Ctx {
     fell_at: u64 = 0
     /// Where the output stopped being taken.
     broke_at: Option<u64> = .None
-    wrote: bool = false
-    read_in: bool = false
-    /// Whether a message was printed.
-    said: bool = false
     /// Whether output was lost without a word so far, the error if that is still to be named, and the last
     /// error of any write.
     lost: bool = false
@@ -61,9 +61,6 @@ pub struct Ctx {
 }
 
 // Output.
-
-/// Whether the original can still take over.
-pub fn Ctx.untouched(c: Ctx) -> bool { !c.wrote && !c.read_in && !c.said && c.out.len() == 0 }
 
 /// Prints `data` after everything before it.
 @inline
@@ -244,6 +241,8 @@ pub fn Ctx.finish(mut c: Ctx) needs { Sys, std.os.Libc } {
     let waited = ctx_waits(c, c.given, end)
     if code != 0 { c.lost = true; c.lost_code = code }
     if !c.lost { return }
+    // EBADF
+    if c.lost_code == 0 && c.shut & 2 != 0 { c.lost_code = 9 }
     if c.deaf {
         // Perl only notices with the next line.
         if c.missed < 2 { return }
@@ -255,7 +254,7 @@ pub fn Ctx.finish(mut c: Ctx) needs { Sys, std.os.Libc } {
         return
     }
     if ctx_sorts(c) {
-        ctx_say(c, if waited { "fflush failed: 'standard output'" } else { c.werr }, c.lost_code, '\n')
+        ctx_say(c, ctx_sort_lost(c, if waited { "fflush failed: " } else { "write failed: " }), c.lost_code, '\n')
         c.lost_code = 0
     }
     ctx_say(c, if waited || ctx_sorts(c) { "write error" } else { c.werr }, c.lost_code, '\n')
@@ -285,12 +284,11 @@ pub fn Ctx.pass_small(mut c: Ctx, fd: i32) -> Option<u64> needs { Sys, std.os.Li
     let n = Sys.sys_pass_small(fd)
     if n == -8192 { return .None }
     if n < -4096 {
-        c.wrote = true
-        c.last_code = (-4096 - n).to_i32()
+            c.last_code = (-4096 - n).to_i32()
         ctx_lose(mut c, (-4096 - n).to_i32())
     }
     if n < 0 { fail std.os.Errno { code: (-n).to_i32() } }
-    if n > 0 { c.wrote = true; c.given += n.to_u64() }
+    if n > 0 { c.given += n.to_u64() }
     .Some(n.to_u64())
 }
 
@@ -324,7 +322,7 @@ priv fn ctx_pass_direct(mut c: Ctx, fd: i32, max: u64) -> u64 needs { Sys, std.o
         if n <= 0 { break }
         all += n.to_u64()
     }
-    if all > 0 { c.wrote = true; c.given += all }
+    if all > 0 { c.given += all }
     all
 }
 
@@ -337,7 +335,7 @@ priv fn ctx_pass_range(mut c: Ctx, fd: i32, max: u64) -> u64 needs { Sys, std.os
         if n <= 0 { break }
         all += n.to_u64()
     }
-    if all > 0 { c.wrote = true; c.given += all }
+    if all > 0 { c.given += all }
     all
 }
 
@@ -376,10 +374,14 @@ pub fn Ctx.close(mut c: Ctx, fd: i32) needs { Sys, std.os.Libc } {
 
 priv fn ctx_sorts(c: Ctx) -> bool { std.bytes.eq(c.tool, b"sort") }
 
+priv fn ctx_sort_lost(c: Ctx, what: str) -> std.bytes.Bytes {
+    let m = own(what)
+    m.push_bytes(c.out_name)
+    m
+}
+
 /// Writes to standard output and answers the error's number, or 0.
 pub fn ctx_write(mut c: Ctx, data: [u8], mut taken: u64) -> i32 needs { Sys, std.os.Libc } {
-    c.wrote = true
-    Sys.sys_memory_firm()
     let code: i32 = try { write_on(1, data, mut taken)?; 0 } catch {
         std.os.Errno { code } => {
             c.last_code = code
@@ -396,7 +398,7 @@ priv fn ctx_lose(mut c: Ctx, code: i32) needs { Sys, std.os.Libc } {
     c.lost = true
     c.lost_code = code
     if c.unseen || c.deaf { return }
-    ctx_say(c, c.werr, code, '\n')
+    if ctx_sorts(c) { ctx_say(c, ctx_sort_lost(c, "write failed: "), code, '\n') } else { ctx_say(c, c.werr, code, '\n') }
     if ctx_sorts(c) { ctx_say(c, "write error", 0, '\n') }
     Sys.sys_exit(c.werr_status)
 }
@@ -435,14 +437,12 @@ pub fn Ctx.complain_end(mut c: Ctx, text: [u8], code: i32, end: u8) needs { Sys,
     c.broke_at = .None
     c.fell.clear()
     if c.held is .Some(_) { c.held = .Some(0) }
-    c.said = true
     c.status = 1
     ctx_say(c, text, code, end)
 }
 
 /// One message in one piece. If it can't be written, nobody is left to tell.
 priv fn ctx_say(c: Ctx, text: [u8], code: i32, end: u8) needs { Sys, std.os.Libc } {
-    Sys.sys_memory_firm()
     let m = std.bytes.Bytes.with_capacity(text.len() + 128)
     if c.words.len() > 0 {
         // Perl calls a script by its own name, however it was started.
@@ -497,7 +497,6 @@ pub enum Input { Open { fd: i32 }, Skip }
 pub fn Ctx.open(mut c: Ctx, name: [u8], say: OpenSay) -> Input needs { Sys, std.os.Libc } {
     c.asked = -1
     if std.bytes.eq(name, b"-") {
-        c.read_in = true
         return .Open(0)
     }
     let fd: i32 = 0
@@ -512,88 +511,7 @@ pub fn Ctx.open(mut c: Ctx, name: [u8], say: OpenSay) -> Input needs { Sys, std.
     .Skip
 }
 
-/// Undoes having read standard input. `began` is where a file was; without it, `had` came from a pipe
-/// that may still hold more.
-pub fn Ctx.give_back(mut c: Ctx, had: [u8], began: Option<u64>, status: i32) needs { Sys, std.os.Libc } {
-    let failed: i32 = try {
-        if began is .Some(at) { let _ = Sys.sys_lseek(0, at.to_i64(), std.os.SEEK_SET)? } else { ctx_keep(had)? }
-        0
-    } catch { std.os.Errno { code } => code }
-    if failed == 0 { return }
-    // The original must never run on a part of the input.
-    c.complain("cannot keep the input", failed)
-    Sys.sys_exit(status)
-}
-
-/// The same for a pipe whose lines may come in two parts: `had` and the rest of its last line go into a file without a
-/// name, whose number is the answer, and the pipe keeps what still comes. A whole copy would need the room twice, and fills
-/// the memory of a small container with pages that the disk hasn't taken yet. `None` if all had to be copied after all.
-pub fn Ctx.give_back_part(mut c: Ctx, had: [u8], eol: u8, status: i32) -> Option<i32> needs { Sys, std.os.Libc } {
-    let failed: i32 = 0
-    let part: i32 = try {
-        let fd = ctx_scratch()?
-        write_all(fd, had)?
-        let path = own(b"/dev/fd/")
-        path.push_u64(fd.to_u64())
-        let split = path_info(path) is .Some(i) && i.regular()
-        // The pipe can't take anything back, so the end of the line is met one byte at a time.
-        let line = std.bytes.Bytes.new()
-        let ended = had.len() == 0 || had[had.len() - 1] == eol
-        while split && !ended {
-            if fill_more(mut line, 0, 1)? == 0 || line.view_of()[line.len() - 1] == eol { ended = true } else if line.len() == 1 << 20 { split = false }
-        }
-        write_all(fd, line)?
-        if split { fd } else {
-            ctx_rest(fd)?
-            -1
-        }
-    } catch { std.os.Errno { code } => {
-        failed = code
-        -1
-    } }
-    if failed != 0 {
-        c.complain("cannot keep the input", failed)
-        Sys.sys_exit(status)
-    }
-    if part < 0 { .None } else { .Some(part) }
-}
-
-/// Makes standard input a file without a name that holds `had` and all that still comes.
-priv fn ctx_keep(had: [u8]) needs { Sys, std.os.Libc } fails { std.os.Errno } {
-    let fd = ctx_scratch()?
-    write_all(fd, had)?
-    ctx_rest(fd)?
-}
-
-/// Copies what standard input still has to the end of `fd`, which then takes its place.
-priv fn ctx_rest(fd: i32) needs { Sys, std.os.Libc } fails { std.os.Errno } {
-    let buf = std.bytes.Bytes.new()
-    let waiting: u64 = 0
-    while fill(mut buf, 0, COPY_BLOCK)? > 0 {
-        write_all(fd, buf)?
-        // What the disk hasn't taken yet counts as memory, and in a small container that can be all there is.
-        waiting += buf.len()
-        if waiting >= 8 << 20 {
-            // Where there is no disk behind it, that's an invalid call.
-            let failed: i32 = try { let _ = Sys.sys_fsync(fd)?; 0 } catch { std.os.Errno { code } => code }
-            if failed != 0 && failed != 22 { fail std.os.Errno { code: failed } }
-            waiting = 0
-        }
-    }
-    let _ = Sys.sys_lseek(fd, 0, std.os.SEEK_SET)?
-    let _ = Sys.sys_dup2(fd, 0)?
-    let _ = Sys.sys_close(fd)
-}
-
-/// A new file that has no name and that nobody else can open, in `TMPDIR` or else in `/tmp`.
-priv fn ctx_scratch() -> i32 needs { Sys, std.os.Libc } fails { std.os.Errno } {
-    if env_get("TMPDIR\0") is .Some(dir) && dir.len() > 0 {
-        let fd: i32 = try { ctx_scratch_in(dir)? } catch { std.os.Errno { .. } => -1 }
-        if fd >= 0 { return fd }
-    }
-    ctx_scratch_in(b"/tmp")?
-}
-
+/// A new file that has no name and that nobody else can open.
 priv fn ctx_scratch_in(dir: [u8]) -> i32 needs { Sys, std.os.Libc } fails { std.os.Errno } {
     if std.os.linux() {
         // O_TMPFILE: a file that never gets a name. Not every file system has it.
@@ -653,10 +571,6 @@ pub fn known_locale(names: [str; 3]) -> Option<bool> needs { Sys, std.os.Libc } 
 
 /// The same for what decides about characters.
 pub fn utf8_locale() -> Option<bool> needs { Sys, std.os.Libc } { known_locale(["LC_ALL\0", "LC_CTYPE\0", "LANG\0"]) }
-
-/// Whether texts are in the order of their bytes here. Every tool that puts texts in order, or asks whether two are the
-/// same, has to ask this first: in any other locale only the original knows the order.
-pub fn order_known() -> bool needs { Sys, std.os.Libc } { known_locale(["LC_ALL\0", "LC_COLLATE\0", "LANG\0"]) is .Some(_) }
 
 /// How many bytes the character at `at` has, or 0 if no well-formed one starts there.
 pub fn utf8_len(d: [u8], at: u64) -> u64 {

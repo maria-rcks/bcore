@@ -208,6 +208,7 @@ pub fn touch(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         let code: i32 = try {
             if stdout { Sys.sys_times_set_fd(1, times)? } else if plain && some[0] && some[1] && !link { Sys.sys_utimens(HERE, path.view_of(), 0, 0)? } else { Sys.sys_times_set(HERE, path, times, if link { NO_FOLLOW } else { 0 })? }
         } catch { std.os.Errno { code } => code }
+        if stdout && c.shut & 2 != 0 { code = 9 }
         if code == 0 || code == 9 && stdout && !make || code == ENOENT && !make { continue }
         // Why it couldn't be made says more, unless it was never to be a file: a folder, or a name with a slash behind it.
         let touched = opened != 0 && opened != EISDIR && !(opened == EINVAL && files_folder(files_look(HERE, name, 0)))
@@ -395,7 +396,6 @@ pub fn tee(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let buf = std.bytes.Bytes.with_capacity(65536)
     // The original reads this much at a time, which shows when every output fails at once.
     let max: u64 = 8192
-    c.read_in = true
     while live > 0 {
         let failed: i32 = 0
         let got: u64 = try { fill(mut buf, 0, max)? } catch {
@@ -406,7 +406,6 @@ pub fn tee(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         }
         if failed != 0 { c.complain("read error", failed) }
         if got == 0 { break }
-        c.wrote = true
         for k in 0..outs.len() {
             if outs[k] < 0 { continue }
             let code = tee_write(outs[k], buf)

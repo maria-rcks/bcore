@@ -1,0 +1,799 @@
+/// The command line of `sort`: its options, the two ways to write a key, and what `--debug` says about them.
+namespace bcore
+
+priv const SORT_HELP: str = "Usage: sort [OPTION]... [FILE]...\n       sort [OPTION]... --files0-from=FILE\nWrite the lines of each FILE, or of standard input for none or -, in order.\n\n  -b, --ignore-leading-blanks; -d, --dictionary-order  only blanks, letters and digits count\n  -f, --ignore-case; -i, --ignore-nonprinting; -r, --reverse\n  -n, --numeric-sort; -g, --general-numeric-sort  numbers such as 1e3 as well\n  -h, --human-numeric-sort  such as 2K and 1G; -M, --month-sort; -V, --version-sort\n  -R, --random-sort  shuffle, but keep keys that are alike together; --random-source=FILE\n      --sort=general-numeric|human-numeric|month|numeric|random|version\n  -k, --key=F[.C][OPTIONS][,F[.C][OPTIONS]]  compare from character C of field F on, up to the second place\n  -t, --field-separator=CHAR  between fields, instead of the change from a character to a blank\n  -c, --check[=diagnose-first]; -C, --check=quiet  only look whether the input is in order\n  -m, --merge  the inputs are in order already; -s, --stable  keep lines with the same keys as they came\n  -u, --unique  only the first of lines that are alike; -z, --zero-terminated  lines end with a NUL\n  -o, --output=FILE; -S, --buffer-size=SIZE; -T, --temporary-directory=FOLDER\n      --batch-size=N  merge at most N inputs at once; --compress-program=PROGRAM  for temporary files\n      --files0-from=FILE  take names from FILE, each with a NUL behind it\n      --parallel=N; --debug  underline what gets compared\n"
+
+/// What the options ask for besides the order.
+priv struct SortWork {
+    output: Option<std.bytes.Bytes> = .None
+    /// Where temporary files go, by turns.
+    folders: Vec<std.bytes.Bytes> = []
+    program: Option<std.bytes.Bytes> = .None
+    random: Option<std.bytes.Bytes> = .None
+    list: Option<std.bytes.Bytes> = .None
+    /// The most memory to use, and the most inputs to merge at once.
+    room: Option<u64> = .None
+    batch: u64 = 16
+    /// Letters given for all keys, and the keys written the old way: from which field, and up to which.
+    all: SortKey = SortKey {}
+    old: Vec<(u64, u64)> = []
+    names: Vec<std.bytes.Bytes> = []
+}
+
+/// The options with letters. `y` has done nothing for decades.
+priv const SORT_SHORTS: str = "bcCdfghik:mMno:rRsS:t:T:uVy:z"
+/// In front of a key written the old way. No other key can start with it.
+priv const SORT_OLD: u8 = 1
+
+priv fn sort_longs() -> [Long; 28] {
+    [
+        Long { name: "ignore-leading-blanks", takes: .Nothing, id: 'b' },
+        Long { name: "dictionary-order", takes: .Nothing, id: 'd' },
+        Long { name: "ignore-case", takes: .Nothing, id: 'f' },
+        Long { name: "general-numeric-sort", takes: .Nothing, id: 'g' },
+        Long { name: "human-numeric-sort", takes: .Nothing, id: 'h' },
+        Long { name: "ignore-nonprinting", takes: .Nothing, id: 'i' },
+        Long { name: "month-sort", takes: .Nothing, id: 'M' },
+        Long { name: "numeric-sort", takes: .Nothing, id: 'n' },
+        Long { name: "random-sort", takes: .Nothing, id: 'R' },
+        Long { name: "random-source", takes: .Value, id: 2 },
+        Long { name: "reverse", takes: .Nothing, id: 'r' },
+        Long { name: "sort", takes: .Value, id: 3 },
+        Long { name: "version-sort", takes: .Nothing, id: 'V' },
+        Long { name: "batch-size", takes: .Value, id: 4 },
+        Long { name: "buffer-size", takes: .Value, id: 'S' },
+        Long { name: "check", takes: .Maybe, id: 5 },
+        Long { name: "compress-program", takes: .Value, id: 6 },
+        Long { name: "debug", takes: .Nothing, id: 7 },
+        Long { name: "files0-from", takes: .Value, id: 8 },
+        Long { name: "key", takes: .Value, id: 'k' },
+        Long { name: "merge", takes: .Nothing, id: 'm' },
+        Long { name: "output", takes: .Value, id: 'o' },
+        Long { name: "stable", takes: .Nothing, id: 's' },
+        Long { name: "field-separator", takes: .Value, id: 't' },
+        Long { name: "temporary-directory", takes: .Value, id: 'T' },
+        Long { name: "unique", takes: .Nothing, id: 'u' },
+        Long { name: "zero-terminated", takes: .Nothing, id: 'z' },
+        Long { name: "parallel", takes: .Value, id: 9 },
+    ]
+}
+
+/// A mistake that is told without the hint where to look. Always false: there is nothing to sort.
+priv fn sort_wrong(mut c: Ctx, text: [u8]) -> bool needs { Sys, std.os.Libc } {
+    c.complain(text, 0)
+    c.status = 2
+    false
+}
+
+/// Reads the options. `false` if something was wrong with them or they asked for help, which has been told.
+priv fn sort_plan(mut c: Ctx, mut p: SortPlan, mut w: SortWork) -> bool needs { Sys, std.os.Libc } {
+    let longs = sort_longs()
+    sort_old_keys(mut c, longs)
+    let args = demand_part(c, 1, SORT_SHORTS, longs)
+    let loud = false
+    for h in args.hits {
+        let value: std.bytes.Bytes = if h.value is .Some(v) { v.clone() } else { std.bytes.Bytes.new() }
+        let v: [u8] = value.view_of()
+        match h.id {
+            's' => p.stable = true
+            'u' => p.unique = true
+            'z' => p.eol = 0
+            'm' => p.merge = true
+            'y' => {}
+            'c' | 'C' | 5 => {
+                let quiet = h.id == 'C'
+                if h.id == 5 && h.value is .Some(_) {
+                    let .Some(k) = choice(mut c, v, ["quiet|silent", "diagnose-first"], "--check", 1) else { return false }
+                    quiet = k == 0
+                }
+                if quiet && loud || !quiet && p.quiet { return sort_wrong(mut c, b"options '-cC' are incompatible") }
+                if quiet { p.quiet = true } else { loud = true }
+            }
+            3 => {
+                let .Some(k) = choice(mut c, v, ["general-numeric", "human-numeric", "month", "numeric", "random", "version"], "--sort", 1) else { return false }
+                let _ = sort_letter(mut w.all, "ghMnRV".byte(k))
+            }
+            2 => {
+                if w.random is .Some(old) && !std.bytes.eq(old, v) { return sort_wrong(mut c, b"multiple random sources specified") }
+                w.random = .Some(value.clone())
+            }
+            4 => if !sort_batch(mut c, v, mut w) { return false }
+            6 => {
+                if w.program is .Some(old) && !std.bytes.eq(old, v) { return sort_wrong(mut c, b"multiple compress programs specified") }
+                w.program = .Some(value.clone())
+            }
+            7 => p.debug = true
+            8 => w.list = .Some(value.clone())
+            9 => {
+                let .Some(n) = sort_amount(mut c, v, "--parallel", false) else { return false }
+                if n == 0 { return sort_wrong(mut c, b"number in parallel must be nonzero") }
+            }
+            'o' => {
+                if w.output is .Some(old) && !std.bytes.eq(old, v) { return sort_wrong(mut c, b"multiple output files specified") }
+                w.output = .Some(value.clone())
+            }
+            'S' => {
+                let .Some(n) = sort_amount(mut c, v, "-S", true) else { return false }
+                // Of several the largest counts.
+                if !(w.room is .Some(had) && had > n) { w.room = .Some(n) }
+            }
+            'T' => w.folders.push(value.clone())
+            't' => {
+                if v.len() == 0 { return sort_wrong(mut c, b"empty tab") }
+                let sep: u8 = if v.len() == 1 { v[0] } else if std.bytes.eq(v, b"\\0") { 0 } else {
+                    let m = own(b"multi-character tab ")
+                    m.push_bytes(said(v))
+                    return sort_wrong(mut c, m)
+                }
+                if p.sep is .Some(old) && old != sep { return sort_wrong(mut c, b"incompatible tabs") }
+                p.sep = .Some(sep)
+            }
+            'k' => {
+                let k = SortKey {}
+                if v.len() > 0 && v[0] == SORT_OLD {
+                    if !sort_old_key(mut c, v, mut k, mut w) { return false }
+                } else if !sort_key(mut c, v, mut k) { return false }
+                p.keys.push(k)
+            }
+            _ => {
+                if h.id == 'b' { w.all.from_bare = true; w.all.to_bare = true }
+                let _ = sort_letter(mut w.all, h.id)
+            }
+        }
+    }
+    if args.broken { let _ = refuse(mut c, 1, SORT_SHORTS, longs, SORT_HELP, 2); return false }
+    p.check = loud || p.quiet
+    w.names = args.rest.clone()
+    if w.list is .Some(list) && !sort_names(mut c, list, mut w) { return false }
+    sort_settle(mut c, mut p, w)
+}
+
+/// Fits the keys together with the options for all of them, and the options with each other.
+priv fn sort_settle(mut c: Ctx, mut p: SortPlan, w: SortWork) -> bool needs { Sys, std.os.Libc } {
+    let all = w.all
+    p.reverse = all.reverse
+    p.whole = p.keys.len() == 0
+    if p.whole { p.keys.push(all) }
+    for i in 0..p.keys.len() {
+        let k = p.keys[i]
+        if !k.own {
+            let mine = all
+            mine.from_field = k.from_field
+            mine.from_char = k.from_char
+            mine.to_field = k.to_field
+            mine.to_char = k.to_char
+            mine.old = k.old
+            if !p.whole { mine.from_bare = all.from_bare || k.from_bare; mine.to_bare = all.to_bare || k.to_bare }
+            k = mine
+        }
+        // Of the kinds that order numbers there can be one, and none of what changes or shuffles texts besides.
+        let kinds: u64 = 0
+        for letter in b"nghM" { if sort_has(k, letter) { kinds += 1 } }
+        if sort_has(k, 'V') || sort_has(k, 'R') || k.dictionary || k.printing { kinds += 1 }
+        if kinds > 1 {
+            let m = own(b"options '-")
+            for letter in b"dfghiMnRV" { if sort_has(k, letter) { m.push_byte(letter) } }
+            m.push_str("' are incompatible")
+            return sort_wrong(mut c, m)
+        }
+        k.kind = if sort_has(k, 'n') { .Number } else if sort_has(k, 'g') { .General } else if sort_has(k, 'h') { .Human } else if sort_has(k, 'M') { .Month } else if sort_has(k, 'R') { .Random } else if sort_has(k, 'V') { .Version } else { .Text }
+        p.keys[i] = k
+    }
+    if p.debug {
+        let other = if p.check { if p.quiet { b"-C" } else { b"-c" } } else { b"-o" }
+        if p.check || w.output is .Some(_) {
+            let m = own(b"options '")
+            m.push_bytes(other)
+            m.push_str(" --debug' are incompatible")
+            return sort_wrong(mut c, m)
+        }
+        sort_advice(mut c, p, w)
+    }
+    if p.check {
+        if w.names.len() > 1 {
+            let m = own(b"extra operand ")
+            m.push_bytes(quoted(w.names[1], true))
+            m.push_str(if p.quiet { " not allowed with -C" } else { " not allowed with -c" })
+            return sort_wrong(mut c, m)
+        }
+        if w.output is .Some(_) { return sort_wrong(mut c, if p.quiet { b"options '-Co' are incompatible" } else { b"options '-co' are incompatible" }) }
+        p.merge = false
+    }
+    let shuffled = false
+    for k in p.keys { if k.kind == .Random { shuffled = true } }
+    if shuffled && !sort_salt(mut c, mut p, w) { return false }
+    if p.whole {
+        let k = p.keys[0]
+        if k.kind == .Text && !k.fold && !k.dictionary && !k.printing && !k.from_bare { p.keys.clear() }
+    }
+    sort_changes(mut p)
+    true
+}
+
+/// Whether a letter was given for this key.
+priv fn sort_has(k: SortKey, letter: u8) -> bool {
+    match letter { 'd' => k.dictionary, 'f' => k.fold, 'i' => k.printing && !k.dictionary, 'r' => k.reverse, _ => k.kinds & sort_kind_bit(letter) != 0 }
+}
+
+priv fn sort_kind_bit(letter: u8) -> u64 {
+    match letter { 'n' => 1, 'g' => 2, 'h' => 4, 'M' => 8, 'V' => 16, 'R' => 32, _ => 0 }
+}
+
+/// Adds an ordering option. `b` depends on where it stands and is the caller's.
+priv fn sort_letter(mut k: SortKey, letter: u8) -> bool {
+    match letter {
+        'b' => {}
+        'd' => k.dictionary = true
+        'f' => k.fold = true
+        'i' => k.printing = true
+        'r' => k.reverse = true
+        _ => {
+            if sort_kind_bit(letter) == 0 { return false }
+            k.kinds = k.kinds | sort_kind_bit(letter)
+        }
+    }
+    k.own = true
+    true
+}
+
+/// The locale whose order was asked for.
+priv fn sort_rules() -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    for name in ["LC_ALL\0", "LC_COLLATE\0", "LANG\0"] { if env_get(name) is .Some(v) && v.len() > 0 { return own(v) } }
+    std.bytes.Bytes.new()
+}
+
+/// The 16 bytes that make `-R` come out in one way or another.
+priv fn sort_salt(mut c: Ctx, mut p: SortPlan, w: SortWork) -> bool needs { Sys, std.os.Libc } {
+    let salt = std.bytes.Bytes.new()
+    if w.random is .Some(name) {
+        let fd: i32 = 0
+        if !std.bytes.eq(name, b"-") {
+            fd = try { open_read(name)? } catch { std.os.Errno { code } => { sort_failed(mut c, "open failed: ", name, code); return false } }
+        }
+        let failed: i32 = try { while salt.len() < 16 && fill_more(mut salt, fd, 16 - salt.len())? > 0 {}; 0 } catch { std.os.Errno { code } => code }
+        c.close(fd)
+        if failed != 0 || salt.len() < 16 {
+            let m = said(name)
+            m.push_str(if failed != 0 { ": read error" } else { ": end of file" })
+            c.complain(m, failed)
+            c.status = 2
+            return false
+        }
+    } else {
+        salt = std.bytes.Bytes.zeroed(16)
+        if Sys.sys_getrandom(mut salt.slice_mut(0, 16), 0) != 16 { return sort_wrong(mut c, b"cannot get random bytes") }
+    }
+    let ended = std.bytes.starts_with(sort_rules(), b"C.")
+    for i in 0..p.keys.len() {
+        let k = p.keys[i]
+        k.ended = ended
+        for j in 0..8 {
+            k.salt = k.salt << 8 | salt.view_of()[j].to_u64()
+            k.salt2 = k.salt2 << 8 | salt.view_of()[8 + j].to_u64()
+        }
+        p.keys[i] = k
+    }
+    true
+}
+
+// Keys.
+
+/// `F[.C][OPTS][,F[.C][OPTS]]`.
+priv fn sort_key(mut c: Ctx, v: [u8], mut k: SortKey) -> bool needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    let .Some(field) = sort_key_count(mut c, v, mut at, "invalid number at field start") else { return false }
+    if field == 0 { return sort_key_wrong(mut c, v, "field number is zero") }
+    k.from_field = field - 1
+    if at < v.len() && v[at] == '.' {
+        at += 1
+        let .Some(char) = sort_key_count(mut c, v, mut at, "invalid number after '.'") else { return false }
+        if char == 0 { return sort_key_wrong(mut c, v, "character offset is zero") }
+        k.from_char = char - 1
+    }
+    while at < v.len() && (v[at] == 'b' || sort_letter(mut k, v[at])) {
+        if v[at] == 'b' { k.from_bare = true; k.own = true }
+        at += 1
+    }
+    if at == v.len() { return true }
+    if v[at] != ',' { return sort_key_wrong(mut c, v, "stray character in field spec") }
+    at += 1
+    let .Some(last) = sort_key_count(mut c, v, mut at, "invalid number after ','") else { return false }
+    if last == 0 { return sort_key_wrong(mut c, v, "field number is zero") }
+    k.to_field = last
+    if at < v.len() && v[at] == '.' {
+        at += 1
+        let .Some(char) = sort_key_count(mut c, v, mut at, "invalid number after '.'") else { return false }
+        k.to_char = char
+    }
+    while at < v.len() && (v[at] == 'b' || sort_letter(mut k, v[at])) {
+        if v[at] == 'b' { k.to_bare = true; k.own = true }
+        at += 1
+    }
+    at == v.len() || sort_key_wrong(mut c, v, "stray character in field spec")
+}
+
+priv fn sort_key_wrong(mut c: Ctx, v: [u8], what: str) -> bool needs { Sys, std.os.Libc } {
+    let m = own(what)
+    m.push_str(": invalid field specification ")
+    m.push_bytes(said(v))
+    sort_wrong(mut c, m)
+}
+
+priv fn sort_key_count(mut c: Ctx, v: [u8], mut at: u64, what: str) -> Option<u64> needs { Sys, std.os.Libc } {
+    if sort_count(v, mut at) is .Some(n) { return .Some(n) }
+    let m = own(what)
+    m.push_str(": invalid count at start of ")
+    m.push_bytes(said(v[at..]))
+    let _ = sort_wrong(mut c, m)
+    .None
+}
+
+/// A number at `at`, the largest for one that is larger still. `at` stays where it was if there is none.
+priv fn sort_count(v: [u8], mut at: u64) -> Option<u64> {
+    let i = at
+    while i < v.len() && std.bytes.is_space(v[i]) { i += 1 }
+    if i < v.len() && v[i] == '+' { i += 1 }
+    let start = i
+    let n: u64 = 0
+    while i < v.len() && sort_digit(v[i]) {
+        let digit = (v[i] - '0').to_u64()
+        n = if n > (std.u64.MAX - digit) / 10 { std.u64.MAX } else { n * 10 + digit }
+        i += 1
+    }
+    if i == start { return .None }
+    at = i
+    .Some(n)
+}
+
+/// Where a place written the old way ends that starts at `at`: `F[.C][OPTS]`, both numbers counted from 0. `None` if it isn't one.
+priv fn sort_old_place(v: [u8], from: u64, mut field: u64, mut char: u64) -> Option<u64> {
+    let at = from
+    if at >= v.len() || !sort_digit(v[at]) { return .None }
+    field = sort_count(v, mut at) ?? 0
+    if at < v.len() && v[at] == '.' {
+        at += 1
+        if at >= v.len() || !sort_digit(v[at]) { return .None }
+        char = sort_count(v, mut at) ?? 0
+    }
+    .Some(at)
+}
+
+/// Rewrites `+1 -2`, the old way to say `-k 2,2`, as an option of its own, so that it is read in its place.
+priv fn sort_old_keys(mut c: Ctx, longs: [Long]) needs { Sys, std.os.Libc } {
+    let posix = env_get("POSIXLY_CORRECT\0") is .Some(_)
+    if posix { sort_late_output(mut c, longs) }
+    let any = false
+    for i in 1..c.words.len() { if c.words[i].len() > 1 && c.words[i].byte(0) == '+' { any = true } }
+    if !any { return }
+    let version: u64 = 200809
+    if env_get("_POSIX2_VERSION\0") is .Some(v) && count_of(v) is .Some(n) { version = n }
+    let i: u64 = 1
+    let operands: u64 = 0
+    while i < c.words.len() {
+        let word = c.words[i].clone()
+        let v: [u8] = word.view_of()
+        i += 1
+        if std.bytes.eq(v, b"--") { return }
+        if v.len() > 1 && v[0] == '-' {
+            // The value of an option is no key.
+            if v[1] == '-' {
+                let eq = std.bytes.find_byte(v, 2, v.len(), '=')
+                if eq == v.len() && opts_long(v[2..eq], longs) is .Some(k) && longs[k].takes == .Value { i += 1 }
+                continue
+            }
+            for j in 1..v.len() {
+                let .Some(takes) = opts_short(SORT_SHORTS, v[j]) else { break }
+                if takes == .Value { if j + 1 == v.len() { i += 1 }; break }
+            }
+            continue
+        }
+        let field: u64 = 0
+        let char: u64 = 0
+        let key = SortKey {}
+        let ends = false
+        if v.len() > 1 && v[0] == '+' && !(posix && operands > 0) {
+            let more = i < c.words.len() && c.words[i].len() > 1 && c.words[i].byte(0) == '-' && sort_digit(c.words[i].byte(1))
+            if version != 200112 || more {
+                if sort_old_place(v, 1, mut field, mut char) is .Some(end) {
+                    let at = end
+                    while at < v.len() && (v[at] == 'b' || sort_letter(mut key, v[at])) { at += 1 }
+                    if at == v.len() {
+                        let k = own(b"-k")
+                        k.push_byte(SORT_OLD)
+                        k.push_bytes(v)
+                        if more {
+                            k.push_byte(SORT_OLD)
+                            k.push_bytes(c.words[i])
+                            let rest: Vec<std.bytes.Bytes> = []
+                            for j in 0..c.words.len() { if j != i { rest.push(c.words[j].clone()) } }
+                            c.words = move rest
+                        }
+                        c.words[i - 1] = move k
+                        ends = true
+                    }
+                }
+            }
+        }
+        if !ends { operands += 1; if posix { return } }
+    }
+}
+
+/// Where options end at the first operand, `-o` still counts behind it, as POSIX wants. It is moved to the front.
+priv fn sort_late_output(mut c: Ctx, longs: [Long]) needs { Sys, std.os.Libc } {
+    let i: u64 = 1
+    while i < c.words.len() && c.words[i].len() > 1 && (c.words[i].byte(0) == '-' || c.words[i].byte(0) == '+') {
+        let v: [u8] = c.words[i].view_of()
+        i += 1
+        if v[0] == '+' { continue }
+        if v[1] == '-' {
+            if v.len() == 2 { return }
+            let eq = std.bytes.find_byte(v, 2, v.len(), '=')
+            if opts_long(v[2..eq], longs) is .Some(k) {
+                if longs[k].id == 5 { return }
+                if eq == v.len() && longs[k].takes == .Value { i += 1 }
+            }
+            continue
+        }
+        for j in 1..v.len() {
+            if v[j] == 'c' || v[j] == 'C' { return }
+            let .Some(takes) = opts_short(SORT_SHORTS, v[j]) else { return }
+            if takes == .Value { if j + 1 == v.len() { i += 1 }; break }
+        }
+    }
+    let front: Vec<std.bytes.Bytes> = []
+    let back: Vec<std.bytes.Bytes> = []
+    for j in 0..c.words.len() { if j < i { front.push(c.words[j].clone()) } }
+    while i < c.words.len() {
+        let v = c.words[i].clone()
+        i += 1
+        if v.len() < 2 || v.byte(0) != '-' || v.byte(1) != 'o' || v.len() == 2 && i == c.words.len() { back.push(move v); continue }
+        let bare = v.len() == 2
+        front.push(move v)
+        if bare { front.push(c.words[i].clone()); i += 1 }
+    }
+    if front.len() + back.len() == c.words.len() { for v in back { front.push(own(v)) }; c.words = move front }
+}
+
+/// Reads what `sort_old_keys` made.
+priv fn sort_old_key(mut c: Ctx, v: [u8], mut k: SortKey, mut w: SortWork) -> bool needs { Sys, std.os.Libc } {
+    let split = std.bytes.find_byte(v, 1, v.len(), SORT_OLD)
+    let first = v[1..split]
+    let at = sort_old_place(first, 1, mut k.from_field, mut k.from_char) ?? first.len()
+    while at < first.len() {
+        if first[at] == 'b' { k.from_bare = true; k.own = true } else { let _ = sort_letter(mut k, first[at]) }
+        at += 1
+    }
+    if split < v.len() {
+        let last = v[split + 1..]
+        let field: u64 = 0
+        let end = sort_old_place(last, 1, mut field, mut k.to_char)
+        let from: u64 = 1
+        if end is .None {
+            // Only the number behind the point can be missing.
+            let _ = sort_count(last, mut from)
+            from += 1
+            return sort_key_count(mut c, last, mut from, "invalid number after '.'") is .Some(_)
+        }
+        at = end ?? last.len()
+        while at < last.len() && (last[at] == 'b' || sort_letter(mut k, last[at])) {
+            if last[at] == 'b' { k.to_bare = true; k.own = true }
+            at += 1
+        }
+        if at < last.len() { return sort_key_wrong(mut c, last, "stray character in field spec") }
+        k.to_field = if k.to_char == 0 || field == std.u64.MAX { field } else { field + 1 }
+        // `-0` means the same as `-1`.
+        if k.to_field == 0 { k.to_field = 1 }
+    }
+    k.old = true
+    w.old.push((k.from_field, if split < v.len() { k.to_field } else { std.u64.MAX }))
+    true
+}
+
+// Numbers.
+
+/// Some messages have a word just as it is, between two `'`.
+priv fn sort_plain_quoted(mut m: std.bytes.Bytes, v: [u8]) { m.push_byte('\''); m.push_bytes(v); m.push_byte('\'') }
+
+/// The value of an option that counts something. With `units` it is a size, in units of 1024 bytes where none is given.
+priv fn sort_amount(mut c: Ctx, v: [u8], option: str, units: bool) -> Option<u64> needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    let m = std.bytes.Bytes.new()
+    let n = sort_count(v, mut at) ?? 0
+    if at == 0 {
+        m.push_str("invalid ")
+        m.push_str(option)
+        m.push_str(" argument ")
+        sort_plain_quoted(mut m, v)
+        let _ = sort_wrong(mut c, m)
+        return .None
+    }
+    let rest = v[at..]
+    let huge = n == std.u64.MAX
+    let good = rest.len() == 0
+    if units && rest.len() == 1 && rest[0] == '%' {
+        // Of the memory there is.
+        let text = std.bytes.Bytes.zeroed(4096)
+        let got = sort_left_read(b"/proc/meminfo\0", mut text, 4096)
+        let all = sort_left_field(text.view_range(0, got), b"MemTotal:")
+        if all > 1 << 40 { all = 1 << 40 }
+        return .Some(if n > 1 << 20 { std.u64.MAX } else { all * 1024 / 100 * n })
+    }
+    if units && !huge {
+        let power: u64 = 1
+        if rest.len() == 1 {
+            good = true
+            match rest[0] {
+                'b' => power = 0
+                'k' | 'K' => {}
+                'm' | 'M' => power = 2
+                'g' | 'G' => power = 3
+                't' | 'T' => power = 4
+                'P' => power = 5
+                'E' => power = 6
+                'Z' => power = 7
+                'Y' => power = 8
+                'R' => power = 9
+                'Q' => power = 10
+                _ => good = false
+            }
+        }
+        if good { for _k in 0..power { if n > std.u64.MAX / 1024 { huge = true } else { n *= 1024 } } }
+    }
+    if good && !huge { return .Some(n) }
+    if good && !units && std.bytes.eq(option, b"--parallel") { return .Some(n) }
+    if !good {
+        m.push_str("invalid suffix in ")
+        m.push_str(option)
+        m.push_str(" argument ")
+        sort_plain_quoted(mut m, v)
+    } else {
+        m.push_str(option)
+        m.push_str(" argument ")
+        sort_plain_quoted(mut m, v)
+        m.push_str(" too large")
+    }
+    let _ = sort_wrong(mut c, m)
+    .None
+}
+
+/// `--batch-size`.
+priv fn sort_batch(mut c: Ctx, v: [u8], mut w: SortWork) -> bool needs { Sys, std.os.Libc } {
+    let most = sort_files_most()
+    let text = own(b"maximum --batch-size argument with current rlimit is ")
+    text.push_u64(most)
+    let start: u64 = 0
+    let size = sort_count(v, mut start) ?? 0
+    if size == std.u64.MAX && start == v.len() || size < std.u64.MAX && start == v.len() && size > most {
+        let m = own(b"--batch-size argument ")
+        m.push_bytes(said(v))
+        m.push_str(" too large")
+        let _ = sort_wrong(mut c, m)
+        return sort_wrong(mut c, text)
+    }
+    let .Some(n) = sort_amount(mut c, v, "--batch-size", false) else { return false }
+    if n < 2 {
+        let m = own(b"invalid --batch-size argument ")
+        m.push_bytes(said(v))
+        let _ = sort_wrong(mut c, m)
+        let least = own(b"minimum --batch-size argument is ")
+        least.push_bytes(said(b"2"))
+        return sort_wrong(mut c, least)
+    }
+    w.batch = n
+    true
+}
+
+/// How many files this process may have open besides its standard streams.
+priv fn sort_files_most() -> u64 needs { Sys, std.os.Libc } {
+    // RLIMIT_NOFILE
+    let limits: [u64; 2] = [0, 0]
+    if Sys.sys_getrlimit(97, 7, mut limits) != 0 || limits[0] < 5 { return 2 }
+    limits[0] - 3
+}
+
+/// The names in the file of `--files0-from`.
+priv fn sort_names(mut c: Ctx, list: [u8], mut w: SortWork) -> bool needs { Sys, std.os.Libc } {
+    if w.names.len() > 0 {
+        let m = own(b"extra operand ")
+        m.push_bytes(quoted(w.names[0], true))
+        m.push_str("\nfile operands cannot be combined with --files0-from")
+        let _ = usage(mut c, m, 2)
+        return false
+    }
+    let fd: i32 = 0
+    if !std.bytes.eq(list, b"-") {
+        fd = try { open_read(list)? } catch { std.os.Errno { code } => { sort_failed(mut c, "open failed: ", list, code); return false } }
+    }
+    let all = std.bytes.Bytes.new()
+    let failed: i32 = try { while fill_more(mut all, fd, 65536)? > 0 {}; 0 } catch { std.os.Errno { code } => code }
+    c.close(fd)
+    if failed != 0 {
+        let m = own(b"cannot read file names from ")
+        m.push_bytes(quoted(list, true))
+        return sort_wrong(mut c, m)
+    }
+    let at: u64 = 0
+    while at < all.len() {
+        let e = std.bytes.find_byte(all, at, all.len(), 0)
+        let name = own(all.view_range(at, e))
+        if std.bytes.eq(name, b"-") { return sort_wrong(mut c, b"when reading file names from stdin, no file name of '-' allowed") }
+        w.names.push(move name)
+        if e == at {
+            let m = quoted(list, false)
+            m.push_byte(':')
+            m.push_u64(w.names.len())
+            m.push_str(": invalid zero-length file name")
+            return sort_wrong(mut c, m)
+        }
+        at = e + 1
+    }
+    if w.names.len() == 0 {
+        let m = own(b"no input from ")
+        m.push_bytes(quoted(list, true))
+        return sort_wrong(mut c, m)
+    }
+    true
+}
+
+// What `--debug` says.
+
+/// A line of advice. It doesn't count as a failure.
+priv fn sort_note(mut c: Ctx, text: [u8]) needs { Sys, std.os.Libc } { c.warn(text) }
+
+/// Everything about the options that may not be meant that way.
+priv fn sort_advice(mut c: Ctx, p: SortPlan, w: SortWork) needs { Sys, std.os.Libc } {
+    // Texts are always in the order of their bytes, and `C.UTF-8` is another name for that.
+    let rules = sort_rules()
+    if std.bytes.starts_with(rules, b"C.") {
+        let m = own(b"text ordering performed using ")
+        m.push_bytes(said(rules))
+        m.push_str(" sorting rules")
+        sort_note(mut c, m)
+    } else { sort_note(mut c, b"text ordering performed using simple byte comparison") }
+    let unused = w.all
+    let old: u64 = 0
+    let numbers = false
+    let spans = false
+    let point = false
+    for i in 0..p.keys.len() {
+        let k = p.keys[i]
+        if k.old {
+            let (from, to) = w.old[old]
+            old += 1
+            let m = own(b"+")
+            m.push_u64(from)
+            if to != std.u64.MAX { m.push_str(" -"); m.push_u64(to) }
+            let new = own(b"-k ")
+            new.push_u64(from + 1)
+            if to != std.u64.MAX { new.push_byte(','); new.push_u64(to) }
+            let t = own(b"obsolescent key ")
+            t.push_bytes(said(m))
+            t.push_str(" used; consider ")
+            t.push_bytes(said(new))
+            t.push_str(" instead")
+            sort_note(mut c, t)
+        }
+        let numeric = k.kind == .Number || k.kind == .General || k.kind == .Human
+        let nothing = !p.whole && k.to_field > 0 && (k.from_field >= k.to_field)
+        let number = own(b"key ")
+        number.push_u64(i + 1)
+        if nothing {
+            number.push_str(" has zero width and will be ignored")
+            sort_note(mut c, number)
+        } else {
+            // Which keys the original warns about was found by trying 684 of them. Numbers skip blanks, unless characters are counted.
+            let counted = k.to_field > 0 && k.to_char > 0
+            let start = !k.from_bare && (!numeric && k.kind != .Month || k.from_char > 0)
+            if !p.whole && p.sep is .None && !(counted && k.to_field == 1) && (start || counted && !k.to_bare) {
+                let m = own(b"leading blanks are significant in key ")
+                m.push_u64(i + 1)
+                m.push_str("; consider also specifying 'b'")
+                sort_note(mut c, m)
+            }
+            if !p.whole && numeric && (k.to_field == 0 || k.to_field > k.from_field + 1) {
+                number.push_str(" is numeric and spans multiple fields")
+                sort_note(mut c, number)
+                spans = true
+            }
+        }
+        if numeric { numbers = true }
+        // What is used by at least one key isn't told.
+        if unused.kinds & k.kinds != 0 { unused.kinds = unused.kinds & ~k.kinds }
+        if k.dictionary { unused.dictionary = false }
+        if k.fold { unused.fold = false }
+        if k.printing { unused.printing = false }
+        if k.from_bare { unused.from_bare = false }
+        if k.to_bare { unused.to_bare = false }
+        if k.reverse { unused.reverse = false }
+    }
+    if spans && p.sep is .Some(s) && (s == '.' || s == '-' || s == '+') {
+        let m = own(b"field separator ")
+        let sign: [u8; 1] = [s]
+        m.push_bytes(said(sign))
+        m.push_str(if s == '.' { " is treated as a decimal point in numbers" } else if s == '-' { " is treated as a minus sign in numbers" } else { " is treated as a plus sign in numbers" })
+        sort_note(mut c, m)
+        point = s == '.'
+    }
+    if numbers && !point {
+        let m = own(b"numbers use ")
+        m.push_bytes(said(b"."))
+        m.push_str(" as a decimal point in this locale")
+        sort_note(mut c, m)
+    }
+    if p.whole { return }
+    let letters = std.bytes.Bytes.new()
+    if unused.from_bare || unused.to_bare { letters.push_byte('b') }
+    for letter in b"dfghiMnRV" { if sort_has(unused, letter) { letters.push_byte(letter) } }
+    let last = unused.reverse
+    if last && (p.stable || p.unique) { letters.push_byte('r'); last = false }
+    if letters.len() > 0 {
+        let m = own(if letters.len() > 1 { "options '-" } else { "option '-" })
+        m.push_bytes(letters)
+        m.push_str(if letters.len() > 1 { "' are ignored" } else { "' is ignored" })
+        sort_note(mut c, m)
+    }
+    if last { sort_note(mut c, b"option '-r' only applies to last-resort comparison") }
+}
+
+/// Prints a line and, below it, what each key compares of it.
+priv fn sort_underline(mut c: Ctx, p: SortPlan, line: [u8]) needs { Sys, std.os.Libc } {
+    let shown = std.bytes.Bytes.with_capacity(line.len())
+    for b in line { shown.push_byte(if b == '\t' { '>' } else { b }) }
+    c.put(shown)
+    c.put(b"\n")
+    let all: [u8] = shown.view_of()
+    for k in p.keys {
+        let (from, to) = sort_span(line, 0, line.len(), k, p.sep)
+        let numeric = k.kind == .Number || k.kind == .Human || k.kind == .General || k.kind == .Month
+        if numeric {
+            while from < to && sort_blank(line[from]) { from += 1 }
+            let key = line[from..to]
+            to = from
+            if k.kind == .Month { if sort_month(key) > 0 { to = from + 3 } }
+            else if k.kind == .General { let pair: [u64; 3] = [0, 0, 0]; Sys.sys_number_order(key, mut pair); to = from + pair[2] }
+            else {
+                let i: u64 = 0
+                if i < key.len() && key[i] == '-' { i += 1 }
+                let digits = false
+                while i < key.len() && sort_digit(key[i]) { i += 1; digits = true }
+                if i < key.len() && key[i] == '.' {
+                    i += 1
+                    while i < key.len() && sort_digit(key[i]) { i += 1; digits = true }
+                }
+                if digits {
+                    if k.kind == .Human && i < key.len() && sort_unit(key[i], k.fold) > 0 { i += 1 }
+                    to = from + i
+                }
+            }
+        }
+        sort_mark(mut c, all, from, to)
+    }
+    if p.keys.len() == 0 || !(p.stable || p.unique) { sort_mark(mut c, all, 0, line.len()) }
+}
+
+priv fn sort_mark(mut c: Ctx, line: [u8], from: u64, to: u64) needs { Sys, std.os.Libc } {
+    let wide = utf8_locale() ?? false
+    let gap = sort_cells(line[..from], wide)
+    let size = sort_cells(line[from..to], wide)
+    let m = std.bytes.Bytes.with_capacity(gap + size + 32)
+    for _k in 0..gap { m.push_byte(' ') }
+    for _k in 0..size { m.push_byte('_') }
+    m.push_str(if size == 0 { "^ no match for key\n" } else { "\n" })
+    c.put(m)
+}
+
+/// How many columns a text takes.
+priv fn sort_cells(d: [u8], wide: bool) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        // A byte that is no character takes one, a sign that can't be seen none.
+        let size: u64 = if d[i] < 128 { 1 } else if wide { utf8_len(d, i) } else { 0 }
+        let place: u64 = 0
+        let most: u64 = 0
+        if size == 0 { place = 1; size = 1 } else if d[i] >= 32 { wc_cells(d[i..i + size], wide, mut place, mut most) }
+        n += place
+        i += size
+    }
+    n
+}

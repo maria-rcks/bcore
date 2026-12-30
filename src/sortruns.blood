@@ -1,0 +1,349 @@
+/// `sort` beyond what memory holds, and `sort -m`. Pieces of the input are put in order one by one and wait in temporary files, which
+/// are then merged. So are inputs that are in order already.
+///
+/// A temporary file loses its name as soon as it is there, or never gets one: whatever ends `sort`, nothing stays behind.
+namespace bcore
+
+/// Lines that are in order: a named input that isn't open yet, or a temporary file. `level` says how often its lines have been merged.
+priv struct SortRun { name: std.bytes.Bytes = std.bytes.Bytes.new(), fd: i32 = -1, level: u64 = 0 }
+
+/// Where lines go: to standard output, or to a temporary file, maybe through a program that makes them smaller.
+priv struct SortSink { fd: i32 = -1, file: i32 = -1, pid: i32 = 0, buf: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// An input that is being merged.
+priv struct SortSource { r: Reader, name: std.bytes.Bytes, pid: i32 = 0, line: Line = Line { from: 0, to: 0, closed: false }, head: SortHead = SortHead {} }
+
+/// Ends the program, for nothing can come of it any more.
+priv fn sort_die(mut c: Ctx, text: [u8], code: i32) needs { Sys, std.os.Libc } {
+    c.complain(text, code)
+    Sys.sys_exit(2)
+}
+
+/// A temporary file. Each folder gets one in turn.
+priv fn sort_temporary(mut c: Ctx, w: SortWork, turn: u64) -> i32 needs { Sys, std.os.Libc } {
+    let folder: std.bytes.Bytes = if w.folders.len() > 0 { w.folders[turn % w.folders.len()].clone() } else { env_get("TMPDIR\0") ?? own(b"/tmp") }
+    if folder.len() == 0 { folder = own(b"/tmp") }
+    let code: i32 = 0
+    let fd: i32 = try { ctx_scratch_in(folder)? } catch { std.os.Errno { code: why } => { code = why; -1 } }
+    if fd < 0 {
+        let m = own(b"cannot create temporary file in ")
+        m.push_bytes(quoted(folder, true))
+        sort_die(mut c, m, code)
+    }
+    fd
+}
+
+/// Starts the program of `--compress-program` between `from` and `to`, with `-d` to undo what it did.
+priv fn sort_program(mut c: Ctx, w: SortWork, back: bool, from: i32, to: i32, other: i32) -> i32 needs { Sys, std.os.Libc } {
+    let .Some(name) = w.program else { return 0 }
+    let pid: i32 = try { Sys.sys_fork()? } catch { std.os.Errno { code } => { sort_die(mut c, b"couldn't create process for the compress program", code); 0 } }
+    if pid != 0 { return pid }
+    let words: Vec<std.bytes.Bytes> = [name.clone()]
+    if back { words.push(own(b"-d")) }
+    let code: i32 = try {
+        let _ = Sys.sys_close(other)
+        let _ = Sys.sys_dup2(from, 0)?
+        let _ = Sys.sys_dup2(to, 1)?
+        launch_become(name, words, 0, .None, env_get("PATH\0"))
+    } catch { std.os.Errno { code } => code }
+    let m = own(b"couldn't execute compress program: errno ")
+    m.push_u64(code.to_u64())
+    m.push_byte('\n')
+    let _ = try write_all(2, m)
+    Sys.sys_exit(2)
+    0
+}
+
+/// Waits for such a program, and ends `sort` if it failed.
+priv fn sort_program_end(mut c: Ctx, w: SortWork, pid: i32) needs { Sys, std.os.Libc } {
+    if pid == 0 { return }
+    let status: i32 = 0
+    loop {
+        let code: i32 = try { let _ = Sys.sys_waitpid_try(pid, mut status, 0)?; 0 } catch { std.os.Errno { code } => code }
+        if code == std.os.EINTR { continue() }
+        break
+    }
+    if status == 0 { return }
+    let m = quoted(w.program ?? std.bytes.Bytes.new(), true)
+    m.push_str(" [-d] terminated abnormally")
+    sort_die(mut c, m, 0)
+}
+
+priv fn sort_pipe(mut c: Ctx) -> (i32, i32) needs { Sys, std.os.Libc } {
+    let ends: [i32; 2] = [0, 0]
+    let code: i32 = try { let _ = Sys.sys_pipe(mut ends, O_CLOEXEC)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 { sort_die(mut c, b"couldn't create a pipe for the compress program", code) }
+    (ends[0], ends[1])
+}
+
+priv fn SortSink.new(mut c: Ctx, w: SortWork, turn: u64) -> SortSink needs { Sys, std.os.Libc } {
+    let file = sort_temporary(mut c, w, turn)
+    if w.program is .None { return SortSink { fd: file, file } }
+    let (from, to) = sort_pipe(mut c)
+    let pid = sort_program(mut c, w, false, from, file, to)
+    let _ = Sys.sys_close(from)
+    SortSink { fd: to, file, pid }
+}
+
+/// Adds a part of a line, or a whole one with its end.
+@inline
+priv fn sort_put(mut s: SortSink, mut c: Ctx, data: [u8]) needs { Sys, std.os.Libc } {
+    if s.fd < 0 { c.put(data); return }
+    s.buf.push_bytes(data)
+    if s.buf.len() >= OUT_FULL { s.flush(mut c) }
+}
+
+priv fn SortSink.flush(mut s: SortSink, mut c: Ctx) needs { Sys, std.os.Libc } {
+    let code: i32 = try { write_all(s.fd, s.buf)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 { sort_die(mut c, b"write failed: temporary file", code) }
+    s.buf.clear()
+}
+
+/// The file, ready to be read from its start.
+priv fn SortSink.done(mut s: SortSink, mut c: Ctx, w: SortWork) -> i32 needs { Sys, std.os.Libc } {
+    s.flush(mut c)
+    if s.pid != 0 {
+        let _ = Sys.sys_close(s.fd)
+        sort_program_end(mut c, w, s.pid)
+    }
+    if seek(s.file, 0, std.os.SEEK_SET) is .None { sort_die(mut c, b"cannot go back in a temporary file", 0) }
+    s.file
+}
+
+/// Adds lines in order that came after all the others. Where as many have piled up as can be merged at once, they become one.
+priv fn sort_pile(mut c: Ctx, p: SortPlan, w: SortWork, mut runs: Vec<SortRun>, move run: SortRun) needs { Sys, std.os.Libc } {
+    runs.push(move run)
+    loop {
+        let level = runs[runs.len() - 1].level
+        let from = runs.len()
+        while from > 0 && runs[from - 1].level == level { from -= 1 }
+        if runs.len() - from < w.batch { return }
+        sort_fold(mut c, p, w, mut runs, from, level + 1)
+        continue()
+    }
+}
+
+/// Makes one of all the runs from `from` on.
+priv fn sort_fold(mut c: Ctx, p: SortPlan, w: SortWork, mut runs: Vec<SortRun>, from: u64, level: u64) needs { Sys, std.os.Libc } {
+    let part: Vec<SortRun> = []
+    while runs.len() > from { if runs.try_pop() is .Some(r) { part.push(move r) } }
+    part.reverse()
+    let s = SortSink.new(mut c, w, from)
+    sort_join(mut c, p, w, part, mut s)
+    runs.push(SortRun { fd: s.done(mut c, w), level })
+}
+
+/// Merges all of them into the output.
+priv fn sort_finish(mut c: Ctx, p: SortPlan, w: SortWork, mut runs: Vec<SortRun>, output: i32) needs { Sys, std.os.Libc } {
+    // The last ones are the smallest.
+    while runs.len() > w.batch {
+        let extra = runs.len() - w.batch + 1
+        let n = if extra < w.batch { extra } else { w.batch }
+        let from = runs.len() - n
+        sort_fold(mut c, p, w, mut runs, from, 0)
+    }
+    sort_output(mut c, output)
+    let part: Vec<SortRun> = []
+    std.mem.swap(mut part, mut runs)
+    let s = SortSink {}
+    sort_join(mut c, p, w, part, mut s)
+}
+
+/// Always the smallest of the lines that come next, the earlier input's if they are alike. Inputs that aren't in order come out as
+/// the original leaves them, too.
+priv fn sort_join(mut c: Ctx, p: SortPlan, w: SortWork, runs: Vec<SortRun>, mut to: SortSink) needs { Sys, std.os.Libc } {
+    let all: Vec<SortSource> = []
+    for run in runs {
+        let fd = run.fd
+        let pid: i32 = 0
+        if fd < 0 && !std.bytes.eq(run.name, b"-") {
+            fd = try { open_read(run.name)? } catch { std.os.Errno { code } => { let m = own(b"open failed: "); m.push_bytes(quoted(run.name, false)); sort_die(mut c, m, code); -1 } }
+        } else if fd < 0 { fd = 0 } else if w.program is .Some(_) {
+            let (from, back) = sort_pipe(mut c)
+            pid = sort_program(mut c, w, true, fd, back, from)
+            let _ = Sys.sys_close(back)
+            let _ = Sys.sys_close(fd)
+            fd = from
+        }
+        all.push(SortSource { r: Reader.new(fd), name: run.name.clone(), pid })
+    }
+    // Which inputs still have lines, the one with the smallest first.
+    let order: Vec<u64> = []
+    for i in 0..all.len() {
+        if !sort_advance(mut c, p, w, mut all[i]) { continue }
+        order.push(i)
+        let k = order.len() - 1
+        while k > 0 && sort_sources(p, all[order[k - 1]], all[i]) is .Greater { order[k] = order[k - 1]; k -= 1 }
+        order[k] = i
+    }
+    let size: u64 = 0
+    let last = std.bytes.Bytes.new()
+    let last_head = SortHead {}
+    let any = false
+    let eol: [u8; 1] = [p.eol]
+    while order.len() > 0 {
+        let k = order[0]
+        let again = false
+        if p.unique {
+            let line = all[k].line
+            again = any && sort_heads(last, Line { from: 0, to: last.len(), closed: true }, last_head, all[k].r.buf.view_of(), line, all[k].head, p) is .Equal
+            if !again {
+                last.clear()
+                last.push_bytes(all[k].r.buf.view_range(line.from, line.to))
+                std.mem.swap(mut last_head, mut all[k].head)
+                any = true
+            }
+        }
+        if !again {
+            let line = all[k].line
+            size = line.to + 1 - line.from
+            if p.debug && to.fd < 0 { sort_underline(mut c, p, all[k].r.buf.view_range(line.from, line.to)) }
+            else if line.closed { sort_put(mut to, mut c, all[k].r.buf.view_range(line.from, line.to + 1)) } else {
+                sort_put(mut to, mut c, all[k].r.buf.view_range(line.from, line.to))
+                sort_put(mut to, mut c, eol)
+            }
+        }
+        let more = sort_advance(mut c, p, w, mut all[k])
+        // Its next line usually isn't far behind the others, so the search starts in front.
+        let at: u64 = 1
+        while more && at < order.len() {
+            let o = sort_sources(p, all[order[at]], all[k])
+            if o is .Greater || o is .Equal && order[at] > k { break }
+            order[at - 1] = order[at]
+            at += 1
+        }
+        if more { order[at - 1] = k; continue }
+        while at < order.len() { order[at - 1] = order[at]; at += 1 }
+        let _ = order.try_pop()
+    }
+    if to.fd < 0 { c.ends_with(size) }
+}
+
+priv fn sort_sources(p: SortPlan, a: SortSource, b: SortSource) -> Ordering {
+    sort_heads(a.r.buf.view_of(), a.line, a.head, b.r.buf.view_of(), b.line, b.head, p)
+}
+
+/// Goes on to the next line of an input. `false` at its end, where it is closed.
+priv fn sort_advance(mut c: Ctx, p: SortPlan, w: SortWork, mut s: SortSource) -> bool needs { Sys, std.os.Libc } {
+    let code: i32 = 0
+    let next: Option<Line> = try { s.r.line(mut c, p.eol)? } catch { std.os.Errno { code: why } => { code = why; .None } }
+    if code != 0 {
+        let m = own(b"read failed: ")
+        m.push_bytes(if s.name.len() > 0 { quoted(s.name, false) } else { own(b"temporary file") })
+        sort_die(mut c, m, code)
+    }
+    if next is .Some(line) {
+        s.line = line
+        sort_head(mut s.head, s.r.buf.view_of(), line, p)
+        return true
+    }
+    c.close(s.r.fd)
+    sort_program_end(mut c, w, s.pid)
+    s.r.buf = std.bytes.Bytes.new()
+    false
+}
+
+/// Opens the file of `-o`, which keeps what it holds until everything is read. -1 for standard output, and `None` if it can't be opened.
+priv fn sort_target(mut c: Ctx, w: SortWork) -> Option<i32> needs { Sys, std.os.Libc } {
+    let .Some(name) = w.output else { return .Some(-1) }
+    let code: i32 = 0
+    let fd: i32 = try { Sys.sys_openat(std.os.AT_FDCWD, cpath(name), O_WRONLY | std.os.O_CREAT | O_CLOEXEC, 0x1b6)? } catch { std.os.Errno { code: why } => { code = why; -1 } }
+    if fd < 0 { sort_failed(mut c, "open failed: ", name, code); return .None }
+    c.out_name = quoted(name, false)
+    .Some(fd)
+}
+
+/// Makes that file the output, empty as it is from now on.
+priv fn sort_output(mut c: Ctx, fd: i32) needs { Sys, std.os.Libc } {
+    if fd < 0 { return }
+    let failed: i32 = try {
+        if file_info(fd) is .Some(i) && i.regular() { let _ = Sys.sys_ftruncate(fd, 0)? }
+        let _ = Sys.sys_dup2(fd, 1)?
+        0
+    } catch { std.os.Errno { code } => code }
+    let _ = Sys.sys_close(fd)
+    if failed != 0 { sort_die(mut c, b"cannot use the output file", failed) }
+}
+
+/// `-m`.
+priv fn sort_merge(mut c: Ctx, p: SortPlan, w: SortWork, output: i32) needs { Sys, std.os.Libc } {
+    let target = file_info(output)
+    let runs: Vec<SortRun> = []
+    let left: Vec<SortRun> = []
+    let seen = false
+    for i in 0..w.names.len() {
+        let name = w.names[i].clone()
+        let bare = std.bytes.eq(name, b"-")
+        // Standard input has given everything the first time.
+        if bare && seen { continue }
+        if bare { seen = true }
+        let same = false
+        if output >= 0 && target is .Some(t) && t.regular() {
+            let info = if bare { file_info(0) } else { path_info(name) }
+            same = info is .Some(x) && x.dev == t.dev && x.ino == t.ino
+        }
+        // An input that is the output as well has to be somewhere else before that is emptied.
+        if same { left.push(SortRun { fd: sort_copy(mut c, w, name, i) }) } else { left.push(SortRun { name: move name }) }
+    }
+    if left.len() <= w.batch {
+        sort_finish(mut c, p, w, mut left, output)
+        return
+    }
+    let part: Vec<SortRun> = []
+    let n: u64 = 0
+    for r in left {
+        part.push(SortRun { name: r.name.clone(), fd: r.fd })
+        n += 1
+        if part.len() == w.batch || n == left.len() {
+            let s = SortSink.new(mut c, w, runs.len())
+            sort_join(mut c, p, w, part, mut s)
+            part.clear()
+            sort_pile(mut c, p, w, mut runs, move SortRun { fd: s.done(mut c, w), level: 1 })
+        }
+    }
+    sort_finish(mut c, p, w, mut runs, output)
+}
+
+/// A temporary copy of an input.
+priv fn sort_copy(mut c: Ctx, w: SortWork, name: [u8], turn: u64) -> i32 needs { Sys, std.os.Libc } {
+    let fd: i32 = 0
+    if !std.bytes.eq(name, b"-") {
+        fd = try { open_read(name)? } catch { std.os.Errno { code } => { let m = own(b"open failed: "); m.push_bytes(quoted(name, false)); sort_die(mut c, m, code); -1 } }
+    }
+    let s = SortSink.new(mut c, w, turn)
+    let buf = std.bytes.Bytes.new()
+    let code: i32 = try { while fill(mut buf, fd, 65536)? > 0 { sort_put(mut s, mut c, buf) }; 0 } catch { std.os.Errno { code } => code }
+    c.close(fd)
+    if code != 0 { let m = own(b"read failed: "); m.push_bytes(quoted(name, false)); sort_die(mut c, m, code) }
+    s.done(mut c, w)
+}
+
+/// Puts the lines of `d[..end]` in order and into temporary files, a part at a time if there is little room for the records.
+priv fn sort_spill(mut c: Ctx, p: SortPlan, mut w: SortWork, mut runs: Vec<SortRun>, d: [u8], end: u64, room: u64) needs { Sys, std.os.Libc } {
+    let most = room / 48
+    if most < 1024 { most = 1024 }
+    let from: u64 = 0
+    while from < end {
+        let to = from
+        let lines: u64 = 0
+        while to < end && lines < most {
+            to = std.bytes.find_byte(d, to, end, p.eol) + 1
+            lines += 1
+        }
+        let part = d[from..to]
+        let recs = split_lines(part, p.eol, .Some(lines))
+        // Merging holds a line of every input. Where some are very long, fewer inputs are merged at once.
+        let longest: u64 = 0
+        for r in recs { if r.to.to_u64() - r.line > longest { longest = r.to.to_u64() - r.line } }
+        if longest > 1 << 20 {
+            let most = room / (longest * 2)
+            if w.batch > most { w.batch = if most < 2 { 2 } else { most } }
+        }
+        let n = recs.len()
+        if p.keys.len() == 0 { sort_text(mut recs, part, 0, n) } else { sort_level(mut recs, part, p, 0, n, 0) }
+        let s = SortSink.new(mut c, w, runs.len())
+        sort_print(mut c, p, part, recs, mut s)
+        sort_pile(mut c, p, w, mut runs, move SortRun { fd: s.done(mut c, w) })
+        from = to
+    }
+}

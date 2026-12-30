@@ -188,6 +188,12 @@ priv fn opts_refused(mut c: Ctx, skip: u64, shorts: [u8], longs: [Long], help: s
                         let _ = opts_trailing(mut c, d[k])
                         return
                     }
+                    if d[k] >= '0' && d[k] <= '9' && std.bytes.eq(c.tool, b"tail") {
+                        let wrong = own(b"option used in invalid context -- ")
+                        wrong.push_byte(d[k])
+                        c.complain(wrong, 0)
+                        return
+                    }
                     m.push_str("invalid option -- '")
                     m.push_byte(d[k])
                     m.push_byte('\'')

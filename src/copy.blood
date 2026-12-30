@@ -457,7 +457,6 @@ priv fn cp_asks(mut c: Ctx, mut j: CpJob, s: CpSpot, b: CpLook, to: [u8]) -> boo
     }
     let _ = c.try_flush()
     let _ = try write_all(2, m)
-    c.said = true
     j.answers.yes()
 }
 

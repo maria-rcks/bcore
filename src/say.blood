@@ -335,7 +335,7 @@ priv fn printf_letter(mut c: Ctx, k: u64) -> Option<u32> needs { Sys, std.os.Lib
         code = letter
         end = 1 + size
     }
-    if end < d.len() {
+    if end < d.len() && env_get("POSIXLY_CORRECT\0") is .None {
         let m = own(b"warning: ")
         m.push_bytes(d[end..])
         m.push_str(": character(s) following character constant have been ignored")

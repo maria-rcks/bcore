@@ -56,6 +56,10 @@ pub shareable extern service Sys {
     fn sys_umask(mask: u32) -> u32 = "umask";
     fn sys_mkdir(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdir";
     fn sys_utimens(dir: i32, @ptr path: [u8], times: u64, flags: i32) -> i32 fails { std.os.Errno } = "utimensat";
+    /// inotify: something to wait for, and what it should tell about.
+    @target(os: "linux") fn sys_bell_new(nr: i64, ...flags: i64) -> i64 = "syscall";
+    @target(os: "linux") fn sys_bell_watch(nr: i64, ...bell: i64, @ptr path: [u8], what: u64) -> i64 = "syscall";
+    fn sys_kill_try(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill";
     @target(os: "linux") fn sys_getrandom(mut buf: [u8], flags: u32) -> i64 = "getrandom";
     fn sys_symlink(@ptr text: [u8], @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlink";
     fn sys_linkat(a: i32, @ptr from: [u8], b: i32, @ptr to: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat";
@@ -112,8 +116,6 @@ pub shareable extern service Sys {
     fn sys_address(@ptr d: [u8], from: u64, n: u64) -> u64 = "memmove";
     fn sys_fetch(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memmove";
     fn sys_strlen(at: u64) -> u64 = "strlen";
-    /// Ours, in `start.c`: why a file must not be started as the original, or 0.
-    fn sys_barred(@ptr path: [u8]) -> i32 = "start_barred";
     /// Ours, in `memory.c`: where an entry of the environment is, or 0 after the last.
     @target(os: "linux") fn sys_start_entry(i: u64) -> u64 = "start_entry";
     /// Ours, in `memory.c`: whether a variable for a part of the locale is set.
@@ -138,6 +140,9 @@ pub shareable extern service Sys {
     @target(os: "linux") fn sys_number_short(@ptr mut out: [u8], room: u64, @ptr bytes: [u8], kind: i64) -> i64 = "number_short";
     @target(os: "linux") fn sys_number_kind(@ptr text: [u8]) -> i64 = "number_kind";
     @target(os: "linux") fn sys_number_row(@ptr mut out: [u8], room: u64, @ptr first: [u8], @ptr step: [u8], @ptr last: [u8], @ptr form: [u8], @ptr gap: [u8], wide: u64, @ptr mut told: [i64]) -> i64 = "number_row";
+    /// Ours, in `number.c`: numbers in the order of `sort -g`.
+    @target(os: "linux") fn sys_number_order(text: [u8], @ptr mut pair: [u64]) = "number_order";
+    @target(os: "linux") fn sys_pipe(@ptr mut ends: [i32], flags: i32) -> i32 fails { std.os.Errno } = "pipe2";
     @target(os: "linux") fn sys_number_nanos(@ptr text: [u8]) -> u64 = "number_nanos";
     /// Only asks what a signal does now: the first word is the handler, 0 for the default and 1 for nothing.
     @target(os: "linux") fn sys_signal_now(nr: i64, ...sig: i64, set: u64, @ptr mut old: [u64], size: i64) -> i64 fails { std.os.Errno } = "syscall";
@@ -154,10 +159,6 @@ pub shareable extern service Sys {
     /// how many there were, or all ones.
     @target(os: "linux") fn sys_many_next(least: u64, eol: i32) = "many_next";
     @target(os: "linux") fn sys_many_counted() -> u64 = "many_counted";
-    /// Ours, in `start.c`: from now on nobody else can take the call over if memory is refused, and where standard input
-    /// has to go back to if somebody does.
-    fn sys_memory_firm() = "memory_firm";
-    fn sys_memory_back(at: i64) = "memory_back";
     /// Ours, in `memory.c`: whether a block of this size can be had. If so, the next large one is it.
     fn sys_memory_there(size: u64) -> i32 = "memory_there";
     /// Ours, in `memory.c`: from now on large blocks get all of their memory at once, by several threads.

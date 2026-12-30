@@ -1,120 +1,184 @@
-/// `tail`: the last lines or bytes of each file, or everything from a line or byte on. Following a file
-/// is left to the original.
+/// `tail`: the last lines or bytes of each file, or everything from a line or byte on. Following files is in follow.blood.
 namespace bcore
 
 /// What to print of each file. `bytes` counts bytes instead of lines, `start` counts from the beginning.
 priv struct TailWant { count: u64 = 10, bytes: bool = false, start: bool = false, eol: u8 = '\n' }
 
+priv const TAIL_HELP: str = "Usage: tail [OPTION]... [FILE]...\nWrite the last 10 lines of each FILE, or of standard input for none or -.\n\n  -n, --lines=[+]N  the last N lines, or everything from line N on\n  -c, --bytes=[+]N  the same in bytes\n  -f, --follow[=descriptor|name]  go on with what is added to the files, or to whatever has their names\n      --retry  keep trying to open a file; -F  the same as --follow=name --retry\n      --pid=PID  with -f, until the process PID has ended\n  -s, --sleep-interval=N  with -f, look at least every N seconds; --max-unchanged-stats=N  without effect here\n  -q, --quiet, --silent; -v, --verbose  never or always name the files\n  -z, --zero-terminated  lines end with a NUL\n\nN can have a unit: b for 512, kB for 1000, K for 1024, and so on with M, G, T, P, E, Z, Y, R, Q.\n"
+
 pub fn tail(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let want = TailWant { count: 10 }
     let titles: Option<bool> = .None
+    let w = Follow {}
     let skip: u64 = 1
-    if tail_old(c.words, mut want) {
-        // What the original makes of a leading `+` depends on this version.
-        if want.start && env_get("_POSIX2_VERSION\0") is .Some(_) { return false }
-        skip = 2
-    }
+    let old = tail_old(mut c, mut want, mut w)
+    if old is .None { return true }
+    if old == .Some(true) { skip = 2 }
     let longs = [
         Long { name: "bytes", takes: .Value, id: 'c' }, Long { name: "lines", takes: .Value, id: 'n' },
         Long { name: "quiet", takes: .Nothing, id: 'q' }, Long { name: "silent", takes: .Nothing, id: 'q' },
         Long { name: "verbose", takes: .Nothing, id: 'v' }, Long { name: "zero-terminated", takes: .Nothing, id: 'z' },
-        Long { name: "follow", takes: .Maybe, id: 'f' }, Long { name: "retry", takes: .Nothing, id: 'f' },
-        Long { name: "pid", takes: .Value, id: 'f' }, Long { name: "sleep-interval", takes: .Value, id: 'f' },
-        Long { name: "max-unchanged-stats", takes: .Value, id: 'f' },
+        Long { name: "follow", takes: .Maybe, id: 'f' }, Long { name: "retry", takes: .Nothing, id: 1 },
+        Long { name: "pid", takes: .Value, id: 2 }, Long { name: "sleep-interval", takes: .Value, id: 's' },
+        Long { name: "max-unchanged-stats", takes: .Value, id: 3 }, Long { name: "-disable-inotify", takes: .Nothing, id: 4 },
     ]
-    let .Some(p) = parse(c.words, skip, b"c:n:qvz", longs) else { return false }
+    let shorts = b"c:fFn:qs:vz"
+    let p = demand_part(c, skip, shorts, longs)
+    let hurt = false
     for h in p.hits {
-        if h.id == 'f' { return false }
-        if h.value is .Some(v) {
-            let t: [u8] = v.view_of()
-            let sign: u8 = if t.len() > 0 { t[0] } else { 0 }
-            if sign == '+' && lines_digits(t, 1) == 1 { return false }
-            want.bytes = h.id == 'c'
-            // Once a count was from the beginning, later ones are too.
-            if sign == '+' { want.start = true }
-            let .Some(n) = count_of(if sign == '-' { t[1..] } else { t }) else { return false }
-            want.count = n
-        } else if h.id == 'z' { want.eol = 0 } else { titles = .Some(h.id == 'v') }
+        let value: std.bytes.Bytes = if h.value is .Some(v) { v.clone() } else { std.bytes.Bytes.new() }
+        let t: [u8] = value.view_of()
+        match h.id {
+            'c' | 'n' => {
+                want.bytes = h.id == 'c'
+                let sign: u8 = if t.len() > 0 { t[0] } else { 0 }
+                // Once a count was from the beginning, later ones are too.
+                if sign == '+' { want.start = true }
+                let rest = if sign == '-' { t[1..] } else { t }
+                if sign == '+' && lines_digits(t, 1) == 1 || count_of(rest) is .None { return misread(mut c, if want.bytes { "invalid number of bytes: " } else { "invalid number of lines: " }, rest, 0) }
+                want.count = count_of(rest) ?? 0
+            }
+            'f' => {
+                w.on = true
+                w.by_name = false
+                if h.value is .Some(_) {
+                    let .Some(k) = choice(mut c, t, ["descriptor", "name"], "--follow", 1) else { return true }
+                    w.by_name = k == 1
+                }
+            }
+            'F' => { w.on = true; w.by_name = true; w.retry = true }
+            1 => w.retry = true
+            2 => {
+                let n = tail_number(t)
+                if n is .None { return misread(mut c, "invalid PID: ", t, 0) }
+                // EOVERFLOW
+                if (n ?? 0) > 0x7fff_ffff { return misread(mut c, "invalid PID: ", t, 75) }
+                w.pid = (n ?? 0).to_i32()
+                hurt = true
+            }
+            3 => if tail_number(t) is .None { return misread(mut c, "invalid maximum number of unchanged stats between opens: ", t, 0) }
+            's' => {
+                // Units are for `sleep` and `timeout` only.
+                let unit = t.len() > 0 && std.bytes.find_byte(b"smhd", 0, 4, t[t.len() - 1]) < 4
+                let n: Option<u64> = if unit { .None } else { time_of(t) }
+                let .Some(ns) = n else { return misread(mut c, "invalid number of seconds: ", t, 0) }
+                w.wait = ns
+            }
+            'z' => want.eol = 0
+            'q' | 'v' => titles = .Some(h.id == 'v')
+            _ => {}
+        }
     }
-    // The original refuses to skip that far in a file.
-    if want.start && want.count > 1 << 62 { return false }
+    if p.broken { return refuse(mut c, skip, shorts, longs, TAIL_HELP, 1) }
+    if w.retry && !w.on { c.warn("warning: --retry ignored; --retry is useful only when following") }
+    if w.retry && w.on && !w.by_name { c.warn("warning: --retry only effective for the initial open") }
+    if hurt && !w.on { c.warn("warning: PID ignored; --pid=PID is useful only when following") }
     if p.rest.len() == 0 { p.rest.push(own(b"-")) }
+    if w.on && w.by_name { for name in p.rest { if std.bytes.eq(name, b"-") {
+        let m = own(b"cannot follow ")
+        m.push_bytes(quoted(b"-", true))
+        m.push_str(" by name")
+        c.complain(m, 0)
+        return true
+    } } }
     // Then it doesn't even look for the files.
-    if want.count == 0 && !want.start { return true }
+    if want.count == 0 && !want.start && !w.on { return true }
+    // The end of a pipe is its end, and there is nothing to wait for.
+    if w.on && p.rest.len() == 1 && std.bytes.eq(p.rest[0], b"-") && file_info(0) is .Some(i) && i.pipe() { w.on = false }
     c.werr = "error writing 'standard output'"
     let titled = titles ?? (p.rest.len() > 1)
     let first = true
+    let files: Vec<TailFile> = []
     for name in p.rest {
-        match c.open(name, .ForReading) {
-            .Skip => {}
-            .Open { fd } => {
-                if titled { lines_title(mut c, name, mut first) }
-                try { tail_file(mut c, fd, want, name)? } catch { std.os.Errno { code } => c.complain(lines_unread(mut c, name), code) }
-                c.close(fd)
-                lines_settle(mut c)
-            }
+        let code: i32 = 0
+        let fd: i32 = 0
+        if w.on && !std.bytes.eq(name, b"-") {
+            // Opening a pipe must not wait for somebody to write into it.
+            c.asked = -1
+            fd = try { Sys.sys_openat(std.os.AT_FDCWD, cpath(name), O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0)? } catch { std.os.Errno { code: why } => { code = why; -1 } }
+            if fd < 0 { let m = own(b"cannot open "); m.push_bytes(quoted(name, true)); m.push_str(" for reading"); c.complain(m, code) }
+        } else { fd = if c.open(name, .ForReading) is .Open(n) { n } else { -1 } }
+        let at: Option<u64> = .None
+        if fd >= 0 {
+            if titled { lines_title(mut c, name, mut first) }
+            at = try { tail_file(mut c, fd, want, name)? } catch { std.os.Errno { code: why } => { c.complain(lines_unread(mut c, name), why); .None } }
         }
+        if w.on { tail_added(mut c, mut files, w, name, fd, at, code) } else if fd >= 0 { c.close(fd) }
+        if fd >= 0 { lines_settle(mut c) }
     }
+    if w.on { tail_follow(mut c, w, mut files, titled) }
     true
 }
 
-/// The old spelling as the first word: a sign, a number and `b`, `c` or `l`. It counts only with at most
-/// one file after it and no other option. Otherwise `+5` is a file, and `parse` refuses `-5`.
-priv fn tail_old(words: Vec<std.bytes.Bytes>, mut want: TailWant) -> bool {
-    let n = words.len()
-    if n < 2 || n > 4 { return false }
-    let w: [u8] = words[1]
-    if w.len() == 0 || (w[0] != '-' && w[0] != '+') { return false }
-    if n == 4 && !std.bytes.eq(words[2], b"--") { return false }
+/// Digits and nothing else but blanks or a sign in front. The largest number for one that is larger.
+priv fn tail_number(t: [u8]) -> Option<u64> { if t.len() > 0 && sort_digit(t[t.len() - 1]) { count_of(t) } else { .None } }
+
+/// The old spelling as the first word: a sign, a number, `b`, `c` or `l`, and `f`. It counts only with at most
+/// one file after it and no other option. Otherwise `+5` is a file, and `-5` a mistake. `None` if there was something wrong with it.
+priv fn tail_old(mut c: Ctx, mut want: TailWant, mut f: Follow) -> Option<bool> needs { Sys, std.os.Libc } {
+    let n = c.words.len()
+    if n < 2 || n > 4 { return .Some(false) }
+    let word = c.words[1].clone()
+    let w: [u8] = word.view_of()
+    if w.len() == 0 || (w[0] != '-' && w[0] != '+') { return .Some(false) }
+    if n == 4 && !std.bytes.eq(c.words[2], b"--") { return .Some(false) }
     if n == 3 {
-        let next: [u8] = words[2]
-        if next.len() > 1 && next[0] == '-' && !std.bytes.eq(next, b"--") { return false }
+        let next: [u8] = c.words[2]
+        if next.len() > 1 && next[0] == '-' && !std.bytes.eq(next, b"--") { return .Some(false) }
     }
+    // POSIX dropped the plus sign in 2001 and lets it be since 2008.
+    let version: u64 = 200809
+    if env_get("_POSIX2_VERSION\0") is .Some(v) && tail_number(v) is .Some(x) { version = x }
+    if w[0] == '+' && version >= 200112 && version < 200809 { return .Some(false) }
     let i = lines_digits(w, 1)
-    // `-`, `-c` and the like mean something else.
-    if i == 1 && w[0] == '-' { return false }
+    let k = i
     let unit: u64 = 1
     let bytes = false
-    if i < w.len() {
-        if i + 1 < w.len() { return false }
-        match w[i] {
-            'b' => { bytes = true; unit = 512 }
-            'c' => { bytes = true }
-            'l' => {}
-            _ => return false
-        }
+    if k < w.len() && (w[k] == 'b' || w[k] == 'c' || w[k] == 'l') {
+        bytes = w[k] != 'l'
+        if w[k] == 'b' { unit = 512 }
+        k += 1
     }
-    let count: u64 = 10
-    if i > 1 {
-        let .Some(v) = count_of(w[1..i]) else { return false }
-        count = v
+    // `-`, `-f` and `-c` mean something else.
+    if w[0] == '-' && i == 1 && (k == 1 || std.bytes.eq(w, b"-c") && version >= 200112) { return .Some(false) }
+    let follows = k < w.len() && w[k] == 'f'
+    if follows { k += 1 }
+    if k < w.len() { return .Some(false) }
+    let count: u64 = if i > 1 { count_of(w[1..i]) ?? 10 } else { 10 }
+    if count == std.u64.MAX || count > std.u64.MAX / unit {
+        // ERANGE
+        let _ = misread(mut c, "invalid number: ", w, 34)
+        return .None
     }
-    // Too large a number is an error, which `-5` leaves to the original.
-    if count > 1 << 50 { return false }
     want = TailWant { count: count * unit, bytes, start: w[0] == '+' }
-    true
+    f.on = follows
+    .Some(true)
 }
 
-priv fn tail_file(mut c: Ctx, fd: i32, want: TailWant, name: [u8]) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+/// Prints the end of a file and answers up to where, if it is one that has places.
+priv fn tail_file(mut c: Ctx, fd: i32, want: TailWant, name: [u8]) -> Option<u64> needs { Sys, std.os.Libc } fails { std.os.Errno } {
     let buf = std.bytes.Bytes.new()
     if want.start {
         let skip = if want.count > 0 { want.count - 1 } else { 0 }
+        // More than anything can hold. A little less than that is a place that no file has.
+        if want.count == std.u64.MAX { return seek(fd, 0, std.os.SEEK_END) }
+        if want.bytes && skip >= std.i64.MAX.to_u64() - 1 && seek(fd, 0, std.os.SEEK_CUR) is .Some(_) { fail std.os.Errno { code: 22 } }
         let small = false
         if want.bytes { tail_skip_bytes(mut c, fd, skip, mut buf)? } else { small = tail_skip_lines(mut c, fd, skip, want.eol, mut buf)? }
         // Once it prints from the start on, a failed read ends the whole run and not only this file.
         try {
             // All that can come from a small file is its end, and that needs no large buffer.
             if small && fd != 0 && file_info(fd) is .Some(i) && i.regular() {
-                if fill(mut buf, fd, 200)? == 0 { return }
+                if fill(mut buf, fd, 200)? == 0 { return seek(fd, 0, std.os.SEEK_CUR) }
                 c.put_block(buf)
             }
             let _ = c.copy_rest(fd, std.u64.MAX, mut buf)?
-        } catch { std.os.Errno { code } => c.die(lines_unread(mut c, name), code) }
-        return
+        } catch { std.os.Errno { code } => if code != EAGAIN { c.die(lines_unread(mut c, name), code) } }
+        return seek(fd, 0, std.os.SEEK_CUR)
     }
     let extent = try { lines_span(fd, false)? } catch { std.os.Errno { .. } => .None }
-    let .Some(span) = extent else { tail_keep(mut c, fd, want, mut buf)?; return }
-    if span.at >= span.end { return }
+    let .Some(span) = extent else { tail_keep(mut c, fd, want, mut buf)?; return seek(fd, 0, std.os.SEEK_CUR) }
+    if span.at >= span.end { return .Some(span.at) }
     let start = span.at
     if want.bytes {
         if span.end - span.at > want.count { start = span.end - want.count }
@@ -123,11 +187,12 @@ priv fn tail_file(mut c: Ctx, fd: i32, want: TailWant, name: [u8]) needs { Sys, 
         start = cut.start
         if cut.block + buf.len() == span.end {
             c.put_block(buf.view_range(start - cut.block, buf.len()))
-            return
+            return .Some(span.end)
         }
     }
     lines_seek(mut c, fd, start)?
-    let _ = c.copy_rest(fd, span.end - start, mut buf)?
+    let missing = c.copy_rest(fd, span.end - start, mut buf)?
+    .Some(span.end - missing)
 }
 
 priv fn tail_skip_bytes(mut c: Ctx, fd: i32, skip: u64, mut buf: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {
@@ -164,13 +229,20 @@ priv fn tail_skip_lines(mut c: Ctx, fd: i32, skip: u64, eol: u8, mut buf: std.by
 priv fn tail_keep(mut c: Ctx, fd: i32, want: TailWant, mut buf: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {
     let limit: u64 = 1048576
     let gone: u64 = 0
-    while fill_more(mut buf, fd, 65536)? > 0 {
-        if buf.len() < limit { continue }
+    loop {
+        // A pipe that is followed never waits: what there is so far has an end, too.
+        let got: u64 = try { fill_more(mut buf, fd, 65536)? } catch {
+            std.os.Errno { code } if code == EAGAIN => 0
+            _ => ?
+        }
+        if got == 0 { break }
+        if buf.len() < limit { continue() }
         let start = tail_start(buf, want)
         gone += start
         buf.consume(start)
         // Look again only after as much has come as was kept.
         limit = if buf.len() > 524288 { buf.len() * 2 } else { 1048576 }
+        continue()
     }
     let start = tail_start(buf, want)
     tail_put(mut c, buf.view_range(start, buf.len()), gone + start)

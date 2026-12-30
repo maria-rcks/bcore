@@ -41,6 +41,7 @@ pub fn cat(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     let plain = !(s.number || s.squeeze || s.ends || s.tabs || s.marks)
     if p.rest.len() == 0 { p.rest.push(own(b"-")) }
+    if c.shut & 2 != 0 { c.complain("standard output", 9); return true }
     let target = file_info(1)
     let out_is = target
     let block = block_for(target)
@@ -105,7 +106,6 @@ priv fn cat_copied(mut c: Ctx, fd: i32) -> bool needs { Sys, std.os.Libc } fails
                 _ => ?
             }
             if n <= 0 { return any }
-            c.wrote = true
             any = true
         }
     }

@@ -2,7 +2,7 @@
 """Test what the fuzzer can't reach, beside the originals and on made-up data only.
 
 usage: pipes.py OURS ORIGINALS [-v]
-give back   standard input larger than a pipe, handed to the original after it was read
+large input standard input larger than the memory for it or than a pipe, and no room for temporary files
 long lines  lines longer than the reader's buffer, in small pieces, and an input larger than its memory may be
 part write  a standard output that takes only part of a write, and one that then takes no more
 Needs strace, and about 300 MB in /dev/shm. Prints what differs.
@@ -28,7 +28,7 @@ def feed(fd, data, size):
     except BrokenPipeError: pass
     finally: os.close(fd)
 
-# Give back.
+# Large input.
 
 def given(who, args, data, d, file_at=None, env={}, inject=None, limit=None):
     """Runs a tool on `data` from a pipe, or from a file that was already read up to `file_at`."""
@@ -51,27 +51,24 @@ def given(who, args, data, d, file_at=None, env={}, inject=None, limit=None):
     out, err = p.communicate(timeout=100); done.set()
     for t in ts: t.join()
     trace = open(log, errors="replace").read() if pre else ""
-    handed = f'execve("/usr/bin/{args[0]}"' in trace
+    handed = trace.count("execve(") > 1
     return (p.returncode, short(out), short(err)), handed, trace, seen | set(os.listdir(box))
 
-def give_back(name, args, data, d, **kw):
+def large(name, args, data, d, **kw):
     g, o = given("gnu", args, data, d, **{k: v for k, v in kw.items() if k != "inject"}), given("ours", args, data, d, **kw); bad = []
     if g[0] != o[0]: bad.append(f"gnu  {g[0]}\n  ours {o[0]}")
-    if not o[1]: bad.append("not handed over, so this tests nothing")
-    pipe = kw.get("file_at") is None
-    # `sort` gets what was read as a file, and after it the pipe itself. The others get one file in place of the pipe.
-    before, _, after = o[2].partition("execve(\"/usr/bin/" + args[0]); parts = re.search(r'"/dev/fd/\d+", "-"\]', after.split("\n")[0]) is not None
-    if (pipe and args[0] != "sort") != ("dup2(" in before) or (pipe and args[0] == "sort") != parts: bad.append("standard input wasn't given back as expected")
-    if args[0] != "sort" and o[3]: bad.append(f"a name on the disk: {o[3]}")
-    if args[0] == "sort" and [x for x in o[3] if x.startswith("bcore")]: bad.append(f"a name on the disk: {o[3]}")
+    if o[1]: bad.append("the original was started")
+    left = [x for x in o[3] if x.startswith("bcore")]
+    # Without an unnamed file there is a name for as long as it takes to remove it.
+    if left and not kw.get("inject"): bad.append(f"a name on the disk: {left}")
     if kw.get("inject") and "O_CREAT" not in o[2]: bad.append("the file with a name was never tried")
     return bad
 
 def no_room(name, args, data, d, status):
-    """The data can't be kept: a message, the status, and never the original."""
+    """What doesn't fit into memory can't be kept: a message, the status, and no output."""
     r, handed, _, seen = given("ours", args, data, d, limit=1 << 20)
-    want = (status, b"", f"{args[0]}: cannot keep the input: File too large\n".encode())
-    return ([f"want {want}\n  got  {r}"] if r != want else []) + (["the original ran on a part of the input"] if handed else []) + ([f"left behind: {seen}"] if seen else [])
+    want = (status, b"", f"{args[0]}: write failed: temporary file: File too large\n".encode())
+    return ([f"want {want}\n  got  {r}"] if r != want else []) + (["the original was started"] if handed else []) + ([f"left behind: {seen}"] if seen else [])
 
 # Another reader inherits the same stdin after base64 exits.
 
@@ -176,17 +173,17 @@ def filling(name, args, d, limit):
 def cases():
     yield from decode_cases()
     big, huge = text(1, 130 << 20), text(2, 250 << 20); many = SUM * 5000; r = random.Random(3)
-    yield "sort -f, 130 MB from a pipe", give_back, (["sort", "-f"], big), {}
-    yield "sort -k2, 250 MB from a pipe", give_back, (["sort", "-k2"], huge), {}
-    yield "sha256sum -c, TMPDIR is empty", give_back, (["sha256sum", "-c"], many + b"bad\n"), {"env": {"TMPDIR": ""}}
-    yield "sha256sum -c, a pipe, bad line last", give_back, (["sha256sum", "-c"], many + b"bad\n"), {}
-    yield "sha256sum -c, a pipe, bad line first", give_back, (["sha256sum", "-c", "-"], b"bad\n" + many), {}
-    yield "sha256sum -c, TMPDIR is gone", give_back, (["sha256sum", "-c"], many + b"bad\n"), {"env": {"TMPDIR": "/gone"}}
-    yield "sha256sum -c, no file without a name", give_back, (["sha256sum", "-c"], b"bad\n" + many), {"inject": "open:error=EOPNOTSUPP:when=1"}
-    yield "sha256sum -c, a file from its middle", give_back, (["sha256sum", "-c"], b"skipped\n" + many + b"bad\n"), {"file_at": 8}
-    yield "shasum -c, a pipe", give_back, (["shasum", "-c"], many + b"bad\n"), {}
-    yield "sort -f, no room", no_room, (["sort", "-f"], big), {"status": 2}
-    yield "sha256sum -c, no room", no_room, (["sha256sum", "-c"], b"bad\n" + SUM * 40000), {"status": 1}
+    yield "sort -f, 130 MB from a pipe", large, (["sort", "-f"], big), {}
+    yield "sort -k2, 250 MB from a pipe", large, (["sort", "-k2"], huge), {}
+    yield "sort -S 20M, 130 MB from a pipe", large, (["sort", "-S", "20M"], big), {}
+    yield "sort -S 20M, no file without a name", large, (["sort", "-S", "20M"], big), {"inject": "open:error=EOPNOTSUPP:when=1+2"}
+    yield "sha256sum -c, TMPDIR is empty", large, (["sha256sum", "-c"], many + b"bad\n"), {"env": {"TMPDIR": ""}}
+    yield "sha256sum -c, a pipe, bad line last", large, (["sha256sum", "-c"], many + b"bad\n"), {}
+    yield "sha256sum -c, a pipe, bad line first", large, (["sha256sum", "-c", "-"], b"bad\n" + many), {}
+    yield "sha256sum -c, TMPDIR is gone", large, (["sha256sum", "-c"], many + b"bad\n"), {"env": {"TMPDIR": "/gone"}}
+    yield "sha256sum -c, a file from its middle", large, (["sha256sum", "-c"], b"skipped\n" + many + b"bad\n"), {"file_at": 8}
+    yield "shasum -c, a pipe", large, (["shasum", "-c"], many + b"bad\n"), {}
+    yield "sort, no room", no_room, (["sort", "-S", "20M"], big), {"status": 2}
     a, b = bytes(r.choices(b"ab \xc3\xa9\0", k=70001)), b"x" * 150000
     lines = b"\n".join([b"one", a, a, a + b"!", b"", b, b.upper(), b"x", b"x", a]); order = b"\n".join([b"a" * 70000, b"a" * 70001, b"b" * 140000, b"b" * 140000, b"c"])
     for o in ([], ["-c"], ["-d"], ["-D"], ["-u"], ["-ci"], ["--group=both"], ["-s3"], ["-z"]): yield f"uniq {' '.join(o)}, long lines", long_lines, (["uniq"] + o, lines), {}

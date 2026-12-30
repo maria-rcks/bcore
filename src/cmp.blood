@@ -10,13 +10,13 @@ priv struct Cmp {
 
 priv const CMP_HELP: str = "Usage: cmp [OPTION]... FILE1 [FILE2 [SKIP1 [SKIP2]]]\nCompare two files byte by byte; - or no FILE2 is standard input. The status is 0 if they are equal, 1 if not, 2 for trouble.\n\n  -b, --print-bytes  show the bytes that differ; -l, --verbose  all of them, with their places\n  -i, --ignore-initial=SKIP1[:SKIP2]  leave out that many bytes at the start\n  -n, --bytes=N  compare N bytes at most; -s, --quiet, --silent  say nothing\n\nA number may end in kB (1000), K (1024), MB, M and so on.\n"
 
-/// A number of bytes: decimal, `0x` or `0` for octal, with a unit behind it.
+/// A number of bytes: decimal, `0x`, `0b` or `0` for octal, with a unit behind it.
 priv fn cmp_number(w: [u8]) -> Option<u64> {
     let i: u64 = 0
     while i < w.len() && std.bytes.is_space(w[i]) { i += 1 }
     if i < w.len() && w[i] == '+' { i += 1 }
     let base: u64 = 10
-    if i < w.len() && w[i] == '0' { base = 8; if i + 2 < w.len() && w[i + 1] | 32 == 'x' && say_hex(w[i + 2]) < 16 { base = 16; i += 2 } }
+    if i < w.len() && w[i] == '0' { base = 8; if i + 2 < w.len() && w[i + 1] | 32 == 'x' && say_hex(w[i + 2]) < 16 { base = 16; i += 2 } else if i + 2 < w.len() && w[i + 1] | 32 == 'b' && (w[i + 2] == '0' || w[i + 2] == '1') { base = 2; i += 2 } }
     let from = i
     let v: u64 = 0
     while i < w.len() && say_hex(w[i]).to_u64() < base {

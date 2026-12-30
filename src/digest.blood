@@ -312,7 +312,7 @@ priv fn sum_check(mut c: Ctx, o: SumJob, list: [u8]) needs { Sys, std.os.Libc } 
     if !stdin {
         let code: i32 = try { fd = open_read(list)?; 0 } catch { std.os.Errno { code } => code }
         if code != 0 { c.complain(if o.perl { own(list) } else { quoted(list, false) }, code); if o.perl { c.status = 2 }; return }
-    } else { c.read_in = true }
+    }
     let r = Reader.new(fd)
     let number: u64 = 0
     let proper: u64 = 0
@@ -579,7 +579,7 @@ pub fn shasum(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             let code: i32 = try { fd = open_read(name)?; 0 } catch { std.os.Errno { code } => code }
             // Perl looks at the name before it opens it.
             if code != 0 { c.complain(name, if path_info(name) is .Some(i) && i.mode >> 12 == 4 { EISDIR } else { code }); continue }
-        } else { c.read_in = true }
+        }
         sum_one(mut c, o, fd, name, mut buf)
     }
     true

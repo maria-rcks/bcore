@@ -1040,6 +1040,8 @@ priv fn date_format(mut out: std.bytes.Bytes, f: [u8], d: DateParts) -> bool {
         while i < f.len() && f[i] == ':' { s.colons += 1; i += 1 }
         let what: u8 = if i < f.len() { f[i] } else { 0 }
         let lone = what == '%' && i == plain + 1
+        // A `%` where the letter should be begins the next one.
+        if what == '%' && !lone { out.push_bytes(f[plain..i]); continue }
         let known = what != 0 && (what != '%' || lone) && (s.colons == 0 || what == 'z' && s.colons <= 3)
             && (extra == 0 || date_takes(if extra == 'E' { "cCxXyYZspnPrRtTuz" } else { "bBCdeghGHIjklmMnNpPrRsStTuUVwWyzZ" }, what))
         let from = out.len()

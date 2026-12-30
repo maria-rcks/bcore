@@ -490,6 +490,7 @@ priv fn env_signals_shown() needs { Sys, std.os.Libc } {
 priv const NICE_HELP: str = "Usage: nice [OPTION] [COMMAND [WORD]...]\nRun COMMAND with less (or more) of the processor than others get, or print the current level.\n\n  -n, --adjustment=N  add N to the level (10), from -20, the most, to 19, the least\n"
 
 pub fn nice(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
+    c.werr_status = 125
     let longs = [Long { name: "adjustment", takes: .Value, id: 'n' }]
     let by: Option<std.bytes.Bytes> = .None
     // `-5`, `--5` and `-+5` are old spellings of `-n 5`, `-n -5` and `-n 5`, and may stand among the others.

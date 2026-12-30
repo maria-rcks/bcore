@@ -24,7 +24,7 @@ pub fn base64(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if p.rest.len() > 1 { let m = own(b"extra operand "); m.push_bytes(said(p.rest[1])); return usage(mut c, m, 1) }
     let name = if p.rest.len() == 1 { p.rest[0].clone() } else { own(b"-") }
     let fd: i32 = 0
-    if std.bytes.eq(name, b"-") { c.read_in = true } else {
+    if !std.bytes.eq(name, b"-") {
         let code: i32 = try { fd = open_read(name)?; 0 } catch { std.os.Errno { code } => code }
         if code != 0 {
             c.complain(quoted(name, false), code)

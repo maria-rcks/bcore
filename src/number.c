@@ -11,7 +11,13 @@ int *__errno_location(void);
 static long double number_read(const char *text, long *told) {
     char *end;
     *__errno_location() = 0;
-    const long double v = strtold(text, &end);
+    long double v = strtold(text, &end);
+    /* musl forgets the sign of what is no number. */
+    if (v != v) {
+        const char *at = text;
+        while (*at == ' ' || (*at >= 9 && *at <= 13)) at++;
+        if (*at == '-') v = __builtin_copysignl(v, -1.0L);
+    }
     told[0] = end - text;
     told[1] = *__errno_location();
     return v;
@@ -131,4 +137,54 @@ word number_nanos(const char *text) {
     if (v >= 0x1p63L) return ~(word)0;
     const word n = (word)v;
     return n < v ? n + 1 : n;
+}
+
+/* Orders numbers as `sort -g` does. `out` gets two words that compare as the numbers do, 0 and 0 for a text that isn't one, and how
+ * many bytes belong to the number, blanks in front of it included. */
+void *malloc(word);
+void free(void *);
+void number_order(const char *text, word n, word *out) {
+    static const long double tens[28] = {1e0L, 1e1L, 1e2L, 1e3L, 1e4L, 1e5L, 1e6L, 1e7L, 1e8L, 1e9L, 1e10L, 1e11L, 1e12L, 1e13L, 1e14L,
+        1e15L, 1e16L, 1e17L, 1e18L, 1e19L, 1e20L, 1e21L, 1e22L, 1e23L, 1e24L, 1e25L, 1e26L, 1e27L};
+    union { long double v; struct { word low; unsigned short high; } bits; } x;
+    word i = 0, m = 0, digits = 0, behind = 0;
+    int minus = 0, point = 0;
+    out[0] = out[1] = out[2] = 0;
+    while (i < n && (text[i] == ' ' || (text[i] >= 9 && text[i] <= 13))) i++;
+    const word start = i;
+    if (i < n && (text[i] == '-' || text[i] == '+')) minus = text[i++] == '-';
+    /* Most are short decimals. Those are exact, but for the one division, which rounds as reading them would. */
+    const int hex = i + 1 < n && text[i] == '0' && (text[i + 1] | 32) == 'x';
+    for (; i < n && digits < 19; i++) {
+        if (text[i] >= '0' && text[i] <= '9') { m = m * 10 + (text[i] - '0'); digits++; behind += point; }
+        else if (text[i] == '.' && !point) point = 1;
+        else break;
+    }
+    if (digits && !hex && (i == n || (digits < 19 && (text[i] | 32) != 'e'))) {
+        x.v = (long double)m;
+        if (behind) x.v /= tens[behind];
+        if (minus) x.v = -x.v;
+        out[2] = i;
+    } else {
+        char room[256], *copy = room, *end;
+        word k = start;
+        /* `nan(abc)` is the longest way to write a number that has other signs in it. */
+        while (k < n && ((text[k] >= '0' && text[k] <= '9') || ((text[k] | 32) >= 'a' && (text[k] | 32) <= 'z') || text[k] == '.' || text[k] == '+' || text[k] == '-' || text[k] == '(' || text[k] == ')' || text[k] == '_')) k++;
+        const word size = k - start;
+        if (!size) return;
+        if (size >= sizeof room) copy = malloc(size + 1);
+        for (k = 0; k < size; k++) copy[k] = text[start + k];
+        copy[size] = 0;
+        x.v = strtold(copy, &end);
+        const word used = end - copy;
+        if (copy != room) free(copy);
+        if (!used) return;
+        out[2] = start + used;
+    }
+    if (x.v != x.v) { out[0] = 1; out[1] = text[start] != '-'; return; }
+    if (x.v == 0) { out[0] = 1ul << 63; return; }
+    /* The sign, 15 bits of exponent and the upper 47 of the digits, then the rest. */
+    const word high = (word)(x.bits.high & 0x7fff) << 47 | x.bits.low >> 17, low = x.bits.low & 0x1ffff;
+    if (x.bits.high >> 15) { out[0] = (1ul << 63) - high; out[1] = 0x1ffff - low; }
+    else { out[0] = (1ul << 63) + high; out[1] = low; }
 }

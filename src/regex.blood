@@ -30,12 +30,17 @@ priv struct ReReader { text: Vec<u32>, at: u64 = 0, nodes: Vec<ReNode> = [], set
 
 pub struct ReWrong { text: str }
 
-/// Letters as numbers. A byte that is no part of one becomes a number of its own past all of them.
-priv fn re_letters(d: [u8], utf8: bool, mut at: Vec<u64>) -> Vec<u32> {
+priv fn re_place(places: Vec<u32>, at: u64) -> u64 { if places.len() == 0 { at } else { places[at].to_u64() } }
+
+/// Letters as numbers. A byte that is no part of one becomes a number of its own past all of them. `at` gets their places if there are
+/// letters of more than one byte.
+priv fn re_letters(d: [u8], utf8: bool, mut at: Vec<u32>) -> Vec<u32> {
     let all: Vec<u32> = Vec.with_capacity(d.len())
+    let wide = false
+    if utf8 { for b in d { if b >= 128 { wide = true; break } } }
     let i: u64 = 0
     while i < d.len() {
-        at.push(i)
+        if wide { at.push(i.to_u32()) }
         let b = d[i].to_u32()
         let n = if b < 128 || !utf8 { 1 } else { utf8_len(d, i) }
         if n == 0 { all.push(0x200000 + b); i += 1; continue }
@@ -44,12 +49,12 @@ priv fn re_letters(d: [u8], utf8: bool, mut at: Vec<u64>) -> Vec<u32> {
         all.push(code)
         i += n
     }
-    at.push(d.len())
+    if wide { at.push(d.len().to_u32()) }
     all
 }
 
 pub fn Regex.read(pattern: [u8], utf8: bool) -> Regex fails { ReWrong } {
-    let unused: Vec<u64> = []
+    let unused: Vec<u32> = []
     let r = ReReader { text: re_letters(pattern, utf8, mut unused) }
     let top = re_or(mut r, 0)?
     if r.at < r.text.len() { fail ReWrong { text: "Unmatched ) or \\)" } }
@@ -241,7 +246,15 @@ priv fn re_build(mut g: Regex, nodes: Vec<ReNode>, k: u64) fails { ReWrong } {
         .Times => {
             let below = nodes[k].below[0]
             for _i in 0..nodes[k].least { re_build(mut g, nodes, below)? }
-            if nodes[k].most < 0 {
+            let one = nodes[below].kind
+            if nodes[k].most < 0 && (one == .Letter || one == .Any || one == .Set) {
+                // Every round takes a letter, so it needs no look at whether it took anything.
+                let fork = g.steps.len()
+                g.steps.push(ReStep { what: 'x', a: fork + 1 })
+                re_build(mut g, nodes, below)?
+                g.steps.push(ReStep { what: 'j', a: fork })
+                g.steps[fork].b = g.steps.len()
+            } else if nodes[k].most < 0 {
                 // A round that takes nothing isn't followed by another.
                 let slot = g.loops
                 g.loops += 1
@@ -267,11 +280,12 @@ priv fn re_build(mut g: Regex, nodes: Vec<ReNode>, k: u64) fails { ReWrong } {
 
 /// Where to try next, or with `slot` what to put back into it first.
 @derive(Copy)
-priv struct ReTry { step: u64, at: u64, slot: u64 = 0xffffffff }
+priv struct ReTry { step: u32, at: u32, slot: u32 = 0xffffffff }
 
 /// Matches at the start of `d`, or with `anywhere` tells only whether there is a match at all.
 pub fn Regex.match_(g: Regex, d: [u8], anywhere: bool) -> ReMatch {
-    let places: Vec<u64> = Vec.with_capacity(d.len() + 1)
+    // Where each letter is, which is clear where every byte is one.
+    let places: Vec<u32> = []
     let t = re_letters(d, g.utf8, mut places)
     let n = t.len()
     let best = ReMatch {}
@@ -282,13 +296,13 @@ pub fn Regex.match_(g: Regex, d: [u8], anywhere: bool) -> ReMatch {
     let seen: Vec<u64> = if g.back { [] } else { Vec.filled((row * (n + 1) + 63) / 64, 0) }
     let todo: Vec<ReTry> = []
     for start in 0..(if anywhere { n + 1 } else { 1 }) {
-        todo.push(ReTry { step: 0, at: start })
+        todo.push(ReTry { step: 0, at: start.to_u32() })
         while todo.len() > 0 {
             let now = todo[todo.len() - 1]
             todo.truncate(todo.len() - 1)
-            if now.slot != 0xffffffff { slots[now.slot] = now.at; continue }
-            let k = now.step
-            let at = now.at
+            if now.slot != 0xffffffff { slots[now.slot.to_u64()] = if now.at == 0xffffffff { none } else { now.at.to_u64() }; continue }
+            let k = now.step.to_u64()
+            let at = now.at.to_u64()
             loop {
                 if !g.back {
                     let bit = at * row + k
@@ -301,10 +315,10 @@ pub fn Regex.match_(g: Regex, d: [u8], anywhere: bool) -> ReMatch {
                     'c' => { at += 1; at <= n && t[at - 1].to_u64() == s.a }
                     '.' => { at += 1; at <= n && t[at - 1] < 0x200000 }
                     's' => { at += 1; at <= n && t[at - 1] < 0x200000 && g.sets[s.a].has(t[at - 1], g.utf8) }
-                    'x' => { todo.push(ReTry { step: s.b, at }); k = s.a; true }
+                    'x' => { todo.push(ReTry { step: s.b.to_u32(), at: at.to_u32() }); k = s.a; true }
                     'j' => { k = s.a; true }
-                    '(' => { todo.push(ReTry { step: 0, at: slots[s.a], slot: s.a }); slots[s.a] = at; true }
-                    'm' => { let slot = g.groups * 2 + s.a; todo.push(ReTry { step: 0, at: slots[slot], slot }); slots[slot] = at; true }
+                    '(' => { todo.push(ReTry { step: 0, at: (slots[s.a] & 0xffffffff).to_u32(), slot: s.a.to_u32() }); slots[s.a] = at; true }
+                    'm' => { let slot = g.groups * 2 + s.a; todo.push(ReTry { step: 0, at: (slots[slot] & 0xffffffff).to_u32(), slot: slot.to_u32() }); slots[slot] = at; true }
                     'e' => slots[g.groups * 2 + s.a] != at
                     'r' => {
                         let from = slots[s.a * 2 - 2]
@@ -320,8 +334,8 @@ pub fn Regex.match_(g: Regex, d: [u8], anywhere: bool) -> ReMatch {
                     '!' => {
                         if anywhere { return ReMatch { found: true } }
                         if !best.found || at > best.letters {
-                            best = ReMatch { found: true, end: places[at], letters: at }
-                            if g.groups > 0 && slots[0] != none && slots[1] != none { best.grouped = true; best.from = places[slots[0]]; best.to = places[slots[1]] }
+                            best = ReMatch { found: true, end: re_place(places, at), letters: at }
+                            if g.groups > 0 && slots[0] != none && slots[1] != none { best.grouped = true; best.from = re_place(places, slots[0]); best.to = re_place(places, slots[1]) }
                         }
                         false
                     }

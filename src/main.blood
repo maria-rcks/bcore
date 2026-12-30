@@ -1,4 +1,4 @@
-/// Where the program starts: it picks the tool, or starts the original.
+/// Where the program starts: it picks the tool.
 namespace bcore
 
 /// `true` and `false`, which ignore their arguments. Only a lone `--help` or `--version` prints something.
@@ -11,9 +11,6 @@ priv fn truth(mut c: Ctx, status: u8) -> bool needs { Sys, std.os.Libc } {
 
 /// Every name this program answers to, with a space around each.
 priv const MAIN_NAMES: str = " [ base64 basename b2sum cat chmod chown cksum cmp cp cut date df dirname du echo env expr false head id ln ls md5sum mkdir mktemp mv nice nl nproc od printenv printf pwd readlink realpath rm rmdir seq sha1sum sha224sum sha256sum sha384sum sha512sum shasum sleep sort stat tail tee test timeout touch tr true uname uniq wc which xargs "
-
-/// Where the originals are, in the order they are looked for. Never `PATH`, which leads back here.
-priv const MAIN_FOLDERS: [str; 4] = ["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"]
 
 pub fn main() -> u8 {
     provide { std.sys.Host, Sys, std.os.Libc } {
@@ -34,16 +31,22 @@ pub fn main() -> u8 {
             c.tool = own(main_last(c.words[0]))
             known = main_known(c.tool)
         }
-        // Only `sort` holds so much that it may not get it, and `expr` prints nothing before its end. The others read and
-        // print by the way.
-        if !std.bytes.eq(c.tool, b"sort") && !std.bytes.eq(c.tool, b"expr") { Sys.sys_memory_firm() }
-        if known && main_ours(c) && main_run(mut c) {
-            c.finish()
-            // Nothing is left to do, and giving back the memory would only take time.
-            Sys.sys_exit(c.status.to_i32())
+        if !known {
+            let m = own(b"bcore: ")
+            m.push_bytes(quoted(c.tool, false))
+            m.push_str(" isn't one of its tools\n")
+            let _ = try write_all(2, m)
+            return 127
         }
-        main_original(c)
-        127
+        c.shut = main_open()
+        if !main_run(mut c) && c.status == 0 {
+            c.complain("this call isn't answered", 0)
+            c.status = 2
+        }
+        c.finish()
+        // Nothing is left to do, and giving back the memory would only take time.
+        Sys.sys_exit(c.status.to_i32())
+        0
     }
 }
 
@@ -72,30 +75,21 @@ priv fn main_named(list: str, name: [u8]) -> bool {
     false
 }
 
-/// Whether this call of one of the tools may be answered here, as far as that can be said before looking at the options.
-priv fn main_ours(c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    if !std.os.linux() {
-        let one = c.words.len() == 2 && c.words[1].len() > 0 && c.words[1].byte(0) != '-'
-        if !(std.bytes.eq(c.tool, b"shasum") || std.bytes.eq(c.tool, b"basename") && one) { return false }
-    }
-    if env_get("BLOOD_TOOLS_OFF\0") is .Some(v) && std.bytes.eq(v, b"1") { return false }
-    main_open()
-    true
-}
-
 /// Where standard input, output or error is closed, a file opened later would get its number. Something that can neither be read nor
 /// written as they are takes the place, so that using them fails as if they were closed. Other programs don't get to see it.
-priv fn main_open() needs { Sys, std.os.Libc } {
+/// Answers which ones were closed, a bit for each.
+priv fn main_open() -> u64 needs { Sys, std.os.Libc } {
     // Each entry is the descriptor, 16 bits for what to wait for, and 16 for the answer. One call asks about all three.
     let asks: [u64; 3] = [0, 1, 2]
-    if Sys.sys_poll_back(mut asks, 3, 0) < 0 { return }
+    let shut: u64 = 0
+    if Sys.sys_poll_back(mut asks, 3, 0) < 0 { return 0 }
     for k in 0..3 {
         // POLLNVAL. The lowest free number is this one.
-        if asks[k] >> 48 & 0x20 != 0 { let _ = try { Sys.sys_open(b"/dev/null\0", O_CLOEXEC | (if k == 0 { O_WRONLY } else { O_RDONLY }), 0)? } catch { std.os.Errno { .. } => -1 } }
+        if asks[k] >> 48 & 0x20 != 0 { shut = shut | 1 << k; let _ = try { Sys.sys_open(b"/dev/null\0", O_CLOEXEC | (if k == 0 { O_WRONLY } else { O_RDONLY }), 0)? } catch { std.os.Errno { .. } => -1 } }
     }
+    shut
 }
 
-/// Runs the tool. `false` leaves the call to the original.
 priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
     let name = c.tool.to_str() ?? ""
     match name {
@@ -161,44 +155,4 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "xargs" => xargs(mut c)
         _ => false
     }
-}
-
-/// Whether there is an original of this name to start.
-pub fn original_there(tool: [u8]) -> bool needs { Sys, std.os.Libc } {
-    for folder in MAIN_FOLDERS {
-        let path = std.bytes.of_str(folder)
-        path.push_bytes(tool)
-        path.push_byte(0)
-        if may(path.view_range(0, path.len() - 1), 1) && Sys.sys_barred(path) == 0 { return true }
-    }
-    false
-}
-
-/// Becomes the original, with the words as they are now. Comes back only if there is none, and says so.
-priv fn main_original(c: Ctx) needs { Sys, std.os.Libc } {
-    let args = CWords.new(c.words, 0)
-    let why = ENOENT
-    let barred: i32 = 0
-    let known = main_known(c.tool)
-    for folder in MAIN_FOLDERS {
-        let path = std.bytes.of_str(folder)
-        path.push_bytes(c.tool)
-        path.push_byte(0)
-        // Where bcore took the original's place, starting it would go in a circle.
-        // `bcore ps` may start another Blood tool, for that one never comes back here.
-        let bar = Sys.sys_barred(path)
-        if bar != 0 && (known || bar != 2) {
-            if barred == 0 { barred = bar }
-            continue
-        }
-        let code: i32 = try { Sys.sys_execv(path, args.at.view_of())? } catch { std.os.Errno { code } => code }
-        if why == ENOENT { why = code }
-    }
-    let _ = args.alive()
-    let m = own(b"bcore: cannot start the original ")
-    m.push_bytes(c.tool)
-    m.push_str(": ")
-    m.push_str(if barred == 0 || why != ENOENT { reason(why) } else if barred == 1 { "only bcore itself is there" } else if barred == 2 { "only another Blood tool is there" } else { "what is there can't be read" })
-    m.push_byte('\n')
-    let _ = try write_all(2, m)
 }

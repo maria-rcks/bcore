@@ -198,10 +198,13 @@ static void *take(word n, int *fresh) {
         return b;
     }
     if ((word)(room_end - room_at) < size + 16) {
-        byte *more = mmap(0, 4 * ROOM, 3, 0x22, -1, 0);
-        if (more == (void *)-1) memory_refused();
+        /* Where there is little left, a smaller piece may still be had. */
+        word all = 4 * ROOM;
+        byte *more = mmap(0, all, 3, 0x22, -1, 0);
+        while (more == (void *)-1 && all > size + 8192) more = mmap(0, all /= 2, 3, 0x22, -1, 0);
+        if (more == (void *)-1 || all < size + 16) memory_refused();
         room_at = more;
-        room_end = more + 4 * ROOM;
+        room_end = more + all;
     }
     struct head *h = (struct head *)room_at;
     /* Buffers from the far end, so that the small blocks stay together. */

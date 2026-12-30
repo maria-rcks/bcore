@@ -69,7 +69,7 @@ pub fn tr(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             if !invert {
                 // One of capitals or small letters has to face another one.
                 for x in other.classes {
-                    let faced = x.0 >= one.bytes.len()
+                    let faced = x.0 > one.bytes.len()
                     for y in one.classes { if y.0 == x.0 && (y.1 == 7 || y.1 == 11) { faced = true } }
                     if !faced { wrong = "misaligned [:upper:] and/or [:lower:] construct" }
                 }
@@ -103,7 +103,6 @@ pub fn tr(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     if squeeze { once = .Some(ByteSet.new(if two { b } else { a })) }
 
-    c.read_in = true
     let buf = std.bytes.Bytes.with_capacity(TR_BLOCK)
     let next = std.bytes.Bytes.new()
     // The last byte passed on, for a run that goes on in the next block; 256 is none yet.
