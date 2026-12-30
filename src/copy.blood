@@ -278,7 +278,7 @@ pub fn CpBag.drop_(b: CpBag, name: [u8]) needs { Sys, std.os.Libc } {
 priv fn cp_xattrs(from: CpBag, to: CpBag, must: bool) -> i32 needs { Sys, std.os.Libc } {
     let names = std.bytes.Bytes.new()
     let got = from.names(mut names)
-    if got < 0 { return if must && got != -95 && got != -38 { -got.to_i32() } else { 0 } }
+    if got < 0 { return if got != -95 && got != -38 { -got.to_i32() } else { 0 } }
     let value = std.bytes.Bytes.new()
     let first: i32 = 0
     let at: u64 = 0
@@ -331,7 +331,10 @@ priv fn cp_attributes(mut c: Ctx, mut j: CpJob, a: CpLook, from_fd: i32, s: CpSp
     let bag = CpBag.of(fd, s.to_dir, s.to)
     if h.xattr {
         let code = cp_xattrs(from, bag, h.xattr_must)
-        if code != 0 && h.xattr_must { c.complain(named("setting attributes for ", to), code); good = false }
+        if !h.xattr_must && (code == 95 || code == 38) { code = 0 }
+        // Not everybody may set all of them, and that is no reason to keep the source. Anything else is: they'd be lost.
+        if code != 0 && h.move_ && (code == 1 || code == EACCES) { c.warn(ending(named("setting attributes for ", to), ": not permitted")) }
+        else if code != 0 && (h.xattr_must || h.move_) { c.complain(named("setting attributes for ", to), code); good = false }
     }
     if a.link() { return good }
     let _ = owned
@@ -670,6 +673,7 @@ priv fn cp_make(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, b: CpLook, there
             let old = first.path.clone()
             let first_id = first.id
             let seen = cp_look(HERE, old, NO_FOLLOW)
+            if seen.code != 0 && seen.code != ENOENT { c.complain(named("cannot stat ", old.view_range(0, old.len() - 1)), seen.code); return false }
             if seen.code == 0 && seen.id == first_id {
                 let code = cp_link(HERE, old, s, 0, there, true)
                 if code != 0 { c.complain(named_two("cannot create hard link ", to, " to ", old.view_range(0, old.len() - 1)), code) }
@@ -691,6 +695,7 @@ priv fn cp_make(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, b: CpLook, there
     if good && h.links && a.links > 1 && !h.hard && !h.soft {
         let now = cp_look(s.to_dir, s.to, NO_FOLLOW)
         if now.code == 0 { j.links.insert(a.id, CpPlace { path: cpath(to), id: now.id }) }
+        else if now.code != ENOENT { c.complain(named("cannot stat ", to), now.code); good = false }
     }
     good
 }
@@ -856,7 +861,7 @@ priv fn cp_file(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, b: CpLook, there
     let good = failed.code == 0
     if !good {
         cp_failed(mut c, failed, from, to)
-        if shut { let _ = cp_chmod(open, HERE, b"\0", b.mode & ALL) }
+        // A part of it may be in there, so it stays shut.
         if failed.step == .Clone && h.clone == .Always && fresh { let _ = files_unlink(s.to_dir, s.to, 0) }
     } else {
         good = cp_attributes(mut c, mut j, now, src, s, open, to, if fresh && h.mode_new { .Some(0x1b6 & ~j.mask) } else if fresh && h.owner { .Some(now.mode & ALL & ~j.mask) } else { .None })
@@ -1323,7 +1328,7 @@ priv fn cp_operands(mut c: Ctx, mut j: CpJob, w: CpWords, rest: Vec<std.bytes.By
         count = n - 1
         if !w.exact {
             dir = files_open(HERE, rest[n - 1], O_PATH | O_DIRECTORY, 0)
-            if dir >= 0 { place = rest[n - 1].clone() } else if n > 2 { c.complain(named("target ", rest[n - 1]), -dir); return true } else { dir = HERE }
+            if dir >= 0 { place = rest[n - 1].clone() } else if n > 2 || dir != -ENOENT && dir != -ENOTDIR && dir != -ELOOP && dir != -ENAMETOOLONG { c.complain(named("target ", rest[n - 1]), -dir); return true } else { dir = HERE }
         }
     }
     if h.parents && dir == HERE { return usage(mut c, "with --parents, the destination must be a directory", 1) }

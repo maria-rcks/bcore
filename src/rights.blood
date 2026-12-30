@@ -612,6 +612,7 @@ priv fn mkdir_one(mut c: Ctx, name: [u8], parents: bool, loud: bool, mode: Optio
             if code != 0 { c.complain(mkdir_failed("cannot create directory ", part), code); return }
             // Whatever the umask says, the next one has to go in.
             let a = cp_look(HERE, cpath(part), NO_FOLLOW)
+            if a.code != 0 { c.complain(mkdir_failed("cannot stat ", part), a.code); return }
             if a.mode & 0xc0 != 0xc0 { let _ = files_chmod(HERE, cpath(part), a.mode & 0xfff | 0xc0, NO_FOLLOW) }
             if loud { mkdir_said(mut c, part) }
         }
