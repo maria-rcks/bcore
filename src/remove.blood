@@ -1,0 +1,301 @@
+/// `rm`, and what `mv` leaves behind on another disk. A tree is taken down through folders held open, so that no link
+/// leads out of it, and every question and message is made here.
+namespace bcore
+
+priv struct RmJob {
+    force: bool = false, always: bool = false, deep: bool = false, empty: bool = false, say: bool = false, one_disk: bool = false
+    /// `/` stays unless somebody insists. `quiet` never asks, as when `mv` cleans up.
+    keep_root: bool = true, keep_mounts: bool = false, quiet: bool = false
+    typed: bool = false
+    /// With `checks`, only these files may go.
+    only: Set<FileId>, checks: bool = false
+    answers: Answers
+    batch: std.bytes.Bytes
+    disk: u64 = 0, depth: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum RmEnd { Gone, Kept, Closed, Failed }
+
+priv const RM_HELP: str = "Usage: rm [OPTION]... [FILE]...\nRemove files, and folders with -r.\n\n  -f, --force  ignore what isn't there, never ask\n  -i  ask before each; -I  ask once before more than three files or a whole folder\n      --interactive[=never|once|always]\n  -r, -R, --recursive  remove folders and all in them\n  -d, --dir  remove empty folders\n      --one-file-system  leave folders that are on another disk\n      --no-preserve-root, --preserve-root[=all]\n  -v, --verbose  say what is removed\n"
+
+pub fn rm(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if std.os.target() is .Linux { return rm_run(mut c) }
+    false
+}
+
+priv fn rm_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "force", takes: .Nothing, id: 'f' }, Long { name: "interactive", takes: .Maybe, id: '1' }, Long { name: "one-file-system", takes: .Nothing, id: '2' },
+        Long { name: "no-preserve-root", takes: .Nothing, id: '3' }, Long { name: "preserve-root", takes: .Maybe, id: '4' }, Long { name: "recursive", takes: .Nothing, id: 'r' },
+        Long { name: "dir", takes: .Nothing, id: 'd' }, Long { name: "verbose", takes: .Nothing, id: 'v' },
+    ]
+    let shorts: [u8] = b"dfirvIR"
+    if parse(c.words, 1, shorts, longs) is .None { rm_hint(mut c, shorts) }
+    let .Some(p) = demand(mut c, 1, shorts, longs, RM_HELP, 1) else { return true }
+    let j = RmJob { only: Set.new(), answers: Answers { had: std.bytes.Bytes.new() }, batch: std.bytes.Bytes.new() }
+    let once = false
+    for h in p.hits {
+        match h.id {
+            'f' => { j.force = true; j.always = false; once = false; j.quiet = false }
+            'i' => { j.always = true; j.force = false; once = false; j.quiet = false }
+            'I' => { once = true; j.always = false; j.force = false; j.quiet = false }
+            '1' => {
+                let k: u64 = 2
+                if h.value is .Some(v) {
+                    let .Some(n) = choice(mut c, v, ["never|no|none", "once", "always|yes"], "--interactive", 1) else { return true }
+                    k = n
+                }
+                j.always = k == 2
+                once = k == 1
+                if k > 0 { j.force = false }
+                j.quiet = k == 0
+            }
+            '2' => j.one_disk = true
+            '3' => {
+                // Shortened, it could be a slip.
+                for w in c.words { if std.bytes.starts_with(w, b"--no-") && w.len() < 18 { c.complain("you may not abbreviate the --no-preserve-root option", 0); return true } }
+                j.keep_root = false
+            }
+            '4' => {
+                j.keep_root = true
+                if h.value is .Some(v) {
+                    if !std.bytes.eq(v, b"all") { c.complain(ending(named("unrecognized --preserve-root argument: ", v), ""), 0); return true }
+                    j.keep_mounts = true
+                }
+            }
+            'd' => j.empty = true
+            'v' => j.say = true
+            _ => j.deep = true
+        }
+    }
+    let n = p.rest.len()
+    if n == 0 { return if j.force { true } else { usage(mut c, "missing operand", 1) } }
+    if once && (j.deep || n > 3) {
+        let m = c.words[0].clone()
+        m.push_str(": remove ")
+        m.push_u64(n)
+        m.push_str(if n == 1 { " argument" } else { " arguments" })
+        m.push_str(if j.deep { " recursively? " } else { "? " })
+        let _ = try write_all(2, m)
+        let go = j.answers.yes()
+        if !go { j.answers.back(); return true }
+    }
+    j.typed = Sys.sys_isatty(0) == 1
+    let plain = !j.always && (j.force || !j.typed || j.quiet) && !j.say && !j.one_disk && j.keep_root && !j.keep_mounts
+    for name in p.rest {
+        // Most calls end here, with one call to the system for a file.
+        if plain && rm_plain(name) {
+            let code = files_unlink(HERE, cpath(name), 0)
+            if code == 0 || code == EISDIR && j.deep && rm_tree(name, j.force) { continue }
+        }
+        let path = own(name)
+        let _ = rm_item(mut c, mut j, HERE, cpath(name), mut path, true)
+    }
+    j.answers.back()
+    if j.answers.failed { c.complain(b"error closing file", 0) }
+    true
+}
+
+/// A file whose name begins like an option.
+priv fn rm_hint(mut c: Ctx, shorts: [u8]) needs { Sys, std.os.Libc } {
+    for i in 1..c.words.len() {
+        let w = c.words[i].clone()
+        if w.len() == 2 && w.view_of()[1] == '-' { return }
+        if w.len() < 2 || w.view_of()[0] != '-' || w.view_of()[1] == '-' { continue }
+        for k in 1..w.len() {
+            if opts_short(shorts, w.view_of()[k]) is .Some(_) { continue }
+            if cp_look(HERE, cpath(w), NO_FOLLOW).code != 0 { return }
+            // The hint stands between the two lines of the complaint.
+            let m = own(b"invalid option -- '")
+            m.push_byte(w.view_of()[k])
+            m.push_str("'\nTry '")
+            m.push_bytes(c.words[0])
+            m.push_str(" ./")
+            m.push_bytes(w)
+            m.push_str("' to remove the file ")
+            m.push_bytes(quoted(w, true))
+            m.push_byte('.')
+            c.full_name = true
+            let _ = info_try(mut c, mut m)
+            c.finish()
+            Sys.sys_exit(1)
+        }
+    }
+}
+
+priv fn rm_failed(mut c: Ctx, name: [u8], code: i32) needs { Sys, std.os.Libc } { c.complain(named("cannot remove ", name), code) }
+
+/// Why this user may not write to a file, or 0. For root the original never looks, so it asks about a file that
+/// can't be removed, too, and says so only after the answer.
+priv fn rm_shut(dir: i32, path: [u8]) -> i32 needs { Sys, std.os.Libc } {
+    // AT_EUID, the user the kernel started this program for.
+    if Sys.sys_auxval(12) == 0 { return 0 }
+    try { let _ = Sys.sys_access_at(dir, path, 2, AS_WORKING)?; 0 } catch { std.os.Errno { code } => code }
+}
+
+/// Whether a name ends in one that isn't `.` or `..`, without a slash behind it.
+priv fn rm_plain(name: [u8]) -> bool { name.len() > 0 && name[name.len() - 1] != '/' && files_base(name).len() > 0 }
+
+/// What was read from standard input for the answers, and how much of it was used. Once the input has `ended`,
+/// nothing is read any more, even if a terminal would have more to say: all that is left counts as no.
+pub struct Answers { had: std.bytes.Bytes, at: u64 = 0, ended: bool = false, failed: bool = false }
+
+/// The next line, or what is left at the end. True if it begins like a yes.
+pub fn Answers.yes(mut a: Answers) -> bool needs { Sys, std.os.Libc } {
+    let from = a.at
+    loop {
+        let end = std.bytes.find_byte(a.had, from, a.had.len(), '\n')
+        if end < a.had.len() { a.at = end + 1; break }
+        let got: u64 = if a.ended { 0 } else { try { fill_more(mut a.had, 0, 4096)? } catch { std.os.Errno { .. } => { a.failed = true; 0 } } }
+        if got == 0 { a.ended = true; a.at = a.had.len(); break }
+        continue()
+    }
+    from < a.had.len() && (a.had.byte(from) == 'y' || a.had.byte(from) == 'Y')
+}
+
+/// Moves a file back to behind the last answer.
+pub fn Answers.back(a: Answers) needs { Sys, std.os.Libc } {
+    if a.at < a.had.len() { let _ = seek(0, 0 - (a.had.len() - a.at).to_i64(), std.os.SEEK_CUR) }
+}
+
+/// Asks. The question begins with the program's name as it was called, unlike a message.
+priv fn rm_asks(mut c: Ctx, mut j: RmJob, word: str, what: str, name: [u8], shut: bool) -> bool needs { Sys, std.os.Libc } {
+    let m = c.words[0].clone()
+    m.push_str(": ")
+    m.push_str(word)
+    if shut { m.push_str("write-protected ") }
+    m.push_str(what)
+    m.push_byte(' ')
+    m.push_bytes(quoted(name, true))
+    m.push_str("? ")
+    let _ = c.try_flush()
+    let _ = try write_all(2, m)
+    j.answers.yes()
+}
+
+priv fn rm_kind(i: Info) -> str {
+    let kind = i.mode >> 12
+    if kind == 8 { if i.size == 0 { "regular empty file" } else { "regular file" } } else if kind == 10 { "symbolic link" } else if kind == 1 { "fifo" } else if kind == 12 { "socket" } else if kind == 2 { "character special file" } else if kind == 4 { "directory" } else { "block special file" }
+}
+
+/// Removes one name and, with `deep`, all below it. `path` is how messages name it.
+priv fn rm_item(mut c: Ctx, mut j: RmJob, dir: i32, name: [u8], mut path: std.bytes.Bytes, top: bool) -> RmEnd needs { Sys, std.os.Libc } {
+    let a = cp_look(dir, name, NO_FOLLOW)
+    // Where nothing will be asked, the original doesn't look first, and the call to remove has an error of its own.
+    if a.code == ENOENT && top && !j.always && (j.force || !j.typed) && path.len() > 0 { a.code = files_unlink(dir, name, 0) }
+    if a.code != 0 {
+        if (a.code == ENOENT || a.code == ENOTDIR) && j.force { return .Gone }
+        rm_failed(mut c, path, a.code)
+        return .Failed
+    }
+    if j.checks && !j.only.contains(a.id) { return .Kept }
+    if a.folder() {
+        if !j.deep && !j.empty { rm_failed(mut c, path, EISDIR); return .Failed }
+        if top && j.deep {
+            let end = names_unslashed(path, path.len())
+            if end > 0 && files_base(path).len() == 0 {
+                c.complain(ending(named("refusing to remove '.' or '..' directory: skipping ", path), ""), 0)
+                return .Failed
+            }
+            if j.keep_root && cp_look(HERE, b"/\0", 0).id == a.id {
+                let same = std.bytes.eq(path, b"/")
+                c.complain(ending(named("it is dangerous to operate recursively on ", path), if same { "" } else { " (same as '/')" }), 0)
+                c.complain("use --no-preserve-root to override this failsafe", 0)
+                return .Failed
+            }
+            if j.keep_mounts && cp_parent(dir, name).id.dev != a.id.dev {
+                c.complain(ending(named("skipping ", path), ", since it's on a different device"), 0)
+                c.complain("and --preserve-root=all is in effect", 0)
+                return .Failed
+            }
+            j.disk = a.id.dev
+        }
+    }
+    // At a terminal there is a question about what nobody can write to, but never about a link.
+    let why: i32 = if a.link() || !(j.always || !j.force && j.typed) || j.quiet { 0 } else { rm_shut(dir, name) }
+    let shut = why == EACCES
+    // Such as a disk for reading only. Then there is nothing to ask.
+    if why != 0 && !shut { rm_failed(mut c, path, why); return .Failed }
+    let asks = !j.quiet && (j.always || shut && !j.force && j.typed)
+    if a.folder() && j.deep { return rm_folder(mut c, mut j, dir, name, mut path, a, asks, shut) }
+    // Such a folder has to be empty, and that is said before any question.
+    if a.folder() {
+        let fd: i32 = try { Sys.sys_openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }
+        if fd >= 0 {
+            let full = files_names(fd, mut j.batch).all.len() > 0
+            let _ = Sys.sys_close(fd)
+            if full { rm_failed(mut c, path, ENOTEMPTY); return .Failed }
+        }
+    }
+    if asks && !rm_asks(mut c, mut j, "remove ", rm_kind(a.i), path, shut) { return .Kept }
+    rm_end(mut c, j, dir, name, path, a.folder())
+}
+
+/// The last step for a file or an empty folder.
+priv fn rm_end(mut c: Ctx, j: RmJob, dir: i32, name: [u8], path: [u8], folder: bool) -> RmEnd needs { Sys, std.os.Libc } {
+    let code = files_unlink(dir, name, if folder { AS_FOLDER } else { 0 })
+    if code != 0 {
+        // A disk for reading only says so before it looks whether the name is there.
+        if code == EROFS && cp_look(dir, name, NO_FOLLOW).code == ENOENT { code = ENOENT }
+        if (code == ENOENT || code == ENOTDIR) && j.force { return .Gone }
+        if code == 22 && folder && files_base(path).len() == 0 { c.complain(named("refusing to remove '.' or '..' directory: skipping ", path), 0) } else { rm_failed(mut c, path, code) }
+        return .Failed
+    }
+    if j.say {
+        c.out.push_bytes(named(if folder { "removed directory " } else { "removed " }, path))
+        c.out.push_byte('\n')
+        c.room()
+    }
+    .Gone
+}
+
+priv fn rm_folder(mut c: Ctx, mut j: RmJob, dir: i32, name: [u8], mut path: std.bytes.Bytes, a: CpLook, asks: bool, shut: bool) -> RmEnd needs { Sys, std.os.Libc } {
+    if j.one_disk && a.id.dev != j.disk {
+        c.complain(ending(named("skipping ", path), ", since it's on a different device"), 0)
+        return .Failed
+    }
+    let fd: i32 = try { Sys.sys_openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0)? } catch { std.os.Errno { code } => -code }
+    if fd < 0 {
+        // It can still go if nothing is in it.
+        if asks && !rm_asks(mut c, mut j, "attempt removal of inaccessible ", "directory", path, false) { return .Kept }
+        if files_unlink(dir, name, AS_FOLDER) == 0 {
+            if j.say { c.out.push_bytes(named("removed directory ", path)); c.out.push_byte('\n') }
+            return .Gone
+        }
+        rm_failed(mut c, path, -fd)
+        return .Failed
+    }
+    if !(cp_look_fd(fd).id == a.id) { let _ = Sys.sys_close(fd); rm_failed(mut c, path, ENOENT); return .Failed }
+    let names = files_names(fd, mut j.batch)
+    if names.code != 0 { rm_failed(mut c, path, names.code); let _ = Sys.sys_close(fd); return .Failed }
+    // An empty one gets a single question. Whoever keeps it keeps the folders above it, too.
+    if names.all.len() == 0 && asks && !rm_asks(mut c, mut j, "remove ", "directory", path, shut) { let _ = Sys.sys_close(fd); return .Closed }
+    if names.all.len() > 0 && asks && !rm_asks(mut c, mut j, "descend into ", "directory", path, shut) { let _ = Sys.sys_close(fd); return .Closed }
+    let good = true
+    // A folder that somebody wants to keep keeps the ones above it.
+    let stays = false
+    let len = path.len()
+    let cut = names_unslashed(path, len)
+    if cut == 0 { cut = 1 }
+    path.truncate(cut)
+    j.depth += 1
+    files_deep(j.depth)
+    for n in names.all {
+        files_join(mut path, names.text.view_range(n.at, n.end - 1))
+        match rm_item(mut c, mut j, fd, names.text.view_range(n.at, n.end), mut path, false) {
+            .Failed => good = false
+            .Closed => stays = true
+            _ => {}
+        }
+        path.truncate(cut)
+    }
+    j.depth -= 1
+    while path.len() < len { path.push_byte('/') }
+    let _ = Sys.sys_close(fd)
+    // What is in the way was told already.
+    if !good { return .Failed }
+    if stays { return .Closed }
+    if asks && names.all.len() > 0 && !rm_asks(mut c, mut j, "remove ", "directory", path, shut) { return .Kept }
+    rm_end(mut c, j, dir, name, path, true)
+}

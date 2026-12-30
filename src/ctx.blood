@@ -406,6 +406,13 @@ priv fn ctx_lose(mut c: Ctx, code: i32) needs { Sys, std.os.Libc } {
 /// Prints `NAME: TEXT: REASON` to standard error, without the reason if `code` is 0, and sets `status` to 1.
 pub fn Ctx.complain(mut c: Ctx, text: [u8], code: i32) needs { Sys, std.os.Libc } { c.complain_end(text, code, '\n') }
 
+/// The same without a word about the status.
+pub fn Ctx.warn(mut c: Ctx, text: [u8]) needs { Sys, std.os.Libc } {
+    let had = c.status
+    c.complain(text, 0)
+    c.status = had
+}
+
 /// The same with another last byte.
 pub fn Ctx.complain_end(mut c: Ctx, text: [u8], code: i32, end: u8) needs { Sys, std.os.Libc } {
     let all = c.given + c.out.len()

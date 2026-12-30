@@ -136,3 +136,144 @@ priv fn opts_unit(d: [u8]) -> Option<u64> {
     for _k in 0..power { n *= base }
     .Some(n)
 }
+
+/// Reads the words like `parse`, and says itself what is wrong with them or what `--help` asks for. `None` ends the call.
+pub fn demand(mut c: Ctx, skip: u64, shorts: [u8], longs: [Long], help: str, status: u8) -> Option<Parsed> needs { Sys, std.os.Libc } {
+    if parse(c.words, skip, shorts, longs) is .Some(p) { return .Some(move p) }
+    opts_refused(mut c, skip, shorts, longs, help, status)
+    .None
+}
+
+/// Finds the first word that `parse` stopped at.
+priv fn opts_refused(mut c: Ctx, skip: u64, shorts: [u8], longs: [Long], help: str, status: u8) needs { Sys, std.os.Libc } {
+    let early = shorts.len() > 0 && shorts[0] == '+'
+    let m = std.bytes.Bytes.new()
+    let i = skip
+    while i < c.words.len() && m.len() == 0 {
+        let w = c.words[i].clone()
+        i += 1
+        if w.len() < 2 || w.view_of()[0] != '-' { if early { break } else { continue } }
+        let d: [u8] = w.view_of()
+        if d[1] != '-' {
+            for k in 1..d.len() {
+                let .Some(takes) = opts_short(shorts, d[k]) else {
+                    m.push_str("invalid option -- '")
+                    m.push_byte(d[k])
+                    m.push_byte('\'')
+                    break
+                }
+                if takes == .Nothing { continue }
+                if takes == .Value && k + 1 == d.len() {
+                    if i == c.words.len() {
+                        m.push_str("option requires an argument -- '")
+                        m.push_byte(d[k])
+                        m.push_byte('\'')
+                    }
+                    i += 1
+                }
+                break
+            }
+            continue
+        }
+        if d.len() == 2 { break }
+        let eq = std.bytes.find_byte(d, 2, d.len(), '=')
+        let key = d[2..eq]
+        let found: Vec<u64> = []
+        // Behind the tool's own there are two that every tool has.
+        let n = longs.len()
+        for k in 0..n + 2 {
+            let name: [u8] = if k < n { longs[k].name } else if k == n { "help" } else { "version" }
+            if std.bytes.eq(name, key) { found = [k]; break }
+            if std.bytes.starts_with(name, key) { found.push(k) }
+        }
+        let same = true
+        for k in found { if k >= n && found.len() > 1 || k < n && (longs[k].id != longs[found[0]].id || longs[k].takes != longs[found[0]].takes) { same = false } }
+        if found.len() == 0 {
+            m.push_str("unrecognized option '")
+            m.push_bytes(d)
+            m.push_byte('\'')
+        } else if !same {
+            m.push_str("option '")
+            m.push_bytes(d)
+            m.push_str("' is ambiguous; possibilities:")
+            for k in found { m.push_str(" '--"); m.push_bytes(if k < n { longs[k].name } else if k == n { "help" } else { "version" }); m.push_byte('\'') }
+        } else {
+            let k = found[0]
+            let name: [u8] = if k < n { longs[k].name } else if k == n { "help" } else { "version" }
+            let takes: Takes = if k < n { longs[k].takes } else { .Nothing }
+            if eq < d.len() && takes == .Nothing {
+                m.push_str("option '--")
+                m.push_bytes(name)
+                m.push_str("' doesn't allow an argument")
+            } else if eq == d.len() && takes == .Value {
+                if i == c.words.len() {
+                    m.push_str("option '--")
+                    m.push_bytes(name)
+                    m.push_str("' requires an argument")
+                }
+                i += 1
+            } else if k >= n {
+                if k == n { c.put(help) } else { c.put(c.tool.clone()); c.put(b" (bcore)\n") }
+                return
+            }
+        }
+    }
+    // `getopt` names the program as it was called.
+    c.full_name = true
+    let _ = info_try(mut c, mut m)
+    c.full_name = false
+    c.status = status
+}
+
+/// Reports a wrong command line, with the hint where to look. Always true: the call is answered.
+pub fn usage(mut c: Ctx, text: [u8], status: u8) -> bool needs { Sys, std.os.Libc } {
+    let m = own(text)
+    let _ = info_try(mut c, mut m)
+    c.status = status
+    true
+}
+
+/// A word in the quotes that aren't meant for a shell: curly ones in UTF-8.
+pub fn said(word: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let utf8 = utf8_locale() ?? true
+    if launch_quoted(word, utf8) is .Some(b) { return b.clone() }
+    let b = own(if utf8 { "‘" } else { "'" })
+    b.push_bytes(word)
+    b.push_str(if utf8 { "’" } else { "'" })
+    b
+}
+
+/// Which of `names` a value means, whole or shortened. Names for the same thing share an entry, with `|` between them.
+pub fn choice(mut c: Ctx, value: [u8], names: [str], what: str, status: u8) -> Option<u64> needs { Sys, std.os.Libc } {
+    let found: Option<u64> = .None
+    let several = false
+    for k in 0..names.len() {
+        let all: [u8] = names[k]
+        let at: u64 = 0
+        while at < all.len() {
+            let end = std.bytes.find_byte(all, at, all.len(), '|')
+            if std.bytes.eq(all[at..end], value) { return .Some(k) }
+            if std.bytes.starts_with(all[at..end], value) { if found is .Some(f) && f != k { several = true }; found = .Some(k) }
+            at = end + 1
+        }
+    }
+    if found is .Some(k) && !several { return .Some(k) }
+    let m = own(if several { "ambiguous argument " } else { "invalid argument " })
+    m.push_bytes(said(value))
+    m.push_str(" for ")
+    m.push_bytes(said(what))
+    m.push_str("\nValid arguments are:")
+    for name in names {
+        let all: [u8] = name
+        m.push_str("\n  - ")
+        let at: u64 = 0
+        while at < all.len() {
+            let end = std.bytes.find_byte(all, at, all.len(), '|')
+            if at > 0 { m.push_str(", ") }
+            m.push_bytes(said(all[at..end]))
+            at = end + 1
+        }
+    }
+    let _ = usage(mut c, m, status)
+    .None
+}

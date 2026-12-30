@@ -19,7 +19,7 @@ def folder(d, tool, r):
     fuzz.setup(d, data)
 
 def call(binary, tool, args, d, env, inp, log=None):
-    pre = ["strace", "-f", "-qq", "-e", "trace=execve", "-e", "signal=none", "-o", log, "bash", "-c", 'exec -a "$0" "$@"', tool, binary] if log else ["bash", "-c", 'exec -a "$0" "$@"', tool, binary]
+    pre = [change.STRACE, "-f", "-qq", "-e", "trace=execve", "-e", "signal=none", "-o", log, "bash", "-c", 'exec -a "$0" "$@"', tool, binary] if log else ["bash", "-c", 'exec -a "$0" "$@"', tool, binary]
     try: return change.limited(pre + args, 10, inp, cwd=d, env={"PATH": "/usr/bin:/bin", "TMPDIR": "/dev/shm", **env})
     except subprocess.TimeoutExpired: return ("timeout",)
 
@@ -49,7 +49,7 @@ def share(a):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument("ours"); ap.add_argument("originals"); ap.add_argument("--tools"); ap.add_argument("--share", type=int)
     a = ap.parse_args(); ours = os.path.abspath(a.ours); pick = set(a.tools.split(",")) if a.tools else None
-    with cf.ProcessPoolExecutor(os.cpu_count()) as ex:
+    with cf.ProcessPoolExecutor(len(os.sched_getaffinity(0))) as ex:
         if a.share:
             tools = [t for t in list(fuzz.GEN) + change.TOOLS if t != "handover" and (not pick or t in pick)]; got = {}
             for t, n, m in ex.map(share, [(ours, t, s, a.share // 8 + 1) for t in tools for s in range(8)]): x = got.setdefault(t, [0, 0]); x[0] += n; x[1] += m

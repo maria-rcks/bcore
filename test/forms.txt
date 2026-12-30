@@ -296,6 +296,37 @@ cp x new
 cp bits new
 cp link new
 cp 'sp ace' new
+cp -r dir new
+cp -R dir full other/
+cp -a dir new
+cp -a dir/. other
+cp -rv dir new
+cp -p x new
+cp -av x bits other
+cp -n a b
+cp -nv a new
+cp -u a b
+cp -uv a new
+cp -rL dir new
+cp -rP dlink new
+cp -d link new
+cp -t other a b
+cp -rt other dir
+cp -T a b
+cp -rT dir new
+cp --preserve=mode,timestamps x new
+cp --reflink=auto big new
+cp --sparse=always big new
+cp --parents dir/sub/deep/z other
+cp -l a new
+cp -s a new
+cp -b a b
+cp -i a b
+cp -rf dir other
+cp --bogus a b
+cp gone new
+cp dir new
+cp dir dir/new -r
 mv a new
 mv a b
 mv -f a b
@@ -304,7 +335,27 @@ mv dir other
 mv big full
 mv dir new
 mv link new
+mv -n a b
+mv -nv a new
+mv -v a new
+mv -u a b
+mv -t other a b
+mv -T dir new
+mv -b a b
+mv -i a b
+mv gone new
+mv dir dir/sub
+mv --no-target-directory a b
 rm a
+rm -v a b
+rm -rv dir
+rm -i a
+rm -ri dir
+rm -I a b
+rm -d other
+rm gone
+rm dir
+rm -r .
 rm -f a b gone
 rm -r dir
 rm -rf dir full gone

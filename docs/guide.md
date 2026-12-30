@@ -151,6 +151,24 @@ bcore checks the whole argument list and opens the files without following links
 
 Options beyond `--`, symbolic names, an implied login group (`UID:`), links in any path component, directories, special files and calls that run out of file descriptors go to the original before any changes. Without an original, `chown --help` gives a short usage message and unsupported calls exit 127. The comparison tests run as an ordinary user. Privileged ownership transfers and root-specific handling of special bits remain unverified.
 
+## Copying, moving and removing
+
+`cp`, `mv` and `rm` have all options of GNU 9.7 and never start the original. `cp -a`, `cp -r` and moves to another disk keep hard links between the files they copy, holes in sparse files, times to the nanosecond, owners, extended attributes and access lists, as far as the options ask for them and the disk can hold them.
+
+Both sides of a copy are walked through open folders, so a name that somebody swaps for a link meanwhile leads nowhere else. A file that was replaced between being looked at and being opened is reported and skipped. New files and folders are closed to others until they have their owner. `mv` removes a source from another disk only once all of the operand has been copied, and then only the files that it copied itself: what somebody put beside them in the meantime stays, and `mv` says that the folder isn't empty.
+
+In a few places bcore is more careful than GNU 9.7, and so differs:
+
+| Call | GNU | bcore |
+|---|---|---|
+| `cp -rL link folder`, where `link` leads to `folder` | nests copies until no path is long enough | stops at the first one and says so |
+| `cp -r folder ''`, and some other options with an empty target | copies into the current folder | an error |
+| `mv -b --update=none a new` | moves the file, then complains about the options | only complains |
+| `cp -b file link`, where the link leads to the file | renames the file and can't find it any more | says that both are the same file |
+| `mv -b` when the move fails after the backup | can leave the old file under the backup's name | puts it back |
+
+`--context` and `-Z` need a kernel with SELinux and are ignored like in GNU without one.
+
 ## Known differences
 
 An independent check found these, and they aren't fixed yet.
