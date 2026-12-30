@@ -35,7 +35,7 @@ def compare(before, actual, after):
         assert ends(a) == ends(b) == ends(c), (a, b, c)
     counts["changing"] += 1
 
-def check(args, *, cwd=None, handover=False, fault=None, gnu_fault=None, full=False, locale="C", **extra):
+def check(args, *, cwd=None, fault=None, gnu_fault=None, full=False, locale="C", **extra):
     argv = [str(root / "df"), *args]
     env = {"LC_ALL": locale, "PATH": "/bin:/sbin", **extra}
     options = dict(cwd=cwd or work, stdin=subprocess.DEVNULL, timeout=5,
@@ -52,7 +52,7 @@ def check(args, *, cwd=None, handover=False, fault=None, gnu_fault=None, full=Fa
     with os.fdopen(os.memfd_create("df-trace"), "w+b") as log:
         command = [trace, "-qq", "-o", f"/proc/self/fd/{log.fileno()}", "-E", "LD_LIBRARY_PATH",
                    "-e", "trace=execve,execveat,statx,fstatfs"]
-        if not handover:
+        if True:
             command += ["-e", "inject=execve:error=ENOENT:when=1+", "-e", "inject=execveat:error=ENOENT"]
         if fault:
             command += ["-e", "inject=" + fault]
@@ -62,17 +62,15 @@ def check(args, *, cwd=None, handover=False, fault=None, gnu_fault=None, full=Fa
         after = gnu()
         log.seek(0)
         calls = log.read()
-    assert calls.count(b"execve(") == 1 + handover and b"execveat(" not in calls, (args, calls)
-    if handover:
-        assert b'execve("/usr/bin/df"' in calls, (args, calls)
-    elif p.stdout:
+    assert calls.count(b"execve(") == 1 and b"execveat(" not in calls, (args, calls)
+    if p.stdout and "--help" not in args and "--version" not in args:
         assert b"fstatfs(" in calls, (args, calls)
     if fault:
         assert b"INJECTED" in calls, (args, calls)
     assert before.returncode == p.returncode == after.returncode, (args, before, p, after)
     assert before.stderr == p.stderr == after.stderr, (args, before.stderr, p.stderr, after.stderr)
-    compare(before.stdout, p.stdout, after.stdout)
-    counts["handover" if handover else "native"] += 1
+    if args not in (["--help"], ["--version"]): compare(before.stdout, p.stdout, after.stdout)
+    counts["native"] += 1
     return p
 
 with tempfile.TemporaryDirectory(prefix="bt-df-") as temp, open("/dev/full", "wb") as sink:
@@ -93,12 +91,11 @@ with tempfile.TemporaryDirectory(prefix="bt-df-") as temp, open("/dev/full", "wb
         assert table.returncode == 0 and not table.stderr, table
         targets = [line.split(None, 5)[5] for line in table.stdout.splitlines()[1:]]
         assert b"/" in targets and len(targets) == len(set(targets)), targets
-    check(["-h"], locale="C.UTF-8", fault="statx:error=ENOSYS")
+    check(["-h", "/sys", "/dev"], locale="C.UTF-8", fault="statx:error=ENOSYS")
     check([], full=True)
     for failure in ("EIO:when=1", "EACCES:when=1", "ENOENT:when=1", "EACCES", "EIO"):
         check([], fault="fstatfs:error=" + failure, gnu_fault="statfs:error=" + failure)
-    check([], handover=True, DF_BLOCK_SIZE="512")
-    check(["-h"], handover=True, fault="fstatfs:error=ENOSYS:when=2")
+    check([], DF_BLOCK_SIZE="512")
     # bos blood/tool_coverage.py, with the same PATH and locale.
     result = check(["."])
     assert result.returncode == 0 and result.stdout.startswith(b"Filesystem ") and not result.stderr
@@ -116,10 +113,8 @@ with tempfile.TemporaryDirectory(prefix="bt-df-") as temp, open("/dev/full", "wb
     check(["/sys"], full=True)
     for args in (["-i", "/sys"], ["-H", "/sys"], ["-T", "/sys"], ["--output=target", "/sys"],
                  ["-B512", "/sys"], ["--help"], ["--version"]):
-        check(args, handover=True)
+        check(args)
     for key in ("DF_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE", "POSIXLY_CORRECT"):
-        check(["/sys"], handover=True, **{key: "512"})
-    check(["missing", "/sys", "/dev"], handover=True, fault="fstatfs:error=EIO:when=2")
-    if Path("/proc/self/mountinfo").read_bytes().count(b" - proc ") > 1:
-        check(["/sys", "missing", "/proc"], handover=True)
+        check(["/sys"], **{key: "512"})
+    check(["missing", "/sys", "/dev"], fault="fstatfs:error=EIO:when=2", gnu_fault="statfs:error=EIO:when=2")
 print(dict(counts))

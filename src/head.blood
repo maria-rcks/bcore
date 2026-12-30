@@ -5,13 +5,15 @@ namespace bcore
 /// What to print of each file. `bytes` counts bytes instead of lines, `leave` leaves out the end.
 priv struct HeadWant { count: u64 = 10, bytes: bool = false, leave: bool = false, eol: u8 = '\n' }
 
+priv const HEAD_HELP: str = "Usage: head [OPTION]... [FILE]...\nWrite the first 10 lines of each FILE, or of standard input for none or -.\n\n  -n, --lines=[-]N  the first N lines, or all but the last N\n  -c, --bytes=[-]N  the same for bytes\n  -q, --quiet, --silent  no names; -v, --verbose  always with names\n  -z, --zero-terminated  lines end in a NUL\n\nN may end in b (512), kB (1000), K (1024), MB, M and so on.\n"
+
 pub fn head(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let want = HeadWant { count: 10 }
     let titles: Option<bool> = .None
     let skip: u64 = 1
     // `-5`, `-5c` and `-2kv` count only as the first word.
     if c.words.len() > 1 && lines_digits(c.words[1], 1) > 1 && c.words[1].view_of()[0] == '-' {
-        if !head_old(c.words[1], mut want, mut titles) { return false }
+        if !head_old(mut c, c.words[1].clone(), mut want, mut titles) { return true }
         skip = 2
     }
     let longs = [
@@ -19,16 +21,17 @@ pub fn head(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "quiet", takes: .Nothing, id: 'q' }, Long { name: "silent", takes: .Nothing, id: 'q' },
         Long { name: "verbose", takes: .Nothing, id: 'v' }, Long { name: "zero-terminated", takes: .Nothing, id: 'z' },
     ]
-    let .Some(p) = parse(c.words, skip, b"c:n:qvz", longs) else { return false }
+    let p = demand_part(c, skip, b"c:n:qvz", longs)
     for h in p.hits {
         if h.value is .Some(v) {
             let t: [u8] = v.view_of()
             want.bytes = h.id == 'c'
             want.leave = t.len() > 0 && t[0] == '-'
-            let .Some(n) = count_of(if want.leave { t[1..] } else { t }) else { return false }
+            let .Some(n) = count_of(if want.leave { t[1..] } else { t }) else { return misread(mut c, if want.bytes { "invalid number of bytes: " } else { "invalid number of lines: " }, if want.leave { t[1..] } else { t }, 0) }
             want.count = n
         } else if h.id == 'z' { want.eol = 0 } else { titles = .Some(h.id == 'v') }
     }
+    if p.broken { return refuse(mut c, skip, b"c:n:qvz", longs, HEAD_HELP, 1) }
     if p.rest.len() == 0 { p.rest.push(own(b"-")) }
     c.werr = "error writing 'standard output'"
     let titled = titles ?? (p.rest.len() > 1)
@@ -48,9 +51,9 @@ pub fn head(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
 }
 
 /// The old spelling: a number, then letters for the unit and the options. Later letters win.
-priv fn head_old(w: [u8], mut want: HeadWant, mut titles: Option<bool>) -> bool {
+priv fn head_old(mut c: Ctx, w: [u8], mut want: HeadWant, mut titles: Option<bool>) -> bool needs { Sys, std.os.Libc } {
     let i = lines_digits(w, 1)
-    let .Some(n) = count_of(w[1..i]) else { return false }
+    let n = count_of(w[1..i]) ?? 0
     let unit: u64 = 1
     while i < w.len() {
         match w[i] {
@@ -62,7 +65,7 @@ priv fn head_old(w: [u8], mut want: HeadWant, mut titles: Option<bool>) -> bool 
             'q' => { titles = .Some(false) }
             'v' => { titles = .Some(true) }
             'z' => { want.eol = 0 }
-            _ => return false
+            _ => { let _ = opts_trailing(mut c, w[i]); return false }
         }
         i += 1
     }

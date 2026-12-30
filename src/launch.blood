@@ -58,57 +58,6 @@ priv fn Hunt.failed(mut h: Hunt, code: i32) {
 
 priv fn Hunt.why(h: Hunt) -> i32 { if h.denied { EACCES } else { h.code } }
 
-/// Whether the command is an ordinary program, so that starting it all but can't fail.
-priv fn launch_sure(name: [u8], path: Option<std.bytes.Bytes>) -> bool needs { Sys, std.os.Libc } {
-    let h = Hunt.new(name, path)
-    let .Some(file) = h.next() else { return false }
-    let .Some(i) = path_info(file) else { return false }
-    i.regular() && may(file, 1)
-}
-
-/// The command in quotes as messages show it: curly ones in UTF-8, straight ones otherwise. `None` for
-/// characters of which only the original knows whether they can be printed.
-priv fn launch_quoted(name: [u8], utf8: bool) -> Option<std.bytes.Bytes> {
-    let b = own(if utf8 { "‘" } else { "'" })
-    let i: u64 = 0
-    while i < name.len() {
-        let c = name[i]
-        i += 1
-        if c >= 128 && utf8 {
-            // Latin letters with accents; past them it takes a table.
-            if c < 0xc3 || c > 0xc8 || utf8_len(name, i - 1) != 2 { return .None }
-            b.push_byte(c)
-            b.push_byte(name[i])
-            i += 1
-        } else if c == '\\' || (c == '\'' && !utf8) {
-            b.push_byte('\\')
-            b.push_byte(c)
-        } else if c >= 7 && c <= 13 {
-            b.push_byte('\\')
-            b.push_byte(b"abtnvfr"[(c - 7).to_u64()])
-        } else if c < 32 || c > 126 {
-            b.push_byte('\\')
-            b.push_byte('0' + (c >> 6))
-            b.push_byte('0' + ((c >> 3) & 7))
-            b.push_byte('0' + (c & 7))
-        } else {
-            b.push_byte(c)
-        }
-    }
-    b.push_str(if utf8 { "’" } else { "'" })
-    .Some(b)
-}
-
-/// The quoted command for a message that may be needed once this process has changed. `None` hands over:
-/// the words aren't certain, and neither is it that they won't be needed.
-priv fn launch_words(name: [u8], path: Option<std.bytes.Bytes>) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
-    let utf8 = utf8_locale()
-    let words = launch_quoted(name, utf8 ?? true)
-    if utf8 is .Some(_) && words is .Some(_) { return words }
-    if !launch_sure(name, path) { return .None }
-    .Some(words ?? own(name))
-}
-
 /// Reports a command that couldn't be started.
 priv fn launch_failed(mut c: Ctx, before: str, quoted: [u8], code: i32) needs { Sys, std.os.Libc } {
     let m = own(before)
@@ -124,11 +73,11 @@ priv fn launch_script(file: [u8], words: Vec<std.bytes.Bytes>, from: u64) -> Vec
     all
 }
 
-/// Becomes the command `words[from..]`, or answers why it can't. Without `vars` the environment stays
+/// Becomes the command `name` with `words[from..]`, or answers why it can't. Without `vars` the environment stays
 /// as it is.
-priv fn launch_become(words: Vec<std.bytes.Bytes>, from: u64, vars: Option<CWords>, path: Option<std.bytes.Bytes>) -> i32 needs { Sys, std.os.Libc } {
+priv fn launch_become(name: [u8], words: Vec<std.bytes.Bytes>, from: u64, vars: Option<CWords>, path: Option<std.bytes.Bytes>) -> i32 needs { Sys, std.os.Libc } {
     let args = CWords.new(words, from)
-    let h = Hunt.new(words[from], path)
+    let h = Hunt.new(name, path)
     while h.next() is .Some(file) {
         let code = launch_exec(file, args, vars)
         if code == ENOEXEC {
@@ -186,12 +135,8 @@ pub fn printenv(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     c.werr_status = 2
     let shorts: [u8] = b"+0"
     let longs = [Long { name: "null", takes: .Nothing, id: '0' }]
-    let .Some(p) = parse(c.words, 1, shorts, longs) else {
-        let handled = info_option(mut c, shorts, longs, "Usage: printenv [-0 | --null] [NAME]...\nPrint each named value, or all NAME=value pairs. Use -0 to end each with NUL.\nExit with status 1 if any name is missing, 2 on error.\n")
-        if c.status == 1 { c.status = 2 }
-        return handled
-    }
-    let .Some(vars) = env_entries() else { return false }
+    let .Some(p) = demand(mut c, 1, shorts, longs, "Usage: printenv [-0 | --null] [NAME]...\nPrint each named value, or all NAME=value pairs. Use -0 to end each with NUL.\nExit with status 1 if any name is missing, 2 on error.\n", 2) else { return true }
+    let vars = env_entries() ?? []
     let end: u8 = if p.hits.len() == 0 { '\n' } else { 0 }
     if p.rest.len() == 0 {
         for v in vars { printenv_record(mut c, v, end) }
@@ -228,51 +173,212 @@ priv fn printenv_record(mut c: Ctx, value: [u8], end: u8) needs { Sys, std.os.Li
     c.out.push_byte(end)
 }
 
-pub fn env(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
-    // The forms with `id: 0` are the original's, but their names decide what may be shortened.
-    let longs = [
+priv const ENV_HELP: str = "Usage: env [OPTION]... [-] [NAME=VALUE]... [COMMAND [WORD]...]\nRun COMMAND with a changed environment, or print the environment.\n\n  -i, --ignore-environment, -  begin with nothing; -u, --unset=NAME  without NAME\n  -C, --chdir=DIR  in the folder DIR; -a, --argv0=NAME  as if called NAME\n  -S, --split-string=TEXT  take options and words from TEXT, for the first line of a script\n  -0, --null  end each entry with a NUL; -v, --debug  say what is done\n      --ignore-signal[=LIST], --default-signal[=LIST], --block-signal[=LIST]  what COMMAND does about signals\n      --list-signal-handling  show the signals that aren't handled as usual\n"
+priv const ENV_SHORTS: [u8] = b"+i0u:C:a:S:v"
+
+priv fn env_longs() -> [Long; 11] {
+    [
         Long { name: "ignore-environment", takes: .Nothing, id: 'i' }, Long { name: "null", takes: .Nothing, id: '0' },
         Long { name: "unset", takes: .Value, id: 'u' }, Long { name: "chdir", takes: .Value, id: 'C' },
-        Long { name: "argv0", takes: .Value, id: 0 }, Long { name: "split-string", takes: .Value, id: 0 }, Long { name: "debug", takes: .Nothing, id: 0 },
-        Long { name: "default-signal", takes: .Maybe, id: 0 }, Long { name: "ignore-signal", takes: .Maybe, id: 0 },
-        Long { name: "block-signal", takes: .Maybe, id: 0 }, Long { name: "list-signal-handling", takes: .Nothing, id: 0 },
+        Long { name: "argv0", takes: .Value, id: 'a' }, Long { name: "split-string", takes: .Value, id: 'S' }, Long { name: "debug", takes: .Nothing, id: 'v' },
+        Long { name: "default-signal", takes: .Maybe, id: 1 }, Long { name: "ignore-signal", takes: .Maybe, id: 2 },
+        Long { name: "block-signal", takes: .Maybe, id: 3 }, Long { name: "list-signal-handling", takes: .Nothing, id: 4 },
     ]
-    let .Some(p) = parse(c.words, 1, b"+i0u:C:", longs) else { return false }
+}
+
+/// Writes to standard error at once, as `-v` asks.
+priv fn env_note(text: [u8]) needs { Sys, std.os.Libc } { let _ = try write_all(2, text) }
+
+/// Puts what `-S` holds in its place, until there is none left. False after saying what is wrong.
+priv fn env_split(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = env_longs()
+    let i: u64 = 1
+    let loud = false
+    while i < c.words.len() {
+        let w = c.words[i].clone()
+        let d = w.view_of()
+        if d.len() < 2 || d[0] != '-' || d.len() == 2 && d[1] == '-' { return true }
+        // What stands in front of the `S`, how far its text begins into the word, and whether it is the next one.
+        let before = std.bytes.Bytes.new()
+        let found = false
+        let next = false
+        let text = std.bytes.Bytes.new()
+        if d[1] == '-' {
+            let eq = std.bytes.find_byte(d, 2, d.len(), '=')
+            let .Some(k) = opts_long(d[2..eq], longs) else { return true }
+            if longs[k].id == 'v' { loud = true }
+            if longs[k].id == 'S' { found = true; next = eq == d.len(); if !next { text.push_bytes(d[eq + 1..]) } }
+            else if longs[k].takes == .Value && eq == d.len() { i += 1 }
+        } else {
+            for k in 1..d.len() {
+                if d[k] == 'v' { loud = true }
+                if d[k] == 'S' { found = true; before.push_bytes(d[..k]); next = k + 1 == d.len(); text.push_bytes(d[k + 1..]); break }
+                if d[k] == 'u' || d[k] == 'C' || d[k] == 'a' { if k + 1 == d.len() { i += 1 }; break }
+            }
+        }
+        i += 1
+        if !found { continue }
+        if next { if i == c.words.len() { return true }; text = c.words[i].clone(); i += 1 }
+        let words: Vec<std.bytes.Bytes> = []
+        if !env_words(mut c, text, mut words) { return false }
+        if loud {
+            let m = own(b"split -S:  ")
+            m.push_bytes(said(text))
+            for k in 0..words.len() { m.push_str(if k == 0 { "\n into:    " } else { "\n     &    " }); m.push_bytes(said(words[k])) }
+            m.push_byte('\n')
+            env_note(m)
+        }
+        // The options before it have been read already and are read once more.
+        let all: Vec<std.bytes.Bytes> = []
+        let used: u64 = if next { 2 } else { 1 }
+        for k in 0..i - used { all.push(c.words[k].clone()) }
+        let from = all.len()
+        if before.len() > 1 { all.push(move before) }
+        for x in words { all.push(x.clone()) }
+        for k in i..c.words.len() { all.push(c.words[k].clone()) }
+        c.words = move all
+        i = from
+        // Only what is new can hold another one.
+    }
+    true
+}
+
+/// Takes the text of `-S` apart, as a shell would in its simplest cases.
+priv fn env_words(mut c: Ctx, t: [u8], mut words: Vec<std.bytes.Bytes>) -> bool needs { Sys, std.os.Libc } {
+    let word = std.bytes.Bytes.new()
+    let open = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t[i]
+        i += 1
+        if quote == 0 && std.bytes.is_space(b) {
+            if open { words.push(std.mem.take(mut word)); open = false }
+            continue
+        }
+        if quote == 0 && b == '#' && !open { break }
+        if (b == '"' || b == '\'') && (quote == 0 || quote == b) { quote = if quote == 0 { b } else { 0 }; open = true; continue }
+        if b == '\\' && !(quote == '\'' && !(i < t.len() && (t[i] == '\\' || t[i] == '\''))) {
+            if i == t.len() { c.complain("invalid backslash at end of string in -S", 0); c.status = 125; return false }
+            let x = t[i]
+            i += 1
+            if x == '_' && quote == 0 { if open { words.push(std.mem.take(mut word)); open = false }; continue }
+            if x == 'c' {
+                if quote == '"' { c.complain("'\\c' must not appear in double-quoted -S string", 0); c.status = 125; return false }
+                break
+            }
+            let y: u8 = match x { '_' => ' ', 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, '"' | '#' | '$' | '\'' | '\\' => x, _ => 0 }
+            if y == 0 {
+                let m = own(b"invalid sequence '\\")
+                m.push_byte(x)
+                m.push_str("' in -S")
+                c.complain(m, 0)
+                c.status = 125
+                return false
+            }
+            word.push_byte(y)
+            open = true
+            continue
+        }
+        if b == '$' && quote != '\'' {
+            let e = i + 1
+            while e < t.len() && ((t[e] | 32) >= 'a' && (t[e] | 32) <= 'z' || t[e] == '_' || e > i + 1 && t[e] >= '0' && t[e] <= '9') { e += 1 }
+            if i >= t.len() || t[i] != '{' || e == i + 1 || e >= t.len() || t[e] != '}' {
+                let m = own(b"only ${VARNAME} expansion is supported, error at: ")
+                m.push_bytes(t[i - 1..])
+                c.complain(m, 0)
+                c.status = 125
+                return false
+            }
+            let name = own(t[i + 1..e])
+            i = e + 1
+            for entry in env_entries() ?? [] {
+                if entry.len() > name.len() && std.bytes.starts_with(entry, name) && entry.byte(name.len()) == '=' { word.push_bytes(entry.view_range(name.len() + 1, entry.len())); open = true; break }
+            }
+            continue
+        }
+        word.push_byte(b)
+        open = true
+    }
+    if quote != 0 && i >= t.len() { c.complain("no terminating quote in -S string", 0); c.status = 125; return false }
+    if open { words.push(move word) }
+    true
+}
+
+/// What `env` makes of each signal: 1 for the default, 2 to ignore it, and in `held` 1 to let it through and 2 to block it. `sure` marks
+/// those that were named.
+priv struct EnvSignals { acts: [u8; 65] = [0; 65], held: [u8; 65] = [0; 65], sure: [bool; 65] = [false; 65] }
+
+priv fn env_signals(mut c: Ctx, mut s: EnvSignals, act: u8, list: Option<std.bytes.Bytes>) -> bool needs { Sys, std.os.Libc } {
+    let .Some(v) = list else {
+        for k in 1..65 { if k != 32 && k != 33 { if act == 3 { s.held[k] = 2 } else { s.acts[k] = act; s.sure[k] = false; if act == 1 { s.held[k] = 1 } } } }
+        return true
+    }
+    let at: u64 = 0
+    while at < v.len() {
+        let e = std.bytes.find_byte(v, at, v.len(), ',')
+        let one = own(v.view_range(at, e))
+        at = e + 1
+        if one.len() == 0 { continue }
+        let sig = sig_of(one) ?? 0
+        if sig <= 0 { let m = said(one); m.push_str(": invalid signal"); return !usage(mut c, m, 125) }
+        let k = sig.to_u64()
+        if act == 3 { s.held[k] = 2 } else { s.acts[k] = act; s.sure[k] = true; if act == 1 { s.held[k] = 1 } }
+    }
+    true
+}
+
+pub fn env(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
+    let longs = env_longs()
+    if !env_split(mut c) { return true }
+    let p = demand_part(c, 1, ENV_SHORTS, longs)
     let empty = false
+    let loud = false
     let end: u8 = '\n'
     let gone: Vec<std.bytes.Bytes> = []
     let folder: Option<std.bytes.Bytes> = .None
+    let as_: Option<std.bytes.Bytes> = .None
+    let signals = EnvSignals {}
+    let touched = false
+    let lists = false
     for h in p.hits {
         match h.id {
             'i' => { empty = true }
+            'v' => { loud = true }
             '0' => { end = 0 }
-            'u' => {
-                let key = if h.value is .Some(v) { v.clone() } else { return false }
-                if key.len() == 0 || std.bytes.find_byte(key.view_of(), 0, key.len(), '=') < key.len() { return false }
-                key.push_byte('=')
-                gone.push(move key)
-            }
-            'C' => { if h.value is .Some(v) { folder = .Some(v.clone()) } }
-            _ => { return false }
+            'u' => gone.push(own(h.value ?? std.bytes.Bytes.new()))
+            'C' => { folder = h.value.clone() }
+            'a' => { as_ = h.value.clone() }
+            4 => { lists = true }
+            1 | 2 | 3 => { touched = true; if !env_signals(mut c, mut signals, h.id, h.value) { return true } }
+            _ => {}
         }
     }
+    if p.broken { return refuse(mut c, 1, ENV_SHORTS, longs, ENV_HELP, 125) }
     let at: u64 = 0
     if p.rest.len() > 0 && std.bytes.eq(p.rest[0], b"-") { empty = true; at = 1 }
+    if empty && loud { env_note(b"cleaning environ\n") }
     let sets = at
     while at < p.rest.len() && std.bytes.find_byte(p.rest[at].view_of(), 0, p.rest[at].len(), '=') < p.rest[at].len() { at += 1 }
     let runs = at < p.rest.len()
-    if runs && end == 0 { return false }
-    if !runs && folder is .Some(_) { return false }
+    if runs && end == 0 { return usage(mut c, "cannot specify --null (-0) with command", 125) }
+    if !runs && folder is .Some(_) { return usage(mut c, "must specify command with --chdir (-C)", 125) }
+    if !runs && as_ is .Some(_) { return usage(mut c, "must specify command with --argv0 (-a)", 125) }
 
     let same = !empty && gone.len() == 0 && at == sets
     let vars: Vec<std.bytes.Bytes> = []
-    if !empty && !(same && runs) {
-        let .Some(all) = env_entries() else { return false }
-        vars = move all
+    if !empty && !(same && runs) { vars = env_entries() ?? [] }
+    for name in gone {
+        if empty { continue }
+        if loud { let m = own(b"unset:    "); m.push_bytes(name); m.push_byte('\n'); env_note(m) }
+        if name.len() == 0 || std.bytes.find_byte(name, 0, name.len(), '=') < name.len() { let _ = misread(mut c, "cannot unset ", name, 22); c.status = 125; return true }
+        let key = name.clone()
+        key.push_byte('=')
+        vars.retain({ v => !env_sets(v, key) })
     }
-    for key in gone { vars.retain({ v => !env_sets(v, key) }) }
     for i in sets..at {
         let new: [u8] = p.rest[i].view_of()
+        if loud { let m = own(b"setenv:   "); m.push_bytes(new); m.push_byte('\n'); env_note(m) }
         let key = new[0..std.bytes.find_byte(new, 0, new.len(), '=') + 1]
         let k: u64 = 0
         while k < vars.len() && !env_sets(vars[k], key) { k += 1 }
@@ -288,26 +394,35 @@ pub fn env(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         }
         return true
     }
+    if touched && !env_signals_set(mut c, signals, loud) { return true }
+    if lists { env_signals_shown() }
+    if folder is .Some(dir) {
+        if loud { let m = own(b"chdir:    "); m.push_bytes(quoted(dir, true)); m.push_byte('\n'); env_note(m) }
+        let code = try { let _ = Sys.sys_chdir(cpath(dir).view_of())?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 {
+            let m = own(b"cannot change directory to ")
+            m.push_bytes(quoted(dir, true))
+            c.complain(m, code)
+            c.status = 125
+            return true
+        }
+    }
     let path = if same { env_get("PATH\0") } else { env_path(vars) }
     let name = p.rest[at].clone()
-    let shown: Option<std.bytes.Bytes> = .None
-    if folder is .Some(dir) {
-        // Relative entries of `PATH` count from the new folder, so nothing can be looked up before.
-        let .Some(utf8) = utf8_locale() else { return false }
-        shown = launch_quoted(name, utf8)
-        if shown is .None { return false }
-        let ok = try { Sys.sys_chdir(cpath(dir).view_of())? == 0 } catch { std.os.Errno { .. } => false }
-        if !ok { return false }
+    if as_ is .Some(other) {
+        if loud { let m = own(b"argv0:     "); m.push_bytes(quoted(other, true)); m.push_byte('\n'); env_note(m) }
+        p.rest[at] = other.clone()
+    }
+    if loud {
+        let m = own(b"executing: ")
+        m.push_bytes(name)
+        for k in at..p.rest.len() { m.push_str("\n   arg["); m.push_u64(k - at); m.push_str("]= "); m.push_bytes(said(p.rest[k])) }
+        m.push_byte('\n')
+        env_note(m)
     }
     let block: Option<CWords> = if same { .None } else { .Some(CWords.new(vars, 0)) }
-    let code = launch_become(p.rest, at, block, path)
-    // Without a new folder this process is as it was, and the original can still word the failure.
-    if shown is .None {
-        let .Some(utf8) = utf8_locale() else { return false }
-        shown = launch_quoted(name, utf8)
-    }
-    let .Some(q) = shown else { return false }
-    launch_failed(mut c, "", q, code)
+    let code = launch_become(name, p.rest, at, block, path)
+    launch_failed(mut c, "", said(name), code)
     if code == ENOENT {
         let blank = false
         for b in name.view_of() { if b == ' ' || (b >= 9 && b <= 13) { blank = true } }
@@ -319,27 +434,112 @@ pub fn env(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
     true
 }
 
-pub fn nice(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
-    // `-5` is an old spelling of `-n 5`; `parse` knows no such option and hands it over.
-    let .Some(p) = parse(c.words, 1, b"+n:", [Long { name: "adjustment", takes: .Value, id: 'n' }]) else { return false }
-    if p.rest.len() == 0 { return false }
-    let by: i32 = 10
-    for h in p.hits {
-        let .Some(v) = h.value else { return false }
-        let text: [u8] = v.view_of()
-        if text.len() == 0 || text.len() > 4 { return false }
-        by = 0
-        for d in text {
-            if d < '0' || d > '9' { return false }
-            by = by * 10 + (d - '0').to_i32()
+priv fn env_signals_set(mut c: Ctx, s: EnvSignals, loud: bool) -> bool needs { Sys, std.os.Libc } {
+    let more = sig_set(0)
+    let old = sig_set(0)
+    for k in 1..65 {
+        if s.acts[k] != 0 {
+            // The handler, the flags, where to return to and the signals held meanwhile.
+            let set: [u64; 4] = [if s.acts[k] == 2 { 1 } else { 0 }, 0, 0, 0]
+            let code: i32 = try { let _ = Sys.sys_signal_to(13, k.to_i64(), set, 0, 8)?; 0 } catch { std.os.Errno { code } => code }
+            if code != 0 && s.sure[k] {
+                let m = own(b"failed to set signal action for signal ")
+                m.push_u64(k)
+                c.complain(m, code)
+                c.status = 125
+                return false
+            }
+            if loud && code == 0 {
+                let m = own(b"Reset signal ")
+                m.push_bytes(sig_name(k.to_i32()))
+                m.push_str(" (")
+                m.push_u64(k)
+                m.push_str(if s.acts[k] == 2 { ") to IGNORE\n" } else { ") to DEFAULT\n" })
+                env_note(m)
+            }
         }
     }
-    let path = env_get("PATH\0")
-    let .Some(q) = launch_words(p.rest[0], path) else { return false }
-    // The range is 40 levels wide, and libc stops at its end.
-    let _ = Sys.sys_nice(if by > 39 { 39 } else { by })
-    let code = launch_become(p.rest, 0, .None, path)
-    launch_failed(mut c, "", q, code)
+    let less = sig_set(0)
+    for k in 1..65 {
+        if s.held[k] == 0 { continue }
+        if s.held[k] == 2 { more.bits[0] |= sig_bit(k.to_i32()) } else { less.bits[0] |= sig_bit(k.to_i32()) }
+        if loud { let m = own(b"signal "); m.push_bytes(sig_name(k.to_i32())); m.push_str(" ("); m.push_u64(k); m.push_str(if s.held[k] == 2 { ") mask set to BLOCK\n" } else { ") mask set to UNBLOCK\n" }); env_note(m) }
+    }
+    if less.bits[0] != 0 { let _ = Sys.sys_sigprocmask(1, less, mut old) }
+    if more.bits[0] != 0 { let _ = Sys.sys_sigprocmask(0, more, mut old) }
+    true
+}
+
+priv fn env_signals_shown() needs { Sys, std.os.Libc } {
+    let held = sig_set(0)
+    let _ = Sys.sys_sigprocmask(0, sig_set(0), mut held)
+    for k in 1..65 {
+        let now: [u64; 4] = [0; 4]
+        let known = try { let _ = Sys.sys_signal_now(13, k.to_i64(), 0, mut now, 8)?; true } catch { std.os.Errno { .. } => false }
+        let blocked = held.bits[0] >> (k - 1) & 1 != 0
+        if !known || !blocked && now[0] != 1 { continue }
+        let m = own(sig_name(k.to_i32()))
+        while m.len() < 10 { m.push_byte(' ') }
+        m.push_str(if k < 10 { " ( " } else { " (" })
+        m.push_u64(k)
+        m.push_str(if blocked && now[0] == 1 { "): BLOCK,IGNORE\n" } else if blocked { "): BLOCK\n" } else { "): IGNORE\n" })
+        env_note(m)
+    }
+}
+
+priv const NICE_HELP: str = "Usage: nice [OPTION] [COMMAND [WORD]...]\nRun COMMAND with less (or more) of the processor than others get, or print the current level.\n\n  -n, --adjustment=N  add N to the level (10), from -20, the most, to 19, the least\n"
+
+pub fn nice(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
+    let longs = [Long { name: "adjustment", takes: .Value, id: 'n' }]
+    let by: Option<std.bytes.Bytes> = .None
+    // `-5`, `--5` and `-+5` are old spellings of `-n 5`, `-n -5` and `-n 5`, and may stand among the others.
+    let i: u64 = 1
+    let rest: Vec<std.bytes.Bytes> = []
+    loop {
+        if i >= c.words.len() { break }
+        let w = c.words[i].view_of()
+        let k: u64 = if w.len() > 1 && (w[1] == '-' || w[1] == '+') { 2 } else { 1 }
+        if w.len() > k && w[0] == '-' && w[k] >= '0' && w[k] <= '9' { by = .Some(own(w[1..])); i += 1; continue() }
+        // Whatever comes until the next one of those is read as usual.
+        if w.len() > 1 && w[0] == '-' && !std.bytes.eq(w, b"--") {
+            let used: u64 = 1
+            let one = parse(c.words.slice(i, i + 1), 0, b"+n:", longs)
+            if one is .None && i + 1 < c.words.len() { used = 2; one = parse(c.words.slice(i, i + 2), 0, b"+n:", longs) }
+            let .Some(p) = one else { return refuse(mut c, i, b"+n:", longs, NICE_HELP, 125) }
+            for h in p.hits { by = h.value.clone() }
+            i += used
+            continue()
+        }
+        if std.bytes.eq(w, b"--") { i += 1 }
+        break
+    }
+    for k in i..c.words.len() { rest.push(c.words[k].clone()) }
+    let step: i64 = 10
+    if by is .Some(v) {
+        let far = false
+        let n = nl_number(v, mut far)
+        if n is .None && !far { let _ = misread(mut c, "invalid adjustment ", v, 0); c.status = 125; return true }
+        step = if n is .Some(x) { x } else if v.byte(0) == '-' { -39 } else { 39 }
+        if step > 39 { step = 39 }
+        if step < -39 { step = -39 }
+    }
+    // The kernel counts from 40 down to 1.
+    let now = 20 - Sys.sys_priority(140, 0, 0)
+    if rest.len() == 0 {
+        if by is .Some(_) { return usage(mut c, "a command must be given with an adjustment", 125) }
+        c.out.push_i64(now)
+        c.out.push_byte('\n')
+        return true
+    }
+    let to = now + step
+    let failed: i32 = try { let _ = Sys.sys_priority_set(141, 0, 0, if to > 19 { 19 } else if to < -20 { -20 } else { to })?; 0 } catch { std.os.Errno { code } => code }
+    if failed != 0 {
+        c.warn_code("cannot set niceness", failed)
+        if failed != 1 && failed != EACCES { c.status = 125; return true }
+    }
+    let name = rest[0].clone()
+    let code = launch_become(name, rest, 0, .None, env_get("PATH\0"))
+    launch_failed(mut c, "", said(name), code)
     true
 }
 
@@ -350,7 +550,24 @@ priv const FOREVER: u64 = std.u64.MAX
 
 /// A decimal number, perhaps with an exponent, and an optional `s`, `m`, `h` or `d`, in nanoseconds,
 /// rounded up. Anything else is for the original.
-priv fn time_of(text: [u8]) -> Option<u64> {
+priv fn time_of(text: [u8]) -> Option<u64> needs { Sys, std.os.Libc } {
+    if time_plain(text) is .Some(t) { return .Some(t) }
+    // The rarer spellings: blanks in front, `0x1p-3`, `inf`.
+    let len = text.len()
+    if len == 0 { return .None }
+    let unit: u64 = match text[len - 1] { 's' => 1, 'm' => 60, 'h' => 3600, 'd' => 86400, _ => 0 }
+    // In a hexadecimal number a `d` is a digit.
+    let whole = cpath(text)
+    let kind = Sys.sys_number_kind(whole)
+    if kind == 0 && unit > 0 { whole = cpath(text[..len - 1]); kind = Sys.sys_number_kind(whole) } else { unit = 1 }
+    if kind == 0 || kind == 2 || std.bytes.find_byte(whole, 0, whole.len(), '-') < whole.len() && kind != 4 && std.bytes.find_byte(whole, 0, whole.len(), '-') < 2 { return .None }
+    if kind == 3 { return .Some(FOREVER) }
+    let n = Sys.sys_number_nanos(whole)
+    .Some(if n > FOREVER / unit { FOREVER } else { n * unit })
+}
+
+/// The same for plain decimals, exactly.
+priv fn time_plain(text: [u8]) -> Option<u64> {
     let len = text.len()
     if len == 0 { return .None }
     let unit: u64 = match text[len - 1] {
@@ -422,13 +639,12 @@ priv fn time_now() -> u64 needs { Sys, std.os.Libc } {
 }
 
 pub fn sleep(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    let .Some(p) = parse(c.words, 1, b"", []) else { return false }
-    if p.rest.len() == 0 { return false }
+    let .Some(p) = demand(mut c, 1, b"", [], "Usage: sleep NUMBER[s|m|h|d]...\nWait for so many seconds, minutes, hours or days, all of them together.\n", 1) else { return true }
+    if p.rest.len() == 0 { return usage(mut c, "missing operand", 1) }
     let total: u64 = 0
-    for w in p.rest {
-        let .Some(t) = time_of(w) else { return false }
-        total = time_sum(total, t)
-    }
+    let wrong = false
+    for w in p.rest { if time_of(w) is .Some(t) { total = time_sum(total, t) } else { wrong = misread(mut c, "invalid time interval ", w, 0) } }
+    if wrong { return usage_hint(mut c) }
     let want = time_spec(total)
     let left = time_spec(0)
     while Sys.sys_nanosleep(want, mut left) != 0 { want = left }
@@ -448,7 +664,7 @@ priv const SIGCONT: i32 = 18
 priv const SIGTTIN: i32 = 21
 priv const SIGTTOU: i32 = 22
 
-priv fn sig_bit(sig: i32) -> u64 { 1u64 << (sig - 1).to_u64() }
+priv fn sig_bit(sig: i32) -> u64 { if sig > 0 { 1u64 << (sig - 1).to_u64() } else { 0 } }
 
 priv fn sig_set(bits: u64) -> SigSet {
     let s = SigSet { bits: [0; 16] }
@@ -456,20 +672,41 @@ priv fn sig_set(bits: u64) -> SigSet {
     s
 }
 
-/// The signals people send on purpose, by name or number. The rest are the original's.
+priv const SIG_NAMES: [str; 32] = ["EXIT", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "POLL", "PWR", "SYS"]
+
+/// A signal by its name, with or without `SIG`, or by its number, also as a shell reports it: with 128 added.
 priv fn sig_of(text: [u8]) -> Option<i32> {
+    if text.len() == 0 { return .None }
+    if lines_digits(text, 0) == text.len() {
+        let n = count_of(text) ?? 1000
+        if n > 128 && n < 256 { n -= 128 }
+        return if n <= 64 && n != 32 && n != 33 { .Some(n.to_i32()) } else { .None }
+    }
     let t = std.bytes.Bytes.new()
     for b in text { t.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b }) }
     let name: [u8] = t.view_of()
     if name.len() > 3 && std.bytes.eq(name[0..3], b"SIG") { name = name[3..] }
-    let known: [(str, str, i32); 8] = [
-        ("TERM", "15", 15), ("KILL", "9", 9), ("INT", "2", 2), ("HUP", "1", 1),
-        ("QUIT", "3", 3), ("USR1", "10", 10), ("USR2", "12", 12), ("ABRT", "6", 6),
-    ]
-    for k in known {
-        if std.bytes.eq(name, k.0) || std.bytes.eq(text, k.1) { return .Some(k.2) }
+    for k in 0..32 { if std.bytes.eq(name, SIG_NAMES[k]) { return .Some(k.to_i32()) } }
+    for x in [("IOT", 6i32), ("CLD", 17i32), ("IO", 29i32)] { if std.bytes.eq(name, x.0) { return .Some(x.1) } }
+    // Those for programs to use as they like are counted from either end.
+    for x in [("RTMIN", 34i32), ("RTMAX", 64i32)] {
+        if !std.bytes.starts_with(name, x.0) { continue }
+        let more = name[5..]
+        if more.len() == 0 { return .Some(x.1) }
+        if more.len() < 2 || more[0] != (if x.1 == 34 { '+' } else { '-' }) || lines_digits(more, 1) != more.len() { return .None }
+        let n = count_of(more[1..]) ?? 1000
+        if n > 30 { return .None }
+        return .Some(if x.1 == 34 { 34 + n.to_i32() } else { 64 - n.to_i32() })
     }
     .None
+}
+
+pub fn sig_name(sig: i32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    if sig < 32 { b.push_str(SIG_NAMES[sig.to_u64()]); return b }
+    if sig <= 49 { b.push_str("RTMIN"); if sig > 34 { b.push_byte('+'); b.push_i64((sig - 34).to_i64()) } }
+    else { b.push_str("RTMAX"); if sig < 64 { b.push_byte('-'); b.push_i64((64 - sig).to_i64()) } }
+    b
 }
 
 /// Sends `sig` to the command, and to the group it shares with us unless it runs in the foreground.
@@ -508,13 +745,22 @@ priv fn launch_spawn(words: Vec<std.bytes.Bytes>, from: u64, vars: CWords, path:
     h.why()
 }
 
+priv fn timeout_wrong(mut c: Ctx, text: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let m = own(b"invalid time interval ")
+    m.push_bytes(said(text))
+    usage(mut c, m, 125)
+}
+
+priv const TIMEOUT_HELP: str = "Usage: timeout [OPTION]... TIME COMMAND [WORD]...\nRun COMMAND, and end it if it still runs after TIME: a number, with s, m, h or d behind it.\nThe status is that of COMMAND, 124 if it took too long, 125 if timeout fails, 126 or 127 if COMMAND can't be started.\n\n  -s, --signal=SIGNAL  what to send (TERM); -k, --kill-after=TIME  send KILL so much later\n  -f, --foreground  let it use the terminal; what it has started isn't ended then\n  -p, --preserve-status  the status of COMMAND even if it took too long; -v, --verbose\n"
+
 pub fn timeout(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
     let longs = [
         Long { name: "foreground", takes: .Nothing, id: 'f' }, Long { name: "kill-after", takes: .Value, id: 'k' },
         Long { name: "preserve-status", takes: .Nothing, id: 'p' }, Long { name: "signal", takes: .Value, id: 's' },
         Long { name: "verbose", takes: .Nothing, id: 'v' },
     ]
-    let .Some(p) = parse(c.words, 1, b"+fk:ps:v", longs) else { return false }
+    let p = demand_part(c, 1, b"+fk:ps:v", longs)
+    let loud = false
     let group = true
     let keep = false
     let sig = SIGTERM
@@ -524,19 +770,20 @@ pub fn timeout(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         match h.id {
             'f' => { group = false }
             'p' => { keep = true }
-            'k' => { let .Some(t) = time_of(value) else { return false }; kill_after = t }
-            's' => { let .Some(s) = sig_of(value) else { return false }; sig = s }
-            _ => { return false }
+            'k' => { let .Some(t) = time_of(value) else { return timeout_wrong(mut c, value) }; kill_after = t }
+            's' => { let .Some(s) = sig_of(value) else { let m = said(value); m.push_str(": invalid signal"); return usage(mut c, m, 125) }; sig = s }
+            _ => { loud = true }
         }
     }
-    if p.rest.len() < 2 { return false }
-    let .Some(limit) = time_of(p.rest[0]) else { return false }
+    if p.broken { return refuse(mut c, 1, b"+fk:ps:v", longs, TIMEOUT_HELP, 125) }
+    if p.rest.len() < 2 { let _ = usage_hint(mut c); c.status = 125; return true }
+    let .Some(limit) = time_of(p.rest[0]) else { return timeout_wrong(mut c, p.rest[0]) }
     let path = env_get("PATH\0")
-    let .Some(q) = launch_words(p.rest[1], path) else { return false }
-    let .Some(list) = env_entries() else { return false }
+    let q = said(p.rest[1])
+    let list = env_entries() ?? []
     let vars = CWords.new(list, 0)
 
-    // From here on the original can't take over. Everything we wait for stays blocked and is fetched
+    // Everything we wait for stays blocked and is fetched
     // with `sigtimedwait`, so nothing is missed, however early it comes.
     if group { let _ = Sys.sys_setpgid(0, 0) }
     let ours = sig_bit(SIGHUP) | sig_bit(SIGINT) | sig_bit(SIGQUIT) | sig_bit(SIGTERM) | sig_bit(sig)
@@ -593,6 +840,7 @@ pub fn timeout(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
             kill_after = 0
             sig = SIGKILL
         }
+        if loud { let m = own(b"sending signal "); m.push_bytes(sig_name(got)); m.push_str(" to command "); m.push_bytes(q); c.warn(m) }
         wait = wait & (timeout_send(pid, got, group) ^ std.u64.MAX)
         continue()
     }

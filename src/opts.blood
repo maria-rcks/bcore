@@ -138,11 +138,15 @@ priv fn opts_unit(d: [u8]) -> Option<u64> {
         'T' => 4
         'P' => 5
         'E' => 6
+        'Z' => 7
+        'Y' => 8
+        'R' => 9
+        'Q' => 10
         _ => return .None
     }
     let base: u64 = if d.len() == 1 || std.bytes.eq(d[1..], b"iB") { 1024 } else if std.bytes.eq(d[1..], b"B") { 1000 } else { return .None }
     let n: u64 = 1
-    for _k in 0..power { n *= base }
+    for _k in 0..power { n = if n > std.u64.MAX / base { std.u64.MAX } else { n * base } }
     .Some(n)
 }
 
@@ -180,6 +184,10 @@ priv fn opts_refused(mut c: Ctx, skip: u64, shorts: [u8], longs: [Long], help: s
         if d[1] != '-' {
             for k in 1..d.len() {
                 let .Some(takes) = opts_short(shorts, d[k]) else {
+                    if d[k] >= '0' && d[k] <= '9' && std.bytes.eq(c.tool, b"head") {
+                        let _ = opts_trailing(mut c, d[k])
+                        return
+                    }
                     m.push_str("invalid option -- '")
                     m.push_byte(d[k])
                     m.push_byte('\'')
@@ -248,6 +256,31 @@ priv fn opts_refused(mut c: Ctx, skip: u64, shorts: [u8], longs: [Long], help: s
     c.status = status
 }
 
+/// Only the hint where to look, after messages that came before.
+pub fn usage_hint(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let m = own(b"Try '")
+    m.push_bytes(c.words[0])
+    m.push_str(" --help' for more information.\n")
+    let _ = try write_all(2, m)
+    c.status = 1
+    true
+}
+
+/// `head -1 -2`: numbers like this only count in front.
+pub fn opts_trailing(mut c: Ctx, letter: u8) -> bool needs { Sys, std.os.Libc } {
+    let m = own(b"invalid trailing option -- ")
+    m.push_byte(letter)
+    usage(mut c, m, 1)
+}
+
+/// Reports a number that isn't one, as `invalid TEXT: 'x'`, with the reason if there is an error for it. Always true.
+pub fn misread(mut c: Ctx, text: str, word: [u8], code: i32) -> bool needs { Sys, std.os.Libc } {
+    let m = own(text)
+    m.push_bytes(said(word))
+    c.complain(m, code)
+    true
+}
+
 /// Reports a wrong command line, with the hint where to look. Always true: the call is answered.
 pub fn usage(mut c: Ctx, text: [u8], status: u8) -> bool needs { Sys, std.os.Libc } {
     let m = own(text)
@@ -259,9 +292,15 @@ pub fn usage(mut c: Ctx, text: [u8], status: u8) -> bool needs { Sys, std.os.Lib
 /// A word in the quotes that aren't meant for a shell: curly ones in UTF-8.
 pub fn said(word: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
     let utf8 = utf8_locale() ?? true
-    if launch_quoted(word, utf8) is .Some(b) { return b.clone() }
     let b = own(if utf8 { "‘" } else { "'" })
-    b.push_bytes(word)
+    let i: u64 = 0
+    while i < word.len() {
+        let c = word[i]
+        let n = quote_shown(word, i, utf8)
+        if c == '\\' || c == '\'' && !utf8 { b.push_byte('\\'); b.push_byte(c); i += 1 }
+        else if n > 0 { b.push_bytes(word[i..i + n]); i += n }
+        else { quote_code(mut b, c); i += 1 }
+    }
     b.push_str(if utf8 { "’" } else { "'" })
     b
 }

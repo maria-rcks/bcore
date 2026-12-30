@@ -2,38 +2,32 @@
 
 | Tools | Goes to the original |
 |---|---|
-| `cat` `head` `tail` `nl` | `tail -f`, `nl -bpREGEX` |
-| `cut` `wc` `uniq` `tr` | `wc -L`, `uniq -w` in UTF-8, some sets of `tr` such as `[=x=]` |
+| `cat` `head` `nl` `cut` `wc` `uniq` `tr` `od` `expr` | Only the general cases below |
+| `tail` | `-f`, `-F` and what belongs to them |
 | `sort` | `-o`, `-g`, `-R`; `-m` on 64 MB or more, and `-f`, `-d` or `-i` on 128 MB or more; whatever would take more than 500 MB of memory, or more than three quarters of what the system, the process or its container has left. If the container's limit is the tightest, the original gets a `-S` that fits, because it doesn't look at that one itself. Of a pipe it then gets what was read already as a file, and after it the pipe with the rest. Where the system refuses memory in the middle, it goes to the original as well |
 | [`cmp`](guide.md#comparing-files) | `-l`, `-i`, skip operands, limits outside 0 to 2⁶³−1, invalid octal digits, signs, suffixes or prefixes other than a leading zero, unrecognized options, unknown message locales or unusual input block sizes (over 1 MiB or neither divides the other) |
 | `cksum` | Options other than `-z` and `--zero` |
-| `od` | Multiple format specs, `-t f` (floats), `z` suffix, `-S` (`--strings`), `--traditional` or offset operands, `-w` not a multiple of the unit size or over 4096 |
 | `rmdir` | Options other than `--ignore-fail-on-non-empty` |
 | `sha1sum` `sha256sum` `sha384sum` `sha512sum` `md5sum` `b2sum` `shasum` | `sha384sum` and `sha512sum` of files over 1 MB on a processor without AVX-512; `-c` unless every line is plain and matches |
-| `basename` `dirname` `readlink` `base64` `seq` | `seq` with fractions or `-f`, and a long one onto an output that doesn't block |
-| [`realpath`](guide.md#relative-paths) | An empty reference path. With `-L`, either relative option, or `-s` with existence checks or empty operands, bcore also hands over on resolution errors (see [quiet mode](guide.md#relative-paths) for exceptions), an unavailable working directory, output paths of 4,096 bytes or more, or over 16 MiB of buffered output |
-| `expr` | numbers past 64 bits; patterns with `\\|`, `\1`, `\w` and the like, repeated groups or `[.x.]`, and wrong ones; the order of texts in `en_US.UTF-8` |
+| `basename` `dirname` `readlink` `base64` `seq` `sleep` `true` `false` | Only the general cases below |
+| [`realpath`](guide.md#relative-paths) | Only the general cases below |
 | [`date`](guide.md#dates) | Only the general cases below. `--debug` is taken, but adds no notes |
-| [`df`](guide.md#file-system-space) | Options beyond `-h`, `--human-readable`, `-k` and `--`, custom block-size variables, unknown character locales, block devices, escaped or non-ASCII mount labels, ambiguous proc mounts, unavailable mount data or unsupported space counts. With no operands, also stacked targets, conflicting sources or types for one device, over 4,096 mounts or file systems outside the [supported list](guide.md#file-system-space) |
-| [`du`](guide.md#disk-usage) | Options beyond `-shk0P`, `-d N` (`--max-depth=N`), their long forms and `--`, custom block-size variables, unknown character locales, invalid depths requiring unsupported character quoting, more than 128 directory levels even with a display limit, over 262,144 tracked device and inode pairs, over 16 MiB of result text, or a traversal it cannot finish safely |
-| [`stat`](guide.md#file-status) | File system and cache options, `%m`, `%C`, unlisted formats or escapes, custom quoting of `%N`, nonlocal name services for owner names, security contexts in default reports, human-readable times outside the supported year range or with `TZDIR` or an explicit `TZ` other than UTC or UTC0, kernels without `statx`, and over 16 MiB of buffered output |
+| [`df`](guide.md#file-system-space) | Only the general cases below |
+| [`du`](guide.md#disk-usage) | Only the general cases below |
+| [`stat`](guide.md#file-status) | Only the general cases below |
 | [`ls`](guide.md#directory-system-and-identity) | Only the general cases below |
-| `pwd` | A working directory that the kernel cannot name, including paths over 4,096 bytes |
-| `uname` | Only the general cases below |
-| `id` | Lookups requiring non-file account services, unsupported account records, security contexts and process group lists over 1,024 entries |
+| `pwd` `uname` `id` `nproc` `printenv` | Only the general cases below |
 | [`echo` `printf` `test` `[`](guide.md#printing-and-testing) | Only the general cases below |
-| `nproc` | no usable kernel count or OpenMP setting |
-| `printenv` | only the general cases below |
-| [`which`](guide.md#finding-commands) | Only general restrictions such as an unsupported locale or a closed standard descriptor. Option errors are handled locally as in debianutils |
+| [`which`](guide.md#finding-commands) | Only the general cases below |
 | [`xargs`](guide.md#batching-arguments) | Only the general cases below |
-| `env` `timeout` `nice` `sleep` `true` `false` | `env -S`, negative levels of `nice` |
+| `env` `timeout` `nice` | Only the general cases below |
 | `touch` `mktemp` `tee` `ln` | most options besides `touch -c`, `mktemp -d`, `tee -a` and `ln -sfn` |
 | [`chmod` `chown` `mkdir`](guide.md#modes-and-owners) | Only the general cases below |
 | [`cp` `mv` `rm`](guide.md#copying-moving-and-removing) | Only the general cases below |
 
-Command line errors, `--help` and `--version` generally go to the original. When it is absent, `chmod`, `chown`, `cmp`, `cp`, `date`, `df`, `du`, `echo`, `id`, `ls`, `mkdir`, `mv`, `nproc`, `printenv`, `printf`, `pwd`, `rm`, `stat`, `test`, `uname` and `xargs` have built-in help. `chmod`, `chown`, `cp`, `date`, `echo`, `ls`, `mkdir`, `mv`, `printf`, `rm`, `test` and `xargs` always answer those themselves, and `pwd`, `uname`, `id` and `printenv` also diagnose bad options.
+**Texts.** Messages are in English, in the words of GNU 9.7, and `--help` is a short text of bcore's own. Texts are in the order of their bytes in every locale, as in `C` and `C.UTF-8`. Of the locale only its character set counts: whether its name ends in `UTF-8`.
 
-**The language matters.** In `C` and `C.UTF-8` all of the above holds. If only a part of the locale is another one, such as `LC_COLLATE`, or its characters aren't UTF-8, everything goes to the original. With `en_US.UTF-8`, which many systems set, `sort`, `uniq`, `cmp`, `ls`, `date`, `shasum`, counting words or characters with `wc`, and `tr` with classes such as `[:upper:]` go to the original as well, because only the installed locale can say how they behave. In other languages everything does.
+**Preloading.** bcore is a static program, so `LD_PRELOAD` has no effect on it, and neither has a tool such as `fakeroot` that depends on it.
 
 ## Known differences
 

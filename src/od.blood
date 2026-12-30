@@ -1,425 +1,450 @@
-/// `od`: dump files in octal, hexadecimal, decimal, or character form.
+/// `od`: files in octal, hexadecimal, decimal, as fractions or as letters.
 namespace bcore
 
 priv const OD_READ: u64 = 65536
 priv const OD_HEX: [u8] = b"0123456789abcdef"
 priv const OD_NAMED: str = " nul soh stx etx eot enq ack bel  bs  ht  nl  vt  ff  cr  so  si dle dc1 dc2 dc3 dc4 nak syn etb can  em sub esc  fs  gs  rs  us  sp"
+priv const OD_HELP: str = "Usage: od [OPTION]... [FILE]...\n       od [-abcdfilosx]... [FILE] [[+]OFFSET[b]]\n       od --traditional [OPTION]... [FILE] [[+]OFFSET[b] [+][LABEL][b]]\nShow the bytes of FILE, or of standard input.\n\n  -A, --address-radix=d|o|x|n  how addresses are written, or not at all\n  -j, --skip-bytes=N; -N, --read-bytes=N  leave out the first N, show N at most\n  -t, --format=TYPE  a letter named; c letter or escape; d[SIZE] signed; f[SIZE] fraction; o[SIZE] octal; u[SIZE] unsigned; x[SIZE] hexadecimal\n    SIZE is a number of bytes, or C, S, I, L, and for f also B, H, F, D, L; a z behind it adds the letters of each line\n  -a -b -c -d -f -i -l -o -s -x  the same as -t a, o1, c, u2, fF, dI, dL, o2, d2, x2\n  -S, --strings[=N]  texts of N letters or more (3) that end in a NUL\n  -v, --output-duplicates  don't put * for lines that repeat\n  -w, --width[=N]  bytes in a line (32)\n      --endian=little|big  swap the bytes if need be\n"
+
+/// One way to show the bytes of a line. A field is `wide` cells and the blank in front.
+@derive(Copy)
+priv struct OdForm { kind: u8, unit: u64, wide: u64, letters: bool = false }
+
+priv struct Od {
+    forms: Vec<OdForm> = [], radix: u8 = 'o', width: u64 = 16, big: bool = false, dup: bool = false
+    /// Added to the addresses for a second one in brackets.
+    label: Option<u64> = .None
+    /// How many cells the widest form takes for a line.
+    cells: u64 = 0
+    offset: u64 = 0, before: std.bytes.Bytes, some: bool = false, starred: bool = false
+    /// What to say about the width once there is something to show.
+    odd: Option<std.bytes.Bytes> = .None
+}
+
+priv fn od_form(kind: u8, unit: u64) -> OdForm {
+    let k: u64 = if unit == 1 { 0 } else if unit == 2 { 1 } else if unit == 4 { 2 } else { 3 }
+    let wide: u64 = match kind {
+        'a' | 'c' => 3
+        'x' => unit * 2
+        'o' => [3u64, 6, 11, 22][k]
+        'u' => [3u64, 5, 10, 20][k]
+        'd' => [4u64, 6, 11, 20][k]
+        _ => if unit < 8 { 15 } else if unit == 8 { 24 } else { 29 }
+    }
+    OdForm { kind, unit, wide }
+}
 
 pub fn od(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    let longs: Vec<Long> = [
-        Long { name: "address-radix", takes: .Value, id: 'A' },
-        Long { name: "skip-bytes", takes: .Value, id: 'j' },
-        Long { name: "read-bytes", takes: .Value, id: 'N' },
-        Long { name: "format", takes: .Value, id: 't' },
-        Long { name: "output-duplicates", takes: .Nothing, id: 'v' },
-        Long { name: "width", takes: .Maybe, id: 'w' },
-        Long { name: "endian", takes: .Value, id: 'E' },
+    let shorts = b"A:j:N:t:vw::abcdefhilosxBDFHILOXS:"
+    let longs: [Long; 9] = [
+        Long { name: "address-radix", takes: .Value, id: 'A' }, Long { name: "skip-bytes", takes: .Value, id: 'j' }, Long { name: "read-bytes", takes: .Value, id: 'N' },
+        Long { name: "format", takes: .Value, id: 't' }, Long { name: "output-duplicates", takes: .Nothing, id: 'v' }, Long { name: "width", takes: .Maybe, id: 'w' },
+        Long { name: "endian", takes: .Value, id: 1 }, Long { name: "strings", takes: .Maybe, id: 'S' }, Long { name: "traditional", takes: .Nothing, id: 2 },
     ]
-    let .Some(p) = parse(c.words, 1, b"A:j:N:t:vw::abcdilosx", longs) else { return false }
-
-    let radix: u8 = 'o'
+    let p = demand_part(c, 1, shorts, longs)
+    let o = Od { before: std.bytes.Bytes.new() }
     let skip: u64 = 0
-    let has_limit = false
-    let limit: u64 = 0
-    let dup = false
-    let width: u64 = 0
-    let big_endian = false
-    let spec_count: u64 = 0
-    let kind: u8 = 'o'
-    let unit: u64 = 2
-
+    let limit: Option<u64> = .None
+    let width: Option<u64> = .None
+    let texts: Option<u64> = .None
+    let old = false
+    let modern = false
+    let wrong = false
     for h in p.hits {
+        let v: std.bytes.Bytes = h.value ?? std.bytes.Bytes.new()
         match h.id {
             'A' => {
-                let .Some(v) = h.value else { return false }
-                let s: [u8] = v.view_of()
-                if s.len() != 1 { return false }
-                let r = s[0]
-                if r != 'o' && r != 'd' && r != 'x' && r != 'n' { return false }
-                radix = r
-            }
-            'j' => {
-                let .Some(v) = h.value else { return false }
-                let .Some(n) = od_parse_bytes(v.view_of()) else { return false }
-                skip = n
-            }
-            'N' => {
-                let .Some(v) = h.value else { return false }
-                let .Some(n) = od_parse_bytes(v.view_of()) else { return false }
-                has_limit = true
-                limit = n
-            }
-            'v' => { dup = true }
-            'w' => {
-                if h.value is .Some(v) {
-                    let .Some(n) = od_parse_dec(v.view_of()) else { return false }
-                    if n == 0 || n > 4096 { return false }
-                    width = n
-                } else {
-                    width = 32
+                modern = true
+                let r: u8 = if v.len() > 0 { v.byte(0) } else { 0 }
+                if r != 'o' && r != 'd' && r != 'x' && r != 'n' {
+                    let m = own(b"invalid output address radix '")
+                    m.push_byte(r)
+                    m.push_str("'; it must be one character from [doxn]")
+                    c.complain(m, 0)
+                    return true
                 }
+                o.radix = r
             }
-            'E' => {
-                let .Some(v) = h.value else { return false }
-                if std.bytes.eq(v, b"little") { big_endian = false }
-                else if std.bytes.eq(v, b"big") { big_endian = true }
-                else { return false }
-            }
-            'a' => { spec_count += 1; kind = 'a'; unit = 1 }
-            'b' => { spec_count += 1; kind = 'o'; unit = 1 }
-            'c' => { spec_count += 1; kind = 'c'; unit = 1 }
-            'd' => { spec_count += 1; kind = 'u'; unit = 2 }
-            'i' => { spec_count += 1; kind = 'd'; unit = 4 }
-            'l' => { spec_count += 1; kind = 'd'; unit = 8 }
-            'o' => { spec_count += 1; kind = 'o'; unit = 2 }
-            's' => { spec_count += 1; kind = 'd'; unit = 2 }
-            'x' => { spec_count += 1; kind = 'x'; unit = 2 }
-            't' => {
-                let .Some(v) = h.value else { return false }
-                let s: [u8] = v.view_of()
-                if s.len() == 0 || s.len() > 2 { return false }
-                let ch = s[0]
-                if ch == 'a' || ch == 'c' {
-                    if s.len() != 1 { return false }
-                    spec_count += 1
-                    kind = ch
-                    unit = 1
-                } else if ch == 'd' || ch == 'u' || ch == 'o' || ch == 'x' {
-                    let sz: u64 = if s.len() == 1 {
-                        4
-                    } else {
-                        match s[1] {
-                            '1' | 'C' => 1
-                            '2' | 'S' => 2
-                            '4' | 'I' => 4
-                            '8' | 'L' => 8
-                            _ => return false
-                        }
-                    }
-                    spec_count += 1
-                    kind = ch
-                    unit = sz
-                } else {
-                    return false
+            'j' => { modern = true; let .Some(n) = od_size(mut c, "-j", v) else { return true }; skip = n }
+            'N' => { modern = true; let .Some(n) = od_size(mut c, "-N", v) else { return true }; limit = .Some(n) }
+            'S' => { modern = true; if h.value is .Some(_) { let .Some(n) = od_size(mut c, "-S", v) else { return true }; texts = .Some(n) } else { texts = .Some(3) } }
+            'v' => { modern = true; o.dup = true }
+            'w' => { modern = true; if h.value is .Some(_) { let .Some(n) = od_size(mut c, "-w", v) else { return true }; width = .Some(n) } else { width = .Some(32) } }
+            1 => { let .Some(k) = choice(mut c, v, ["little", "big"], "--endian", 1) else { return true }; o.big = k == 1 }
+            2 => old = true
+            't' => { modern = true; if !od_type(mut c, v, mut o.forms) { wrong = true } }
+            _ => {
+                let (kind, unit): (u8, u64) = match h.id {
+                    'a' => ('a', 1), 'b' => ('o', 1), 'c' => ('c', 1), 'D' => ('u', 4), 'd' => ('u', 2), 'e' | 'F' => ('f', 8), 'f' => ('f', 4)
+                    'H' | 'X' => ('x', 4), 'i' => ('d', 4), 'I' | 'L' | 'l' => ('d', 8), 'O' => ('o', 4), 'o' | 'B' => ('o', 2), 's' => ('d', 2), _ => ('x', 2)
                 }
-            }
-            _ => return false
-        }
-    }
-
-    if spec_count > 1 { return false }
-    if width == 0 { width = 16 }
-    if width % unit != 0 { return false }
-
-    // Traditional offset syntax: last operand starting with `+`, or second of two starting with a digit.
-    if p.rest.len() > 0 {
-        let last: [u8] = p.rest[p.rest.len() - 1].view_of()
-        if last.len() > 0 && last[0] == '+' { return false }
-        if p.rest.len() == 2 && last.len() > 0 && last[0] >= '0' && last[0] <= '9' { return false }
-    } else {
-        p.rest.push(own(b"-"))
-    }
-
-    let offset: u64 = 0
-    let skip_left: u64 = skip
-    let limit_left: u64 = limit
-    let line_buf = std.bytes.Bytes.with_capacity(width)
-    let prev_buf = std.bytes.Bytes.with_capacity(width)
-    let has_prev = false
-    let starred = false
-    let read_buf = std.bytes.Bytes.with_capacity(OD_READ)
-
-    let opened = false
-    for name in p.rest {
-        let fd = match c.open(name, .Bare) {
-            .Open(input) => input
-            .Skip => continue()
-        }
-        opened = true
-
-        // Handle -j skipping.
-        let file_done = false
-        if skip_left > 0 {
-            let info = file_info(fd)
-            if info is .Some(i) && i.regular() && i.size > 0 {
-                if seek(fd, 0, std.os.SEEK_CUR) is .Some(cur) && cur < i.size {
-                    let rem = i.size - cur
-                    if skip_left <= rem {
-                        let target = cur + skip_left
-                        if target <= 0x7fff_ffff_ffff_ffff && seek(fd, target.to_i64(), std.os.SEEK_SET) is .Some(_) {
-                            offset += skip_left
-                            skip_left = 0
-                        }
-                    } else {
-                        offset += rem
-                        skip_left -= rem
-                        file_done = true
-                    }
-                }
+                o.forms.push(od_form(kind, unit))
             }
         }
-
-        while !file_done && skip_left > 0 {
-            read_buf.clear()
-            let want = if skip_left < OD_READ { skip_left } else { OD_READ }
-            let failed: i32 = 0
-            let n = try { fill_more(mut read_buf, fd, want)? } catch {
-                std.os.Errno { code } => { failed = code; 0 }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, OD_HELP, 1) }
+    if wrong { return true }
+    if texts is .Some(_) && o.forms.len() > 0 { c.complain("no type may be specified when dumping strings", 0); return true }
+    // The old way to say where to begin: `od FILE +10`.
+    let n = p.rest.len()
+    if !modern || old {
+        if n > 0 && (old || n <= 2) && (n == 1 && (old || od_plus(p.rest[0])) || n == 2 && (old || od_plus(p.rest[1]) || od_figure(p.rest[1])) || n == 3) {
+            let last = od_place(p.rest[n - 1])
+            if n == 1 { if last is .Some(at) { skip = at; p.rest.clear() } }
+            else if n == 2 {
+                let first: Option<u64> = if old { od_place(p.rest[0]) } else { .None }
+                if last is .Some(at) {
+                    if first is .Some(from) { skip = from; o.label = .Some(at); p.rest.clear() } else { skip = at; p.rest.truncate(1) }
+                } else if old { return od_many(mut c, p.rest[1]) }
+            } else {
+                let first = od_place(p.rest[1])
+                if first is .Some(from) && last is .Some(at) { skip = from; o.label = .Some(at); p.rest.truncate(1) } else { return od_many(mut c, p.rest[1]) }
             }
-            if failed != 0 {
-                c.complain(quoted(name, false), failed)
-                file_done = true
-                break
+        } else if old && n > 1 { return od_many(mut c, p.rest[1]) }
+    }
+    if p.rest.len() == 0 { p.rest.push(own(b"-")) }
+    if o.label is .Some(at) { o.label = .Some(at.wrapping_sub(skip)) }
+    if o.forms.len() == 0 { o.forms.push(od_form('o', 2)) }
+    {
+        // A line holds whole numbers of every form.
+        let unit: u64 = 1
+        for f in o.forms { if f.unit > unit { unit = f.unit } }
+        o.width = 16
+        if width is .Some(w) {
+            if w == 0 { return true }
+            if w % unit == 0 { o.width = w } else {
+                let m = own(b"warning: invalid width ")
+                m.push_u64(w)
+                m.push_str("; using ")
+                m.push_u64(unit)
+                m.push_str(" instead")
+                o.odd = .Some(move m)
+                o.width = unit
             }
-            if n == 0 {
-                file_done = true
-                break
-            }
-            offset += n
-            skip_left -= n
         }
-
-        while !file_done {
-            if has_limit && limit_left == 0 { break }
-            read_buf.clear()
-            let want = if has_limit && limit_left < OD_READ { limit_left } else { OD_READ }
-            let failed: i32 = 0
-            let n = try { fill_more(mut read_buf, fd, want)? } catch {
-                std.os.Errno { code } => { failed = code; 0 }
-            }
-            if failed != 0 {
-                c.complain(quoted(name, false), failed)
-                break
-            }
-            if n == 0 { break }
-            if has_limit { limit_left -= n }
-
-            let chunk: [u8] = read_buf.view_range(0, n)
-            let pos: u64 = 0
-
-            if line_buf.len() > 0 {
-                let need = width - line_buf.len()
-                let take = if n < need { n } else { need }
-                line_buf.push_bytes(chunk[0..take])
-                pos = take
-                if line_buf.len() == width {
-                    od_emit_full(mut c, line_buf.view_of(), offset, radix, kind, unit, big_endian, dup, mut prev_buf, mut has_prev, mut starred)
-                    offset += width
-                    line_buf.clear()
-                }
-            }
-
-            while pos + width <= n {
-                od_emit_full(mut c, chunk[pos..pos + width], offset, radix, kind, unit, big_endian, dup, mut prev_buf, mut has_prev, mut starred)
-                offset += width
-                pos += width
-            }
-
-            if pos < n {
-                line_buf.push_bytes(chunk[pos..n])
-            }
-            c.tick(fd)
-        }
-
-        c.close(fd)
-        if skip_left == 0 && has_limit && limit_left == 0 { break }
+        for f in o.forms { let all = o.width / f.unit * (f.wide + 1); if all > o.cells { o.cells = all } }
     }
-
-    if !opened { return true }
-    if skip_left > 0 {
-        c.complain(b"cannot skip past end of combined input", 0)
-        return true
-    }
-
-    if line_buf.len() > 0 {
-        od_emit_line(mut c, line_buf.view_of(), offset, radix, kind, unit, big_endian)
-        offset += line_buf.len()
-    }
-
-    if radix != 'n' {
-        od_put_addr(mut c.out, offset, radix)
-        c.out.push_byte('\n')
-        c.room()
-    }
-
+    od_run(mut c, mut o, p.rest, skip, limit, texts)
     true
 }
 
-priv fn od_emit_full(
-    mut c: Ctx,
-    line: [u8],
-    offset: u64,
-    radix: u8,
-    kind: u8,
-    unit: u64,
-    big_endian: bool,
-    dup: bool,
-    mut prev_buf: std.bytes.Bytes,
-    mut has_prev: bool,
-    mut starred: bool
-) needs { Sys, std.os.Libc } {
-    if !dup && has_prev && std.bytes.eq(line, prev_buf.view_of()) {
-        if !starred {
-            c.out.push_str("*\n")
-            c.room()
-            starred = true
-        }
-        return
-    }
-    if !dup {
-        prev_buf.clear()
-        prev_buf.push_bytes(line)
-        has_prev = true
-        starred = false
-    }
-    od_emit_line(mut c, line, offset, radix, kind, unit, big_endian)
+priv fn od_many(mut c: Ctx, word: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let m = own(b"extra operand ")
+    m.push_bytes(said(word))
+    m.push_byte('\n')
+    m.push_str("od: compatibility mode supports at most one file")
+    usage(mut c, m, 1)
 }
 
-priv fn od_emit_line(
-    mut c: Ctx,
-    line: [u8],
-    offset: u64,
-    radix: u8,
-    kind: u8,
-    unit: u64,
-    big_endian: bool
-) needs { Sys, std.os.Libc } {
-    if radix != 'n' {
-        od_put_addr(mut c.out, offset, radix)
-    }
+priv fn od_plus(w: [u8]) -> bool { w.len() > 0 && w[0] == '+' }
+priv fn od_figure(w: [u8]) -> bool { w.len() > 0 && w[0] >= '0' && w[0] <= '9' }
 
-    // Fast path for the most common form: -t x1 / -An -tx1
-    if kind == 'x' && unit == 1 {
-        let scratch: [u8; 192] = [0; 192]
-        let at: u64 = 0
-        while at < line.len() {
-            let k: u64 = 0
-            while at < line.len() && k < 192 {
-                let b = line[at]
-                scratch[k] = ' '
-                scratch[k + 1] = OD_HEX[(b >> 4).to_u64()]
-                scratch[k + 2] = OD_HEX[(b & 15).to_u64()]
-                k += 3
-                at += 1
-            }
-            c.out.push_bytes(scratch[0..k])
-        }
-        c.out.push_byte('\n')
-        c.room()
-        return
-    }
+/// `[+]10[b]`: an octal number, or a hexadecimal one behind `0x`, perhaps of blocks of 512 or 1024 bytes.
+priv fn od_place(w: [u8]) -> Option<u64> {
+    let i: u64 = if od_plus(w) { 1 } else { 0 }
+    let base: u64 = 8
+    if i + 2 < w.len() && w[i] == '0' && w[i + 1] | 32 == 'x' { base = 16; i += 2 }
+    let from = i
+    let v: u64 = 0
+    while i < w.len() && say_hex(w[i]).to_u64() < base { v = v.wrapping_mul(base) + say_hex(w[i]).to_u64(); i += 1 }
+    if i == from { return .None }
+    if i + 1 == w.len() && w[i] == 'b' { return .Some(v.wrapping_mul(512)) }
+    if i + 1 == w.len() && w[i] == 'B' { return .Some(v.wrapping_mul(1024)) }
+    if i == w.len() { .Some(v) } else { .None }
+}
 
-    // Fast path for -t c / -c
-    if kind == 'c' {
-        let scratch: [u8; 256] = [0; 256]
-        let at: u64 = 0
-        while at < line.len() {
-            let k: u64 = 0
-            while at < line.len() && k < 256 {
-                let b = line[at]
-                if b >= 32 && b <= 126 {
-                    scratch[k] = ' '
-                    scratch[k + 1] = ' '
-                    scratch[k + 2] = ' '
-                    scratch[k + 3] = b
-                } else if b == 0 {
-                    scratch[k] = ' '; scratch[k + 1] = ' '; scratch[k + 2] = '\\'; scratch[k + 3] = '0'
-                } else if b >= 7 && b <= 13 {
-                    let esc: u8 = match b {
-                        7 => 'a'
-                        8 => 'b'
-                        9 => 't'
-                        10 => 'n'
-                        11 => 'v'
-                        12 => 'f'
-                        _ => 'r'
-                    }
-                    scratch[k] = ' '; scratch[k + 1] = ' '; scratch[k + 2] = '\\'; scratch[k + 3] = esc
-                } else {
-                    scratch[k] = ' '
-                    scratch[k + 1] = '0' + (b >> 6)
-                    scratch[k + 2] = '0' + ((b >> 3) & 7)
-                    scratch[k + 3] = '0' + (b & 7)
+/// A number with a unit; `0x` in front makes it hexadecimal and `0` octal.
+priv fn od_size(mut c: Ctx, name: str, w: [u8]) -> Option<u64> needs { Sys, std.os.Libc } {
+    let i: u64 = 0
+    while i < w.len() && std.bytes.is_space(w[i]) { i += 1 }
+    if i < w.len() && w[i] == '+' { i += 1 }
+    let base: u64 = 10
+    if i < w.len() && w[i] == '0' { base = 8; if i + 2 < w.len() && w[i + 1] | 32 == 'x' && say_hex(w[i + 2]) < 16 { base = 16; i += 2 } }
+    let from = i
+    let v: u64 = 0
+    let huge = false
+    while i < w.len() && say_hex(w[i]).to_u64() < base {
+        let d = say_hex(w[i]).to_u64()
+        if v > (std.u64.MAX - d) / base { huge = true } else { v = v * base + d }
+        i += 1
+    }
+    let unit = opts_unit(w[i..])
+    // A unit alone is one of it.
+    if i == from && i < w.len() && std.bytes.find_byte(b"bkKmMGTPE", 0, 9, w[i]) < 9 { v = 1; from = w.len() + 1 }
+    let text: str = if i == from { "invalid " } else if unit is .None { "invalid suffix in " } else { "" }
+    let n = if unit is .Some(u) { u } else { 1 }
+    if text.len() == 0 && !huge && (v == 0 || n <= std.u64.MAX / v) { return .Some(v * n) }
+    let m = own(text)
+    m.push_str(name)
+    m.push_str(" argument '")
+    m.push_bytes(w)
+    m.push_byte('\'')
+    if text.len() == 0 { m.push_str(" too large") }
+    c.complain(m, 0)
+    .None
+}
+
+/// Reads `x1z` or several of them in one word.
+priv fn od_type(mut c: Ctx, w: [u8], mut forms: Vec<OdForm>) -> bool needs { Sys, std.os.Libc } {
+    let i: u64 = 0
+    while i < w.len() {
+        let kind = w[i]
+        i += 1
+        let unit: u64 = 1
+        if kind == 'd' || kind == 'o' || kind == 'u' || kind == 'x' || kind == 'f' {
+            unit = if kind == 'f' { 8 } else { 4 }
+            let e = lines_digits(w, i)
+            let letter: u8 = if i < w.len() { w[i] } else { 0 }
+            if e > i {
+                let n: u64 = 0
+                let far = false
+                for b in w[i..e] { if n > 1 << 58 { far = true } else { n = n * 10 + (b - '0').to_u64() } }
+                if far { let m = own(b"invalid type string "); m.push_bytes(said(w)); c.complain(m, 0); return false }
+                if !(if kind == 'f' { n == 2 || n == 4 || n == 8 || n == 16 } else { n == 1 || n == 2 || n == 4 || n == 8 }) {
+                    let m = own(b"invalid type string ")
+                    m.push_bytes(said(w))
+                    m.push_str(";\nthis system doesn't provide a ")
+                    m.push_u64(n)
+                    m.push_str(if kind == 'f' { "-byte floating point type" } else { "-byte integral type" })
+                    c.complain(m, 0)
+                    return false
                 }
-                k += 4
-                at += 1
+                unit = n
+                i = e
+            } else if kind == 'f' {
+                let n: u64 = match letter { 'B' => 3, 'H' => 2, 'F' => 4, 'D' => 8, 'L' => 16, _ => 0 }
+                if n > 0 { unit = n; i += 1 }
+            } else {
+                let n: u64 = match letter { 'C' => 1, 'S' => 2, 'I' => 4, 'L' => 8, _ => 0 }
+                if n > 0 { unit = n; i += 1 }
             }
-            c.out.push_bytes(scratch[0..k])
+        } else if kind != 'a' && kind != 'c' {
+            let m = own(b"invalid character '")
+            m.push_byte(kind)
+            m.push_str("' in type string ")
+            m.push_bytes(said(w))
+            c.complain(m, 0)
+            return false
         }
-        c.out.push_byte('\n')
-        c.room()
+        // The upper half of a `float` is told apart by its kind.
+        let f = od_form(if kind == 'f' && unit == 3 { 'B' } else { kind }, if unit == 3 { 2 } else { unit })
+        if i < w.len() && w[i] == 'z' { f.letters = true; i += 1 }
+        forms.push(f)
+    }
+    true
+}
+
+priv fn od_run(mut c: Ctx, mut o: Od, names: Vec<std.bytes.Bytes>, skip: u64, limit: Option<u64>, texts: Option<u64>) needs { Sys, std.os.Libc } {
+    let skip_left = skip
+    let left = limit ?? std.u64.MAX
+    let held = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.with_capacity(OD_READ)
+    let opened = false
+    let broken = false
+    for name in names {
+        let .Open(fd) = c.open(name, .Bare) else { continue }
+        opened = true
+        let over = false
+        if skip_left > 0 && file_info(fd) is .Some(i) && i.regular() && i.size > 0 {
+            if seek(fd, 0, std.os.SEEK_CUR) is .Some(at) && at < i.size {
+                let rest = i.size - at
+                if skip_left > rest { o.offset += rest; skip_left -= rest; over = true; let _ = seek(fd, 0, std.os.SEEK_END) }
+                else if seek(fd, (at + skip_left).to_i64(), std.os.SEEK_SET) is .Some(_) { o.offset += skip_left; skip_left = 0 }
+            }
+        }
+        while !over && (skip_left > 0 || left > 0) {
+            buf.clear()
+            let most = if skip_left > 0 { skip_left } else { left }
+            let failed: i32 = 0
+            let n = try { fill_more(mut buf, fd, if most < OD_READ { most } else { OD_READ })? } catch { std.os.Errno { code } => { failed = code; 0 } }
+            if failed != 0 { c.complain(quoted(name, false), failed); broken = true }
+            if n == 0 { break }
+            if skip_left > 0 { o.offset += n; skip_left -= n; continue }
+            left -= n
+            if o.odd is .Some(m) { c.warn(m); o.odd = .None }
+            if texts is .Some(least) { od_texts(mut c, mut o, buf, mut held, least) } else { od_block(mut c, mut o, buf, mut held) }
+            c.tick(fd)
+        }
+        c.close(fd)
+        if skip_left == 0 && left == 0 { break }
+    }
+    if !opened { return }
+    if skip_left > 0 {
+        if !broken { c.complain("cannot skip past end of combined input", 0); return }
+        o.offset += skip_left
+    }
+    if o.odd is .Some(m) { c.warn(m) }
+    if texts is .Some(least) {
+        // Where a limit cut it off, a text needs no NUL.
+        if limit is .Some(_) && left == 0 && held.len() >= least && held.len() > 0 { od_text(mut c, o, o.offset - held.len(), held) }
         return
     }
+    if held.len() > 0 { od_line(mut c, o, held); o.offset += held.len() }
+    if o.radix != 'n' { od_address(mut c, o); c.out.push_byte('\n'); c.room() }
+}
 
-    // Fast path for -t a / -a
-    if kind == 'a' {
-        let named: [u8] = OD_NAMED
-        let scratch: [u8; 256] = [0; 256]
-        let at: u64 = 0
-        while at < line.len() {
-            let k: u64 = 0
-            while at < line.len() && k < 256 {
-                let b = line[at] & 0x7f
-                if b <= 32 {
-                    let off = b.to_u64() * 4
-                    scratch[k] = named[off]
-                    scratch[k + 1] = named[off + 1]
-                    scratch[k + 2] = named[off + 2]
-                    scratch[k + 3] = named[off + 3]
-                } else if b < 127 {
-                    scratch[k] = ' '; scratch[k + 1] = ' '; scratch[k + 2] = ' '; scratch[k + 3] = b
-                } else {
-                    scratch[k] = ' '; scratch[k + 1] = 'd'; scratch[k + 2] = 'e'; scratch[k + 3] = 'l'
-                }
-                k += 4
-                at += 1
-            }
-            c.out.push_bytes(scratch[0..k])
-        }
-        c.out.push_byte('\n')
-        c.room()
-        return
-    }
-
-    // General numeric formats: x, o, u, d (sizes 1, 2, 4, 8)
+/// Shows whole lines, and keeps what is left in `held`.
+priv fn od_block(mut c: Ctx, mut o: Od, d: [u8], mut held: std.bytes.Bytes) needs { Sys, std.os.Libc } {
     let at: u64 = 0
-    while at < line.len() {
-        let v = od_read_unit(line, at, unit, big_endian)
-        c.out.push_byte(' ')
-        match kind {
-            'x' => {
-                let digits = unit * 2
-                od_put_base_zero(mut c.out, v, 16, digits)
-            }
-            'o' => {
-                let digits: u64 = match unit { 1 => 3, 2 => 6, 4 => 11, _ => 22 }
-                od_put_base_zero(mut c.out, v, 8, digits)
-            }
-            'u' => {
-                let field: u64 = match unit { 1 => 3, 2 => 5, 4 => 10, _ => 20 }
-                od_put_dec_pad(mut c.out, v, false, field)
-            }
-            _ => {
-                let field: u64 = match unit { 1 => 4, 2 => 6, 4 => 11, _ => 20 }
-                let neg = false
-                let mag = v
-                match unit {
-                    1 => if v >= 128 { neg = true; mag = 256 - v }
-                    2 => if v >= 32768 { neg = true; mag = 65536 - v }
-                    4 => if v >= 0x80000000 { neg = true; mag = 0x100000000 - v }
-                    _ => if (v >> 63) != 0 { neg = true; mag = od_neg_u64(v) }
-                }
-                od_put_dec_pad(mut c.out, mag, neg, field)
+    if held.len() > 0 {
+        at = o.width - held.len()
+        if at > d.len() { at = d.len() }
+        held.push_bytes(d[..at])
+        if held.len() < o.width { return }
+        let line = std.mem.take(mut held)
+        od_full(mut c, mut o, line)
+    }
+    while at + o.width <= d.len() { od_full(mut c, mut o, d[at..at + o.width]); at += o.width }
+    held.clear()
+    held.push_bytes(d[at..])
+}
+
+priv fn od_full(mut c: Ctx, mut o: Od, line: [u8]) needs { Sys, std.os.Libc } {
+    if !o.dup && o.some && std.bytes.eq(line, o.before) {
+        if !o.starred { c.out.push_str("*\n"); c.room(); o.starred = true }
+    } else {
+        if !o.dup { o.before.clear(); o.before.push_bytes(line); o.some = true; o.starred = false }
+        od_line(mut c, o, line)
+    }
+    o.offset += line.len()
+}
+
+priv fn od_address(mut c: Ctx, o: Od) {
+    od_put_addr(mut c.out, o.offset, o.radix)
+    if o.label is .Some(more) { c.out.push_str(" ("); od_put_addr(mut c.out, o.offset.wrapping_add(more), o.radix); c.out.push_byte(')') }
+}
+
+/// The bytes of one line in every form. Narrow fields get blanks in front, so that each form fills the same room.
+priv fn od_line(mut c: Ctx, o: Od, line: [u8]) needs { Sys, std.os.Libc } {
+    for k in 0..o.forms.len() {
+        let f = o.forms[k]
+        if o.radix != 'n' {
+            if k == 0 { od_address(mut c, o) } else {
+                let cells: u64 = if o.radix == 'x' { 6 } else { 7 }
+                if o.label is .Some(_) { cells = cells * 2 + 3 }
+                for _i in 0..cells { c.out.push_byte(' ') }
             }
         }
-        at += unit
+        let fields = o.width / f.unit
+        let spare = o.cells - fields * (f.wide + 1)
+        if spare == 0 && !f.letters && od_quick(mut c, f, line) { continue }
+        for i in 0..fields {
+            let at = i * f.unit
+            // What is left of the blanks is spread over the fields that are left.
+            let blanks = 1 + spare * (fields - i) / fields - spare * (fields - i - 1) / fields
+            if at >= line.len() {
+                if !f.letters { break }
+                for _k in 0..blanks + f.wide { c.out.push_byte(' ') }
+                continue
+            }
+            for _k in 0..blanks { c.out.push_byte(' ') }
+            od_field(mut c.out, f, line, at, o.big)
+        }
+        if f.letters {
+            c.out.push_str("  >")
+            for b in line { c.out.push_byte(if b >= 32 && b < 127 { b } else { '.' }) }
+            c.out.push_byte('<')
+        }
+        c.out.push_byte('\n')
+        c.room()
+    }
+}
+
+/// `-t x1` and `-c`, which are most of all calls.
+priv fn od_quick(mut c: Ctx, f: OdForm, line: [u8]) -> bool needs { Sys, std.os.Libc } {
+    if !(f.kind == 'x' && f.unit == 1) && f.kind != 'c' { return false }
+    let at: u64 = 0
+    let some: [u8; 256] = [0; 256]
+    while at < line.len() {
+        let k: u64 = 0
+        while at < line.len() && k < 252 {
+            let b = line[at]
+            some[k] = ' '
+            if f.kind == 'x' {
+                some[k + 1] = OD_HEX[(b >> 4).to_u64()]
+                some[k + 2] = OD_HEX[(b & 15).to_u64()]
+                k += 3
+            } else {
+                od_letter(b, mut some, k + 1)
+                k += 4
+            }
+            at += 1
+        }
+        c.out.push_bytes(some[0..k])
     }
     c.out.push_byte('\n')
     c.room()
+    true
 }
 
-@overflow(wrap)
-priv fn od_neg_u64(v: u64) -> u64 { 0 - v }
+/// Three cells for a byte: the letter, an escape or an octal number.
+priv fn od_letter(b: u8, mut out: [u8], k: u64) {
+    let escape: u8 = match b { 0 => '0', 7 => 'a', 8 => 'b', 9 => 't', 10 => 'n', 11 => 'v', 12 => 'f', 13 => 'r', _ => 0 }
+    if b >= 32 && b < 127 || escape != 0 {
+        out[k] = ' '
+        out[k + 1] = if escape != 0 { '\\' } else { ' ' }
+        out[k + 2] = if escape != 0 { escape } else { b }
+    } else {
+        out[k] = '0' + (b >> 6)
+        out[k + 1] = '0' + (b >> 3 & 7)
+        out[k + 2] = '0' + (b & 7)
+    }
+}
+
+/// One number or letter, to the right of its `wide` cells.
+priv fn od_field(mut out: std.bytes.Bytes, f: OdForm, line: [u8], at: u64, big: bool) needs { Sys, std.os.Libc } {
+    if f.kind == 'c' {
+        let some: [u8; 3] = [0; 3]
+        od_letter(line[at], mut some, 0)
+        out.push_bytes(some[0..3])
+        return
+    }
+    if f.kind == 'a' {
+        let b = line[at] & 127
+        let named: [u8] = OD_NAMED
+        if b <= 32 { out.push_bytes(named[b.to_u64() * 4 + 1..b.to_u64() * 4 + 4]) } else if b == 127 { out.push_str("del") } else { out.push_str("  "); out.push_byte(b) }
+        return
+    }
+    let text = std.bytes.Bytes.new()
+    if f.kind == 'f' || f.kind == 'B' {
+        // Past the end there are zeros.
+        let bytes: [u8; 16] = [0; 16]
+        for i in 0..f.unit { if at + i < line.len() { bytes[if big { f.unit - 1 - i } else { i }] = line[at + i] } }
+        let room = std.bytes.Bytes.zeroed(64)
+        let n = Sys.sys_number_short(mut room.slice_mut(0, 64), 64, bytes[0..16], if f.kind == 'B' { 3 } else { f.unit.to_i64() })
+        text.push_bytes(room.view_range(0, if n > 0 { n.to_u64() } else { 0 }))
+    } else {
+        let v = od_read_unit(line, at, f.unit, big)
+        if f.kind == 'x' { od_put_base_zero(mut out, v, 16, f.wide); return }
+        if f.kind == 'o' { od_put_base_zero(mut out, v, 8, f.wide); return }
+        let top = 1u64 << (f.unit * 8 - 1)
+        if f.kind == 'd' && v & top != 0 {
+            text.push_byte('-')
+            v = (v ^ (top | (top - 1))).wrapping_add(1) & (top | (top - 1))
+        }
+        text.push_u64(v)
+    }
+    for _k in text.len()..f.wide { out.push_byte(' ') }
+    out.push_bytes(text)
+}
+
+/// `-S`: texts of `least` letters or more, each up to its NUL.
+priv fn od_texts(mut c: Ctx, mut o: Od, d: [u8], mut held: std.bytes.Bytes, least: u64) needs { Sys, std.os.Libc } {
+    for b in d {
+        o.offset += 1
+        if b == 0 {
+            if held.len() >= least { od_text(mut c, o, o.offset - 1 - held.len(), held) }
+            held.clear()
+        } else if b >= 32 && b < 127 { held.push_byte(b) } else { held.clear() }
+    }
+}
+
+priv fn od_text(mut c: Ctx, o: Od, at: u64, text: [u8]) needs { Sys, std.os.Libc } {
+    if o.radix != 'n' { od_put_addr(mut c.out, at, o.radix); c.out.push_byte(' ') }
+    c.out.push_bytes(text)
+    c.out.push_byte('\n')
+    c.room()
+}
 
 priv fn od_read_unit(line: [u8], at: u64, unit: u64, big_endian: bool) -> u64 {
     let rem = line.len() - at
@@ -458,30 +483,6 @@ priv fn od_put_base_zero(mut out: std.bytes.Bytes, v: u64, base: u64, min_width:
     }
     while n < min_width {
         tmp[n] = '0'
-        n += 1
-    }
-    while n > 0 {
-        n -= 1
-        out.push_byte(tmp[n])
-    }
-}
-
-priv fn od_put_dec_pad(mut out: std.bytes.Bytes, mag: u64, neg: bool, field: u64) {
-    let tmp: [u8; 32] = [0; 32]
-    let n: u64 = 0
-    let x = mag
-    loop {
-        tmp[n] = '0' + (x % 10).to_u8()
-        n += 1
-        x = x / 10
-        if x == 0 { break }
-    }
-    if neg {
-        tmp[n] = '-'
-        n += 1
-    }
-    while n < field {
-        tmp[n] = ' '
         n += 1
     }
     while n > 0 {

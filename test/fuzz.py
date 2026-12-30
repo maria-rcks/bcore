@@ -71,19 +71,20 @@ def g_cut(r):
     mode = r.choice([["-f", l()], ["-f" + l()], ["-f", l()], ["-c", l()], ["-c" + l()], ["-b" + l()], ["--fields=" + l()]])
     d = some(r, [lambda: "-d" + r.choice([":", ",", " ", "a", "xy"]), lambda: ["-d", r.choice([":", ",", " ", "", "\n"])]], 1) if mode[0][1] in "f-" or r.random() < .05 else []
     return flat(d) + mode + some(r, ["-s", "--complement", "-z", "-n", lambda: "--output-delimiter=" + r.choice(["", "|", "<>"])], 2 if r.random() < .4 else 0) + files(r)
-def g_wc(r): return some(r, ["-l", "-l", "-c", "-w", "-m", "-L", "-lc", "-lw", "--lines", "--words", "--total=always", "--char"], 2) + files(r)
+def g_wc(r): return some(r, ["-l", "-l", "-c", "-w", "-m", "-L", "-lc", "-lw", "--lines", "--words", "--total=always", "--total=only", "--total=never", "--total=x", "-lL", "-mL", "-x", "--char"], 2) + files(r) if r.random() < .93 else some(r, ["-l", "-L", "--total=only"], 1) + ["--files0-from=" + r.choice(["f1", "-", "empty", "missing", "dir"])] + some(r, ["f1"], 1)
 
 def g_uniq(r):
     m = lambda: r.choice(["none", "prepend", "separate", "append", "both", "x"])
     return flat(some(r, ["-c", "-d", "-u", "-D", "-i", "-z", "-c", lambda: "--all-repeated=" + m(), lambda: "--group=" + m(), "--group", lambda: "-f" + r.choice("0123"), lambda: ["-s", r.choice("0123")], lambda: "-w" + r.choice("0123")], 3)) + r.choice([[], ["f1"], ["f2"], ["f1"], ["-"], ["missing"], ["dir"], ["+1"]])
 def g_tr(r):
-    s = lambda: r.choice(["a-z", "A-Z", "[:upper:]", "[:lower:]", "[:space:]", "[:digit:]", "[:alnum:]", "[:punct:]", "abc", "\\n", " ", "\\t ", "\\0", "\\012", "a-", "-a", "z-a", "[a-c]", "[:foo:]", "[=a=]", "[x*]", "[x*3]", "\\\\", "é", "", "0-9:", "\\-", "\\377", "\\400", "\\"]) + (r.choice(["b", "", "", "0-9", "_"]))
+    s = lambda: r.choice(["a-z", "A-Z", "[:upper:]", "[:lower:]", "[:space:]", "[:digit:]", "[:alnum:]", "[:punct:]", "abc", "\\n", " ", "\\t ", "\\0", "\\012", "a-", "-a", "z-a", "[a-c]", "[:foo:]", "[=a=]", "[x*]", "[x*3]", "\\\\", "é", "", "0-9:", "\\-", "\\377", "\\400", "\\", "[x*0]", "[x*010]", "[x*q]", "[:*]", "[=*]", "[=ab=]", "[==]", "[::]", "[:", "[a*", "[]-a]", "[=\\n=]", "a\\-z", "[\\n*]", "[:alpha:]", "[:lower:]", "[:upper:]", "[**]", "--/", "+--"]) + (r.choice(["b", "", "", "0-9", "_", "[:upper:]", "[:lower:]", "[y*]"]))
     return r.choice([["-d", s()], ["-s", s()], [s(), s()], [s(), s()], ["-c", s(), s()], ["-cd", s()], ["-ds", s(), s()], ["-s", s(), s()], ["-t", s(), s()], ["-cs", s(), s()], ["-dc", s()], [s()], ["-cs", s()]])
 def g_base64(r):
     return flat(some(r, ["-d", "-d", "-i", lambda: "-w" + r.choice(["0", "1", "4", "76", "77", "-1", "x"]), "--decode", "--wrap=20"], 2)) + r.choice([[], ["f1"], ["b64"], ["b64"], ["b64"], ["-"], ["missing"], ["f1", "f2"], ["dir"]])
 def g_seq(r):
-    n = lambda: r.choice(["1", "0", "5", "10", "-3", "100", "007", "1.5", "1e2", "+4", "-0", "x", "3", "2", "1000"])
-    return flat(some(r, ["-w", lambda: ["-s", r.choice([",", " ", "", "ab"])], lambda: "-s" + r.choice(",;"), "--equal-width", "--separator=:", "-f%g"], 1)) + [n() for _ in range(r.choice([1, 1, 2, 2, 3, 3, 0, 4]))]
+    if r.random() < .05: return r.choice([[], ["-w"], ["-s,"]]) + r.choice([["99999999999999999999", "100000000000000000003"], ["9223372036854775805", "9223372036854775809"], ["-5", "2", "9"], ["100000000000000000003", "-7", "99999999999999999980"], ["1", "123456789012345678", "999999999999999999"]])
+    n = lambda: r.choice(["1", "0", "5", "10", "-3", "100", "007", "1.5", "1e2", "+4", "-0", "x", "3", "2", "1000", ".5", "0.1", "-.25", "2.50", "1e-1", "0x5", "-0.0", "10.0", "1e400000", "nan", " 2", "3 ", "3.7", "-7"])
+    return flat(some(r, ["-w", lambda: ["-s", r.choice([",", " ", "", "ab"])], lambda: "-s" + r.choice(",;"), "--equal-width", "--separator=:", "-f%g", "-f%5.1f|", "-f%%x%.3e", "-fx", "-f%d", "-f%g%g", "-f%", "-f%-8Gz", "-f%05.2f", "-x", "-f"], 1)) + [n() for _ in range(r.choice([1, 1, 2, 2, 3, 3, 0, 4]))]
 def g_paths(r):
     c = lambda: r.choice(["/", "//", "a", "b.c", ".", "..", "dir", "f1", "lnk", "loop", "dead", "deep", "up", "we ird", "missing", ""])
     return "/".join(c() for _ in range(r.randrange(1, 6))) if r.random() < .95 else r.choice(ODD)
@@ -126,11 +127,12 @@ def g_handover(r):
 
 def g_expr(r):
     num = lambda: r.choice(["0", "1", "2", "-1", "-0", "007", "10", "255", "4294967296", "999999999999999999", "9223372036854775807", "99999999999999999999", str(r.randrange(-50, 50)), str(r.randrange(10 ** r.randrange(1, 20)))])
-    word = lambda: r.choice(["", "a", "abc", "a.b", "X/usr/lib/", "X//", "/", "--with-x=y", "conf.tar.gz", "aaa", "a\nb", "1 ", "+1", "0x1", "length", "é", "aéb", "a'b"])
+    word = lambda: r.choice(["", "a", "abc", "a.b", "X/usr/lib/", "X//", "/", "--with-x=y", "conf.tar.gz", "aaa", "a\nb", "abcd", "aab_c d", "AbC", "1 ", "+1", "0x1", "length", "é", "aéb", "a'b"])
     ops = ["+", "-", "*", "/", "%", "<", "<=", "=", "==", "!=", ">=", ">", "|", "&", ":"]
     def pat(d=0):
         o = "^" if d == 0 and r.random() < .1 else ""
         for _ in range(r.randrange(5)): o += "\\(" + pat(d + 1) + "\\)" if d < 2 and r.random() < .2 else r.choice(["a", "b", "/", "-", "X", ".", ".", "[a-z]", "[^/]", "[]a-]", "[[:alpha:]]", "\\.", "é"]) + r.choice(["", "", "*", "*", "\\+", "\\?", "\\{1,2\\}", "\\{2\\}"])
+        if r.random() < .25: o += r.choice(["\\|" + pat(d + 1), "\\(a\\)*\\1", "\\1", "\\w*", "\\W", "\\s", "\\S\\+", "\\b", "\\<a", "\\>", "\\B", "*a", "\\(a*\\)*b", "\\(a\\|ab\\)\\(c\\|bcd\\)*", "[[:upper:]_]", "[^[:space:]]*", "[a", "\\(", "\\)", "\\{1\\}", "a\\{", "a\\{2,1\\}", "a\\{,2\\}", "[z-a]", "[[.a.]-c]", "[[:foo:]]", "\\", "a^b", "a$b", "**", "\\n"])
         return o + ("$" if r.random() < .15 else "")
     def tree(d=0):
         k = r.randrange(12)
@@ -140,6 +142,14 @@ def g_expr(r):
     a = tree() if r.random() < .5 else [word(), ":", pat()]
     if r.random() < .05: a.insert(r.randrange(len(a) + 1), r.choice(ops + ["(", ")", "length", "--"]))
     return a
+
+def g_od(r):
+    kind = lambda: r.choice(["a", "c", "x", "d", "u", "o", "f", "x1", "x2", "x4", "x8", "d1", "d2", "d4", "d8", "u1", "u2", "u4", "u8", "o1", "o2", "o4", "o8", "f4", "f8", "fL", "fH", "fB", "fF", "fD", "xC", "dS", "uI", "oL", "f16", "q", "x3", "f3", "x0", "c1", ""]) + r.choice(["", "", "", "z"])
+    n = lambda: r.choice(["0", "1", "3", "8", "16", "20", "0x10", "010", "1k", "1b", "100", "5000", "x", "-1", "1c", ""])
+    o = [lambda: "-t" + "".join(kind() for _ in range(r.choice([1, 1, 1, 2]))), lambda: "-t" + kind(), lambda: "-A" + r.choice("doxnz"), lambda: "-j" + n(), lambda: "-N" + n(), "-v", lambda: "-w" + r.choice(["", "1", "2", "3", "4", "8", "12", "16", "24", "32", "100"]), lambda: "-" + r.choice("abcdfilosxeBDFHILOXh"), lambda: "--endian=" + r.choice(["big", "little", "x"]), lambda: "-S" + r.choice(["", "1", "2", "4", "0"]), lambda: "--strings", "--traditional"]
+    rest = files(r) if r.random() < .75 else r.choice([["f1"], [], ["f1", "f2"]]) + [r.choice(["4", "+4", "10b", "+0x10", "4.", "x", "+1B", "8"]) for _ in range(r.choice([1, 1, 2]))]
+    # After a folder the original shows a line and then zeros.
+    return flat(some(r, o, r.choice([1, 2, 2, 3]))) + [x for x in rest if x != "dir" or len(rest) == 1]
 
 ESCAPES = ["\\n", "\\t", "\\a", "\\b", "\\c", "\\e", "\\f", "\\r", "\\v", "\\\\", "\\0101", "\\101", "\\0", "\\1", "\\777", "\\08", "\\x41", "\\x4", "\\xZ", "\\x", "\\u00e9", "\\u12", "\\ud800", "\\U0001F600", "\\U00110000", "\\z", "\\", "\\\"", "\\'", "\\u0041", "\\E"]
 NUMBERS = ["0", "1", "-1", "5", "42", "-42", "+7", " 3", "3 ", "", "x", "12abc", "0x1f", "0X1F", "-0x10", "017", "09", "0b101", "0b2", "0x", "1e3", "1.5", "-2.5", ".5", "5.", "0.1", "1e400", "1e5000", "1e-5000", "1e-4940", "inf", "-inf", "nan", "-nan", "infinity", "0x1p3", "0x.8", "99999999999999999999", "-99999999999999999999", "9223372036854775807", "9223372036854775808", "18446744073709551615", "18446744073709551616", "-9223372036854775808", "'A", '"b', "'é", "'AB", "'", "3.14159265358979323846", "123456789.987654321", "1e10", "0.0001", "0.00001234", "-0", "-0.0", "999999.5", "1_0", "--1", "2147483648"]
@@ -159,7 +169,7 @@ def g_test(r):
 globals()["g_["] = lambda r: g_test(r) + (["]"] if r.random() < .95 else [])
 GEN = {k[2:]: v for k, v in list(globals().items()) if k.startswith("g_") and k not in ("g_paths", "g_run", "g_check")}
 LOCALES = [{}, {"TZ": "America/New_York"}, {"TZ": "Asia/Kolkata"}, {"TZ": "Foo/Bar"}, {"LC_ALL": "C", "A": "0", "B": "b"}, {"LC_ALL": "C.UTF-8"}, {"LANG": "C.UTF-8"}, {"LANG": "en_US.UTF-8"}, {"LC_ALL": "xx_YY.UTF-8"}, {"LANG": "C.UTF-8", "LC_TIME": "xx_YY.UTF-8"}, {"LC_CTYPE": "C.UTF-8", "LANG": "xx_YY"},
-           {"LC_COLLATE": "en_US.UTF-8"}, {"LC_CTYPE": "C", "LANG": "en_US.UTF-8"}, {"LC_COLLATE": "C", "LANG": "en_US.UTF-8"}, {"LC_NUMERIC": "de_DE.UTF-8"}, {"LC_TIME": "de_DE.UTF-8", "LANG": "C"}, {"LC_CTYPE": "en_US.iso88591"}]
+           {"LC_COLLATE": "en_US.UTF-8"}, {"LC_CTYPE": "C", "LANG": "en_US.UTF-8"}, {"LC_COLLATE": "C", "LANG": "en_US.UTF-8"}, {"LC_NUMERIC": "de_DE.UTF-8"}, {"LC_TIME": "de_DE.UTF-8", "LANG": "C"}, {"LC_CTYPE": "en_US.iso88591"}, {"POSIXLY_CORRECT": "1"}, {"POSIXLY_CORRECT": "", "LC_ALL": "C.UTF-8"}]
 
 def setup(d, data):
     with open(os.path.join(d, "scr"), "w") as f: f.write("echo script $1\n")
@@ -178,6 +188,10 @@ def tree(d):
     return out
 
 FULL = os.open("/dev/full", os.O_WRONLY)
+def plain(env):
+    """bcore treats every locale of UTF-8 like C.UTF-8 and every other one like C, so that is what the original gets."""
+    return {k: v if k[:2] != "LC" and k != "LANG" else "C.UTF-8" if v.lower().replace("-", "").endswith("utf8") else "C" for k, v in env.items()}
+
 def one(binary, name, args, d, inp, mode, env, full=False):
     e = {"PATH": "/usr/bin:/bin", **env}
     kw = dict(executable=binary, cwd=d, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -209,17 +223,16 @@ def work(a):
             data = {k: blob(r) for k in ["f1", "f2", "f3", "we ird", "it's"]}; data["empty"] = b""; data["b64"] = b64(r); data["nums"] = nums(r); data["sums"] = sums(r, data)
             d = os.path.join(base, "d"); setup(d if not os.mkdir(d) else d, data)
             for _ in range(40):
-                t = r.choice(tools); args = GEN[t](r); t = {"handover": "printf"}.get(t, t); inp = data["sums"] if t.startswith("sha") and r.random() < .7 else data["f2"][:1 << 20]; env = r.choice(LOCALES); mode = r.choice(["file", "pipe"]); inp = data["f2"][:1 << 20]
-                env = env if t not in ("echo", "printf", "test", "[") or "en_US" not in str(env) else {}
-                full = r.random() < .06 and t not in ("nice", "timeout"); as_ = r.choice([t, t, "/usr/bin/" + t, "./x/" + t]); g = one(original(orig, t), as_, args, d, inp, mode, env, full); o = one(ours, as_, args, d, inp, mode, env, full); n[t] += 1
+                t = r.choice(tools); args = GEN[t](r); t = {"handover": "printf"}.get(t, t); inp = data["sums"] if t.startswith("sha") and r.random() < .7 else data["f2"][:1 << 20]; env = r.choice(LOCALES); mode = r.choice(["file", "pipe"]); env = plain(env) if t in ("env", "printenv", "nice", "timeout") else env; inp = data["f2"][:1 << 20]
+                full = r.random() < .06 and t not in ("nice", "timeout"); as_ = r.choice([t, t, "/usr/bin/" + t, "./x/" + t]); g = one(original(orig, t), as_, args, d, inp, mode, plain(env), full); o = one(ours, as_, args, d, inp, mode, env, full); n[t] += 1
                 # How far `sort -c` or a failed read got into a file is nobody's business.
                 if t == "sort" or full: g, o = g[:3], o[:3]
-                # Whether a foreign locale is installed decides how later messages spell a name past ASCII.
-                if any(not x.isascii() for x in args) and any(v[:2] in ("en", "xx") for v in env.values()): g, o = (g[0], g[1]) + g[3:], (o[0], o[1]) + o[3:]
                 # Whether `nl` knows why a write failed depends on which of stdio's buffers it was.
                 if t == "nl" and full and len(g) > 2 and isinstance(g[2], bytes): g, o = ((x[0], x[1], x[2].replace(b": No space left on device", b"")) for x in (g, o))
                 # The signal reaches a command twice, by itself and with its group. Whether a trap runs once or twice is a matter of luck.
                 if t == "timeout": g, o = ((x[0], x[1].replace(b"got\ngot\n", b"got\n")) + x[2:] if isinstance(x[1], bytes) else x for x in (g, o))
+                # Help texts are our own.
+                if all(isinstance(x[1], bytes) and (b"Usage: " in x[1][:12] or b"coreutils) " in x[1][:40] or b" (bcore)" in x[1][:40]) for x in (g, o)): g, o = g[:1], o[:1]
                 if g != o:
                     what = [k for k, x, y in zip(("exit", "stdout", "stderr", "stdin position"), g, o) if x != y]
                     key = (t, tuple(what), tuple(sorted(x[:2] for x in args if x.startswith("-"))))

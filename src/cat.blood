@@ -19,6 +19,8 @@ priv struct CatShow {
     held: bool = false
 }
 
+priv const CAT_HELP: str = "Usage: cat [OPTION]... [FILE]...\nWrite each FILE, or standard input for none or -, one after another.\n\n  -n, --number  number all lines; -b, --number-nonblank  those with something in them\n  -s, --squeeze-blank  one empty line instead of several\n  -E, --show-ends  $$ at the end of lines; -T, --show-tabs  ^I for tabs\n  -v, --show-nonprinting  ^ and M- for what can't be seen; -A, -e, -t  -vET, -vE, -vT\n"
+
 pub fn cat(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs = [
         Long { name: "number-nonblank", takes: .Nothing, id: 'b' }, Long { name: "number", takes: .Nothing, id: 'n' },
@@ -26,7 +28,7 @@ pub fn cat(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "show-ends", takes: .Nothing, id: 'E' }, Long { name: "show-tabs", takes: .Nothing, id: 'T' },
         Long { name: "show-all", takes: .Nothing, id: 'A' },
     ]
-    let .Some(p) = parse(c.words, 1, b"AbeEnstTuv", longs) else { return false }
+    let .Some(p) = demand(mut c, 1, b"AbeEnstTuv", longs, CAT_HELP, 1) else { return true }
     let s = CatShow { line: 0 }
     for h in p.hits {
         let o = h.id

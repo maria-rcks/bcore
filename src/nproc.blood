@@ -1,27 +1,27 @@
 /// Processing units available to this process, or installed in the machine.
 namespace bcore
 
+priv const NPROC_HELP: str = "Usage: nproc [--all] [--ignore=N]\nPrint the number of available processors. Use --all for installed processors.\nSubtract N with --ignore, leaving at least one.\n"
+
 pub fn nproc(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    if c.words.len() == 2 && std.bytes.eq(c.words[1], b"--help") && !original_there(c.tool) {
-        c.out.push_str("Usage: nproc [--all] [--ignore=N]\nPrint the number of available processors. Use --all for installed processors.\nSubtract N with --ignore, leaving at least one.\n")
-        return true
-    }
     let longs = [
         Long { name: "all", takes: .Nothing, id: 'a' },
         Long { name: "ignore", takes: .Value, id: 'i' },
     ]
-    let .Some(p) = parse(c.words, 1, b"", longs) else { return false }
-    if p.rest.len() != 0 { return false }
+    let p = demand_part(c, 1, b"", longs)
     let all = false
     let ignore: u64 = 0
     for h in p.hits {
         if h.id == 'a' { all = true; continue }
-        let .Some(v) = h.value else { return false }
+        let v: std.bytes.Bytes = h.value ?? std.bytes.Bytes.new()
         // count_of accepts units too. Here the number must end with a digit.
-        if v.len() == 0 || v.byte(v.len() - 1) < '0' || v.byte(v.len() - 1) > '9' { return false }
-        let .Some(n) = count_of(v) else { return false }
-        ignore = n
+        let last: u8 = if v.len() == 0 { 0 } else { v.byte(v.len() - 1) }
+        let n = count_of(v)
+        if n is .None || last < '0' || last > '9' { return misread(mut c, "invalid number: ", v, 0) }
+        ignore = n ?? 0
     }
+    if p.broken { return refuse(mut c, 1, b"", longs, NPROC_HELP, 1) }
+    if p.rest.len() != 0 { let m = own(b"extra operand "); m.push_bytes(said(p.rest[0])); return usage(mut c, m, 1) }
     let count: u64 = 0
     if all {
         count = nproc_list(b"/sys/devices/system/cpu/possible\0")
@@ -35,7 +35,7 @@ pub fn nproc(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         let limit = nproc_omp(b"OMP_THREAD_LIMIT\0")
         if limit > 0 && limit < count { count = limit }
     }
-    if count == 0 { return false }
+    if count == 0 { count = 1 }
     c.out.push_u64(if count > ignore { count - ignore } else { 1 })
     c.out.push_byte('\n')
     true

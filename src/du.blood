@@ -1,103 +1,180 @@
-/// Allocated space on Linux. Add 512-byte units throughout the walk and round
-/// only when printing a result, even for directories with many small children.
+/// `du`: how much room files and folders take, each folder with all that is in it.
 namespace bcore
 
+/// What a file or a folder adds: bytes, how many there are, and the latest time among them.
+@derive(Copy)
+priv struct DuSum { bytes: u64 = 0, count: u64 = 0, sec: i64 = std.i64.MIN, nano: i64 = 0 }
+
 priv struct Du {
-    maximum: i64 = 0x7fff_ffff_ffff_ffff, human: bool = false, end: u8 = '\n', multiple: bool
-    seen: Set<(u64, u64)>, out: DuOutput = DuOutput {}
+    maximum: i64 = std.i64.MAX, all: bool = false, apart: bool = false, count_links: bool = false, real: bool = false, inodes: bool = false, one_disk: bool = false
+    /// `L` follows every link, `D` those on the command line.
+    follow: u8 = 'P'
+    size: LsSize, end: u8 = '\n', least: i64 = 0
+    /// Which time is shown: `m`, `a` or `c`, or 0 for none; how, and in which zone.
+    time: u8 = 0, style: std.bytes.Bytes, zone: Option<Zone> = .None
+    without: Vec<std.bytes.Bytes> = [], utf8: bool = false
+    several: bool = false, seen: Set<(u64, u64)>, above: Vec<FileId> = [], disk: u64 = 0, batch: std.bytes.Bytes
+    /// Whether what was counted last is a folder.
+    was_folder: bool = false
+}
+
+priv const DU_HELP: str = "Usage: du [OPTION]... [FILE]...\n       du [OPTION]... --files0-from=FILE\nReport how much room each FILE takes, and each folder in it.\n\n  -a, --all  files as well; -s, --summarize  only each FILE; -d, --max-depth=N  folders N levels down at most\n  -c, --total  all of them together; -S, --separate-dirs  folders without those in them\n  -b, --bytes  how much is in them, in bytes; --apparent-size  the same in the usual unit; --inodes  how many there are\n  -h, --human-readable; --si  by 1000; -k; -m; -B, --block-size=SIZE\n  -D, -H, --dereference-args  follow links on the command line; -L, --dereference  all; -P, --no-dereference  none\n  -l, --count-links  count a file under each of its names; -x, --one-file-system\n  -t, --threshold=SIZE  only from SIZE on, or up to it if it is negative\n      --time[=atime|ctime]  the latest change in it; --time-style=full-iso|long-iso|iso|+FORMAT\n      --exclude=PATTERN; -X, --exclude-from=FILE\n      --files0-from=FILE  take names from FILE, each with a NUL behind it; -0, --null  end lines with a NUL\n"
+
+/// The unit for sizes where no option sets one: that of the first of these variables, or 1024 bytes.
+priv fn sizes_usual(names: [str]) -> LsSize needs { Sys, std.os.Libc } {
+    for name in names { if env_get(name) is .Some(v) { return ls_size_of(v) ?? LsSize { unit: if env_get("POSIXLY_CORRECT\0") is .Some(_) { 512 } else { 1024 } } } }
+    LsSize { unit: if env_get("POSIXLY_CORRECT\0") is .Some(_) { 512 } else { 1024 } }
+}
+
+/// Says that a size can't be read. Always true.
+priv fn sizes_wrong(mut c: Ctx, option: str, v: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let e = lines_digits(v, 0)
+    let m = own(if e > 0 && e < v.len() { "invalid suffix in " } else { "invalid " })
+    m.push_str(option)
+    m.push_str(" argument '")
+    m.push_bytes(v)
+    m.push_byte('\'')
+    c.complain(m, 0)
+    true
 }
 
 pub fn du(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    let shorts: [u8] = b"shk0Pd:"
+    let shorts: [u8] = b"0abd:chHklmst:xB:DLPSX:"
     let longs = [
-        Long { name: "max-depth", takes: .Value, id: 'd' },
-        Long { name: "summarize", takes: .Nothing, id: 's' },
-        Long { name: "human-readable", takes: .Nothing, id: 'h' },
-        Long { name: "null", takes: .Nothing, id: '0' },
-        Long { name: "no-dereference", takes: .Nothing, id: 'P' },
-        // Keep ambiguous abbreviations such as --s with the original.
-        Long { name: "si", takes: .Nothing, id: 0 },
-        Long { name: "separate-dirs", takes: .Nothing, id: 0 },
+        Long { name: "all", takes: .Nothing, id: 'a' }, Long { name: "apparent-size", takes: .Nothing, id: 1 }, Long { name: "block-size", takes: .Value, id: 2 },
+        Long { name: "bytes", takes: .Nothing, id: 'b' }, Long { name: "count-links", takes: .Nothing, id: 'l' }, Long { name: "dereference", takes: .Nothing, id: 'L' },
+        Long { name: "dereference-args", takes: .Nothing, id: 'D' }, Long { name: "exclude", takes: .Value, id: 3 }, Long { name: "exclude-from", takes: .Value, id: 'X' },
+        Long { name: "files0-from", takes: .Value, id: 4 }, Long { name: "human-readable", takes: .Nothing, id: 'h' }, Long { name: "inodes", takes: .Nothing, id: 5 },
+        Long { name: "si", takes: .Nothing, id: 6 }, Long { name: "max-depth", takes: .Value, id: 'd' }, Long { name: "null", takes: .Nothing, id: '0' },
+        Long { name: "no-dereference", takes: .Nothing, id: 'P' }, Long { name: "one-file-system", takes: .Nothing, id: 'x' }, Long { name: "separate-dirs", takes: .Nothing, id: 'S' },
+        Long { name: "summarize", takes: .Nothing, id: 's' }, Long { name: "total", takes: .Nothing, id: 'c' }, Long { name: "threshold", takes: .Value, id: 7 },
+        Long { name: "time", takes: .Maybe, id: 8 }, Long { name: "time-style", takes: .Value, id: 9 },
     ]
-    let missing = false
-    let p = if parse(c.words, 1, shorts, longs) is .Some(opts) { move opts } else {
-        if c.words.len() == 2 && std.bytes.eq(c.words[1], b"--help") && !original_there(c.tool) {
-            c.out.push_str("Usage: du [-shk0P] [-d N | --max-depth=N] [FILE]...\nReport allocated space in KiB. -d N limits displayed directories to depth N, counting each operand as depth 0. Deeper files still count. Use -s for one total per operand, -h for human-readable sizes, -k for KiB and -0 for NUL separators. Symbolic links are not followed (-P).\n")
-            return true
-        }
-        // Only -d takes an argument. If a final value completes the parse,
-        // distinguish a missing argument from an explicitly empty one.
-        let words = c.words.clone()
-        words.push(own(b""))
-        let .Some(opts) = parse(words, 1, shorts, longs) else { return false }
-        missing = true
-        move opts
-    }
-    for name in ["DU_BLOCK_SIZE\0", "BLOCK_SIZE\0", "BLOCKSIZE\0"] {
-        if env_get(name) is .Some(_) { return false }
-    }
-    let .Some(utf8) = utf8_locale() else { return false }
-    if p.rest.len() == 0 { p.rest.push(own(b".")) }
-    let d = Du { multiple: p.rest.len() > 1, seen: Set.new<(u64, u64)>() }
+    let p = demand_part(c, 1, shorts, longs)
+    let d = Du { size: sizes_usual(["DU_BLOCK_SIZE\0", "BLOCK_SIZE\0", "BLOCKSIZE\0"]), style: own(b"%Y-%m-%d %H:%M"), seen: Set.new<(u64, u64)>(), batch: std.bytes.Bytes.new(), utf8: utf8_locale() ?? false }
     let summary = false
+    let total = false
     let specified = false
-    for i in 0..p.hits.len() {
-        let h = p.hits[i]
+    let wrong = false
+    let from: Option<std.bytes.Bytes> = .None
+    let style: Option<std.bytes.Bytes> = .None
+    for h in p.hits {
+        let v = own(h.value ?? std.bytes.Bytes.new())
         match h.id {
-            's' => summary = true
-            'd' => {
-                if missing && i + 1 == p.hits.len() {
-                    c.full_name = true
-                    let long = std.bytes.starts_with(c.words[c.words.len() - 1], b"--")
-                    let m = own(if long { "option '--max-depth' requires an argument" } else { "option requires an argument -- 'd'" })
-                    return info_try(mut c, mut m)
-                }
-                let .Some(v) = h.value else { return false }
-                let .Some(n) = du_depth(v) else {
-                    let .Some(q) = launch_quoted(v, utf8) else { return false }
-                    let m = own(b"invalid maximum depth ")
-                    m.push_bytes(q)
-                    return info_try(mut c, mut m)
-                }
-                d.maximum = n
-                specified = true
-            }
-            'h' | 'k' => d.human = h.id == 'h'
             '0' => d.end = 0
-            'P' => {}
-            _ => return false
+            'a' => d.all = true
+            1 => d.real = true
+            'b' => { d.real = true; d.size = LsSize { unit: 1 } }
+            'c' => total = true
+            'd' => { let .Some(n) = du_depth(v) else { let _ = misread(mut c, "invalid maximum depth ", v, 0); wrong = true; continue }; d.maximum = n; specified = true }
+            'h' => d.size = LsSize { unit: 1, scale: 1024 }
+            6 => d.size = LsSize { unit: 1, scale: 1000 }
+            'k' => d.size = LsSize { unit: 1024 }
+            'm' => d.size = LsSize { unit: 1 << 20 }
+            'l' => d.count_links = true
+            's' => summary = true
+            't' | 7 => {
+                let less = v.len() > 0 && v.byte(0) == '-'
+                let n = count_of(if less { v.view_range(1, v.len()) } else { v.view_of() })
+                let option: str = if h.id == 7 { "--threshold" } else { "-t" }
+                if n is .None { return sizes_wrong(mut c, option, v) }
+                let size = n ?? 0
+                if less && size == 0 { return sizes_wrong(mut c, "--threshold", v) }
+                if size > std.i64.MAX.to_u64() { size = std.i64.MAX.to_u64() }
+                d.least = if less { 0 - size.to_i64() } else { size.to_i64() }
+            }
+            'x' => d.one_disk = true
+            'B' | 2 => { let .Some(s) = ls_size_of(v) else { return sizes_wrong(mut c, if h.id == 2 { "--block-size" } else { "-B" }, v) }; d.size = move s }
+            'H' | 'D' => d.follow = 'D'
+            'L' | 'P' => d.follow = h.id
+            'S' => d.apart = true
+            'X' => { if !du_patterns(mut c, v, mut d.without) { wrong = true } }
+            3 => d.without.push(move v)
+            4 => { from = .Some(move v) }
+            5 => d.inodes = true
+            8 => {
+                d.time = 'm'
+                if h.value is .Some(_) { let .Some(k) = choice(mut c, v, ["atime|access|use", "ctime|status"], "--time", 1) else { return true }; d.time = if k == 0 { 'a' } else { 'c' } }
+            }
+            _ => { style = .Some(move v) }
         }
     }
-    if summary {
-        if specified && d.maximum != 0 {
-            let m = own(b"warning: summarizing conflicts with --max-depth=")
-            m.push_i64(d.maximum)
-            return info_try(mut c, mut m)
-        }
-        d.maximum = 0
-    }
-    for operand in p.rest {
-        let path = operand.clone()
-        while path.len() > 1 && path.byte(path.len() - 1) == '/' && path.byte(path.len() - 2) == '/' {
-            path.truncate(path.len() - 1)
-        }
-        if path.len() == 0 {
-            d.out.errors.push(DuError { at: d.out.text.len(), message: own(b"invalid zero-length file name"), code: 0, status: 1 })
-        } else if du_visit(mut d, HERE, path.clone(), mut path, 0) is .None { return false }
-    }
-    // A late resource limit or an inconsistent directory entry can still hand
-    // the entire call over. No output or diagnostics have escaped yet.
+    if p.broken { return refuse(mut c, 1, shorts, longs, DU_HELP, 1) }
+    if wrong { return usage_hint(mut c) }
+    if d.all && summary { return usage(mut c, "cannot both summarize and show all entries", 1) }
     if summary && specified {
-        ctx_say(c, "warning: summarizing is the same as using --max-depth=0", 0, '\n')
+        if d.maximum != 0 { let m = own(b"warning: summarizing conflicts with --max-depth="); m.push_i64(d.maximum); return usage(mut c, m, 1) }
+        c.warn("warning: summarizing is the same as using --max-depth=0")
     }
-    let at: u64 = 0
-    for e in d.out.errors {
-        c.put(d.out.text.view_range(at, e.at))
-        c.complain(e.message, e.code)
-        at = e.at
+    if summary { d.maximum = 0 }
+    if d.inodes {
+        if d.real { c.warn("warning: options --apparent-size and -b are ineffective with --inodes") }
+        if d.size.scale == 0 { d.size = LsSize { unit: 1 } }
     }
-    c.put(d.out.text.view_range(at, d.out.text.len()))
+    if d.time != 0 {
+        d.zone = .Some(zone_load(env_get("TZ\0")))
+        if style is .None { style = env_get("TIME_STYLE\0").clone(); if style is .Some(v) && (std.bytes.eq(v, b"locale") || std.bytes.starts_with(v, b"posix-")) { style = if std.bytes.eq(v, b"locale") { .None } else { .Some(own(v.view_range(6, v.len()))) } } }
+        if style is .Some(v) {
+            if v.len() > 0 && v.byte(0) == '+' { d.style = own(v.view_range(1, std.bytes.find_byte(v, 0, v.len(), '\n'))) } else {
+                let .Some(k) = choice(mut c, v, ["full-iso", "long-iso", "iso"], "time style", 1) else { return true }
+                d.style = own(["%Y-%m-%d %H:%M:%S.%N %z", "%Y-%m-%d %H:%M", "%Y-%m-%d"][k])
+            }
+        }
+    }
+    if from is .Some(f) {
+        if p.rest.len() > 0 {
+            let m = own(b"extra operand ")
+            m.push_bytes(said(p.rest[0]))
+            m.push_str("\nfile operands cannot be combined with --files0-from")
+            return usage(mut c, m, 1)
+        }
+        let stdin = std.bytes.eq(f, b"-")
+        let fd: i32 = if stdin { 0 } else { files_open(HERE, f, O_RDONLY, 0) }
+        if fd < 0 { let m = own(b"cannot open "); m.push_bytes(quoted(f, true)); m.push_str(" for reading"); c.complain(m, -fd); return true }
+        let all = std.bytes.Bytes.new()
+        let failed: i32 = try { while fill_more(mut all, fd, 65536)? > 0 {}; 0 } catch { std.os.Errno { code } => code }
+        if failed != 0 { let _ = wc_list_failed(mut c, f, failed) }
+        let at: u64 = 0
+        let n: u64 = 0
+        while at < all.len() {
+            let e = std.bytes.find_byte(all, at, all.len(), 0)
+            n += 1
+            if e == at {
+                let m = quoted(f, false)
+                m.push_byte(':')
+                m.push_u64(n)
+                m.push_str(": invalid zero-length file name")
+                c.complain(m, 0)
+            } else if stdin && std.bytes.eq(all.view_range(at, e), b"-") {
+                c.complain("when reading file names from standard input, no file name of '-' allowed", 0)
+            } else { p.rest.push(own(all.view_range(at, e))) }
+            at = e + 1
+        }
+    } else if p.rest.len() == 0 { p.rest.push(own(b".")) }
+    d.several = p.rest.len() > 1 || from is .Some(_)
+    let sum = DuSum {}
+    for operand in p.rest {
+        if operand.len() == 0 { c.complain("invalid zero-length file name", 0); continue }
+        let path = files_slashed(operand)
+        let below = DuSum {}
+        if du_visit(mut c, mut d, HERE, cpath(path), mut path, 0, mut below) { du_add(mut sum, below) }
+    }
+    if total { du_show(mut c, d, sum, b"total") }
     c.flush_unseen()
+    true
+}
+
+/// Patterns from a file, one in a line.
+priv fn du_patterns(mut c: Ctx, name: [u8], mut out: Vec<std.bytes.Bytes>) -> bool needs { Sys, std.os.Libc } {
+    let fd: i32 = if std.bytes.eq(name, b"-") { 0 } else { files_open(HERE, name, O_RDONLY, 0) }
+    if fd < 0 { c.complain(quoted(name, false), -fd); return false }
+    let r = Reader.new(fd)
+    loop {
+        let next = try { r.line(mut c, '\n')? } catch { std.os.Errno { code } => { c.complain(quoted(name, false), code); return false } }
+        let .Some(line) = next else { break }
+        if line.to > line.from { out.push(own(r.buf.view_range(line.from, line.to))) }
+        continue()
+    }
     true
 }
 
@@ -127,79 +204,114 @@ priv fn du_depth(text: [u8]) -> Option<i64> {
     if negative && n > 0 { .Some(-1 - (n - 1).to_i64()) } else { .Some(n.to_i64()) }
 }
 
-priv fn du_visit(mut d: Du, parent: i32, name: [u8], mut path: std.bytes.Bytes, depth: u64) -> Option<u64> needs { Sys, std.os.Libc } {
-    let st = std.sys.zero_stat()
-    let code: i32 = try { let _ = Sys.sys_statat(parent, cpath(name), mut st, NO_FOLLOW)?; 0 } catch { std.os.Errno { code } => code }
-    if code != 0 {
-        du_error(mut d.out, "cannot access ", path, code, 1)
-        return .Some(0)
-    }
-    let info = info_of(st)
-    let directory = info.mode >> 12 == 4
-    // Overlapping operands may name even a singly linked file more than once.
-    if d.multiple || directory || st.words[2] > 1 {
-        if !d.seen.insert((info.dev, info.ino)) { return .Some(0) }
-        if d.seen.len() > 262144 { return .None }
-    }
-    if st.words[8] < 0 { return .None }
-    let blocks = st.words[8].to_u64()
-    if directory {
-        if depth >= 128 { return .None }
-        let fd = files_open(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK, 0)
-        if fd < 0 {
-            if fd != -EACCES { return .None }
-            du_error(mut d.out, "cannot read directory ", path, EACCES, 1)
-        } else {
-            defer { let _ = Sys.sys_close(fd) }
-            let opened = file_info(fd)?
-            if !files_same(info, opened) { return .None }
-            let buf = std.bytes.Bytes.zeroed(32768)
-            loop {
-                let n = try { Sys.sys_getdents(fd, mut buf.slice_mut(0, 32768))? } catch { std.os.Errno { .. } => -1 }
-                if n < 0 { return .None }
-                if n == 0 { break }
-                let at: u64 = 0
-                while at < n.to_u64() {
-                    // A Linux dirent64 has a 19-byte header and a NUL-terminated name.
-                    if n.to_u64() - at < 20 { return .None }
-                    let next = at + buf.byte(at + 16).to_u64() + (buf.byte(at + 17).to_u64() << 8)
-                    if next < at + 20 || next > n.to_u64() { return .None }
-                    let end = std.bytes.find_byte(buf, at + 19, next, 0)
-                    if end == next || end == at + 19 { return .None }
-                    let child = buf.view_range(at + 19, end)
-                    at = next
-                    if std.bytes.eq(child, b".") || std.bytes.eq(child, b"..") { continue }
-                    let base = path.len()
-                    if path.byte(base - 1) != '/' { path.push_byte('/') }
-                    path.push_bytes(child)
-                    let below = du_visit(mut d, fd, child, mut path, depth + 1)?
-                    path.truncate(base)
-                    if blocks > std.u64.MAX - below { return .None }
-                    blocks += below
-                }
-                continue()
-            }
-        }
-    }
-    // Limit reporting only. Every descendant contributes to its ancestors
-    // and participates in hard-link deduplication, even below this depth.
-    if depth == 0 || directory && depth.to_i64() <= d.maximum {
-        if blocks > std.u64.MAX / 512 { return .None }
-        d.out.text.push_bytes(ls_number(if d.human { blocks * 512 } else { (blocks + 1) / 2 }, d.human))
-        d.out.text.push_byte('\t')
-        d.out.text.push_bytes(path)
-        d.out.text.push_byte(d.end)
-        if d.out.text.len() > 16 * 1024 * 1024 { return .None }
-    }
-    .Some(blocks)
+priv fn du_add(mut a: DuSum, b: DuSum) {
+    a.bytes = if b.bytes > std.u64.MAX - a.bytes { std.u64.MAX } else { a.bytes + b.bytes }
+    a.count += b.count
+    if b.sec > a.sec || b.sec == a.sec && b.nano > a.nano { a.sec = b.sec; a.nano = b.nano }
 }
 
-/// The lines of a report that is only printed once all of it is known, and the messages between them.
-priv struct DuError { at: u64, message: std.bytes.Bytes, code: i32, status: u8 }
-priv struct DuOutput { text: std.bytes.Bytes = std.bytes.Bytes.new(), errors: Vec<DuError> = [] }
+/// Whether a pattern fits the path or the end of it behind one of its slashes.
+priv fn du_left_out(d: Du, path: [u8]) -> bool {
+    for p in d.without {
+        let at: u64 = 0
+        loop {
+            if ls_fits(p, path[at..], false, d.utf8) { return true }
+            at = std.bytes.find_byte(path, at, path.len(), '/') + 1
+            if at >= path.len() { break }
+            continue()
+        }
+    }
+    false
+}
 
-priv fn du_error(mut out: DuOutput, prefix: str, path: [u8], code: i32, status: u8) needs { Sys, std.os.Libc } {
-    let message = own(prefix)
-    message.push_bytes(quoted(path, true))
-    out.errors.push(DuError { at: out.text.len(), message: move message, code, status })
+/// Counts what is at `name` in `dir` and all below it, and shows it. False if there is nothing to count, because it can't be looked at or was
+/// counted before.
+priv fn du_visit(mut c: Ctx, mut d: Du, dir: i32, name: [u8], mut path: std.bytes.Bytes, depth: u64, mut sum: DuSum) -> bool needs { Sys, std.os.Libc } {
+    if d.without.len() > 0 && du_left_out(d, path) { return false }
+    let follows = d.follow == 'L' || d.follow == 'D' && depth == 0
+    let a = cp_look(dir, name, if follows { 0 } else { NO_FOLLOW })
+    if a.code != 0 {
+        let m = own(b"cannot access ")
+        m.push_bytes(quoted(path, true))
+        // It is the link that leads nowhere.
+        c.complain(m, if a.code == ENOENT && follows && cp_look(dir, name, NO_FOLLOW).code == 0 { 0 } else { a.code })
+        return false
+    }
+    if depth == 0 { d.disk = a.id.dev } else if d.one_disk && a.id.dev != d.disk { return false }
+    let folder = a.folder()
+    for up in d.above {
+        if folder && up == a.id {
+            if d.follow != 'L' {
+                let m = own(b"WARNING: Circular directory structure.\nThis almost certainly means that you have a corrupted file system.\nNOTIFY YOUR SYSTEM MANAGER.\nThe following directory is part of the cycle:\n  ")
+                m.push_bytes(quoted(path, false))
+                m.push_byte('\n')
+                c.complain(m, 0)
+            }
+            return false
+        }
+    }
+    // A file under several names, or one that several operands lead to, counts once.
+    if !d.count_links && (folder || d.several || a.links > 1 || d.follow != 'P') && !d.seen.insert((a.id.dev, a.id.ino)) { return false }
+    let time = if d.time == 'a' { 0 } else if d.time == 'c' { 4 } else { 2 }
+    let times = if d.time == 'c' { du_changed(dir, name, follows) } else { (a.times[time], a.times[time + 1]) }
+    let own_ = DuSum { bytes: if d.real { if folder { 0 } else { a.i.size } } else { a.blocks * 512 }, count: 1, sec: times.0, nano: times.1 }
+    sum = own_
+    // Without the folders in it.
+    let direct = own_
+    if folder {
+        let fd = files_open(dir, name[..name.len() - 1], O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_NOCTTY | (if follows { 0 } else { O_NOFOLLOW }), 0)
+        let code = if fd < 0 { -fd } else if !(cp_look_fd(fd).id == a.id) { ENOENT } else { 0 }
+        if code == 0 {
+            let names = files_names(fd, mut d.batch)
+            code = names.code
+            // As they lie on the disk, which only matters for many of them.
+            if names.all.len() > 10000 { names.all.sort_by { (x: FileName, y: FileName) -> Ordering => x.ino.cmp(y.ino) } }
+            d.above.push(a.id)
+            let room = files_deep(d.above.len())
+            if !room { code = ENAMETOOLONG }
+            let len = path.len()
+            for n in names.all {
+                if !room { break }
+                files_join(mut path, names.text.view_range(n.at, n.end - 1))
+                let below = DuSum {}
+                if du_visit(mut c, mut d, fd, names.text.view_range(n.at, n.end), mut path, depth + 1, mut below) {
+                    du_add(mut sum, below)
+                    // A folder answers with itself in `count`, and says so by its own sum.
+                    if !d.was_folder { du_add(mut direct, below) }
+                }
+                path.truncate(len)
+            }
+            d.above.truncate(d.above.len() - 1)
+        }
+        if fd >= 0 { let _ = Sys.sys_close(fd) }
+        if code != 0 { let m = own(b"cannot read directory "); m.push_bytes(quoted(path, true)); c.complain(m, code) }
+    }
+    d.was_folder = folder
+    let shown = if d.apart && folder { direct } else { sum }
+    if depth.to_i64() <= d.maximum && (folder || d.all) || depth == 0 {
+        let size = if d.inodes { shown.count } else { shown.bytes }
+        if if d.least < 0 { size <= (0 - d.least).to_u64() } else { size >= d.least.to_u64() } { du_show(mut c, d, shown, path) }
+    }
+    true
+}
+
+/// When what `stat` shows of a file changed last.
+priv fn du_changed(dir: i32, name: [u8], follows: bool) -> (i64, i64) needs { Sys, std.os.Libc } {
+    let st = std.sys.zero_stat()
+    let ok = try { let _ = Sys.sys_statat(dir, name, mut st, if follows { 0 } else { NO_FOLLOW })?; true } catch { std.os.Errno { .. } => false }
+    if ok { (st.words[13], st.words[14]) } else { (std.i64.MIN, 0) }
+}
+
+priv fn du_show(mut c: Ctx, d: Du, s: DuSum, path: [u8]) needs { Sys, std.os.Libc } {
+    c.out.push_bytes(ls_scaled(if d.inodes { s.count } else { s.bytes }, d.size))
+    c.out.push_byte('\t')
+    if d.time != 0 {
+        if s.sec != std.i64.MIN && d.zone is .Some(z) {
+            if zone_parts(z, s.sec, s.nano) is .Some(p) { let _ = date_format(mut c.out, d.style, p) } else { c.out.push_i64(s.sec) }
+        }
+        c.out.push_byte('\t')
+    }
+    c.out.push_bytes(path)
+    c.out.push_byte(d.end)
+    c.room()
 }

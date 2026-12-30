@@ -135,6 +135,15 @@ pub shareable extern service Sys {
     fn sys_md5_finish(@ptr mut m: [u64], @ptr mut sum: [u8]) = "md5_finish";
     @target(os: "linux") fn sys_cksum_fast() -> i32 = "cksum_fast";
     @target(os: "linux") fn sys_number_show(@ptr mut out: [u8], room: u64, @ptr form: [u8], @ptr text: [u8], @ptr mut told: [i64]) -> i64 = "number_show";
+    @target(os: "linux") fn sys_number_short(@ptr mut out: [u8], room: u64, @ptr bytes: [u8], kind: i64) -> i64 = "number_short";
+    @target(os: "linux") fn sys_number_kind(@ptr text: [u8]) -> i64 = "number_kind";
+    @target(os: "linux") fn sys_number_row(@ptr mut out: [u8], room: u64, @ptr first: [u8], @ptr step: [u8], @ptr last: [u8], @ptr form: [u8], @ptr gap: [u8], wide: u64, @ptr mut told: [i64]) -> i64 = "number_row";
+    @target(os: "linux") fn sys_number_nanos(@ptr text: [u8]) -> u64 = "number_nanos";
+    /// Only asks what a signal does now: the first word is the handler, 0 for the default and 1 for nothing.
+    @target(os: "linux") fn sys_signal_now(nr: i64, ...sig: i64, set: u64, @ptr mut old: [u64], size: i64) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os: "linux") fn sys_signal_to(nr: i64, ...sig: i64, @ptr set: [u64], old: u64, size: i64) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os: "linux") fn sys_priority(nr: i64, ...which: i64, who: i64) -> i64 = "syscall";
+    @target(os: "linux") fn sys_priority_set(nr: i64, ...which: i64, who: i64, to: i64) -> i64 fails { std.os.Errno } = "syscall";
     @target(os: "linux") fn sys_number_hex(@ptr mut out: [u8], @ptr text: [u8], digits: i64, point: i64, @ptr mut told: [i64]) -> i64 = "number_hex";
     @target(os: "linux") fn sys_cksum_fold(crc: u32, data: [u8]) -> u32 = "cksum_fold";
     @target(os: "linux") fn sys_sum_wide() -> i32 = "sum_wide";

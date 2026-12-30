@@ -1,5 +1,4 @@
-/// File status on Linux. Keep statx's birth time and device numbers alongside
-/// the usual fields, without following a link unless the caller requested it.
+/// `stat`: what the system knows about a file, or with `-f` about the disk it is on.
 namespace bcore
 
 /// Linux's 256-byte statx result. Each timestamp is seconds followed by
@@ -17,138 +16,154 @@ pub struct StatX {
 priv const STAT_FULL: str = "  File: %N\n  Size: %-10s\tBlocks: %-10b IO Block: %-6o %F\nDevice: %Hd,%Ld\tInode: %-11i Links: %h\nAccess: (%04a/%A)  Uid: (%5u/%8U)   Gid: (%5g/%8G)\nAccess: %x\nModify: %y\nChange: %z\n Birth: %w"
 priv const STAT_TERSE: str = "%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o"
 
+priv const STAT_DISK: str = "  File: \"%n\"\n    ID: %-8i Namelen: %-7l Type: %T\nBlock size: %-10s Fundamental block size: %S\nBlocks: Total: %-10b Free: %-10f Available: %a\nInodes: Total: %-10c Free: %d"
+priv const STAT_DISK_TERSE: str = "%n %i %l %t %s %S %b %f %a %c %d"
+priv const STAT_HELP: str = "Usage: stat [OPTION]... FILE...\nShow what the system knows about each FILE; - is standard input.\n\n  -L, --dereference  follow links; -f, --file-system  about the disk it is on\n  -c, --format=FORMAT  a line of this form; --printf=FORMAT  with escapes read and no new line of its own\n  -t, --terse  all of it in one line; --cached=default|never|always  how fresh it has to be\n\nFiles: %n name, %N quoted with what a link says, %s size, %b blocks, %B of so many bytes, %o size for reading\n  %a rights in octal, %A in letters, %f all mode bits, %F kind, %u %U user, %g %G group, %C security context\n  %h links, %i inode, %d %D device, %Hd %Ld its parts, %r %R %Hr %Lr %t %T of a device file, %m where it is mounted\n  %w birth, %x access, %y change, %z change of what stat shows; %W %X %Y %Z in seconds, with %.3Y a part of one\nDisks: %n name, %i ID, %l longest name, %t %T type, %s %S block size, %b blocks, %f free, %a for users, %c files, %d free\n"
+
+/// A part of a format: `literal`, or the value `key` stands for. `exact` is -1 without a precision and -2 for a point alone.
 priv struct StatField {
-    key: u8 = 0, part: u8 = 0, width: u64 = 0, flag: u8 = 0
+    key: u8 = 0, part: u8 = 0, width: u64 = 0, exact: i64 = -1, left: bool = false, zero: bool = false, other: bool = false, plus: bool = false, space: bool = false
     literal: std.bytes.Bytes = std.bytes.Bytes.new()
 }
-priv struct StatFormat {
-    fields: Vec<StatField> = [], full: bool, users: Vec<IdEntry> = [], groups: Vec<IdEntry> = []
-}
-priv struct StatLine {
-    text: std.bytes.Bytes = std.bytes.Bytes.new(), message: std.bytes.Bytes = std.bytes.Bytes.new(), code: i32 = 0
-}
+priv struct StatPlan { fields: Vec<StatField> = [], full: bool, zone: Option<Zone> = .None, users: Vec<IdEntry> = [], groups: Vec<IdEntry> = [], quote: LsQuote = .ShellAlways }
 
 pub fn stat_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    let .Some(p) = parse(c.words, 1, b"Ltc:", [
+    let longs = [
         Long { name: "dereference", takes: .Nothing, id: 'L' }, Long { name: "terse", takes: .Nothing, id: 't' },
         Long { name: "format", takes: .Value, id: 'c' }, Long { name: "printf", takes: .Value, id: 'p' },
-        Long { name: "file-system", takes: .Nothing, id: 'f' },
-    ]) else {
-        if c.words.len() != 2 || !std.bytes.eq(c.words[1], b"--help") || original_there(c.tool) { return false }
-        c.out.push_str("Usage: stat [-Lt] [-c FORMAT | --printf=FORMAT] FILE...\nReport file status. -L follows links, -t prints a terse report, - reads metadata for standard input. -c adds a newline and --printf interprets escapes. Use %n for name, %s for size, %a for permissions, %F for type and %Y for modification time in seconds.\n")
-        return true
-    }
+        Long { name: "file-system", takes: .Nothing, id: 'f' }, Long { name: "cached", takes: .Value, id: 'C' },
+    ]
+    let p = demand_part(c, 1, b"Ltc:f", longs)
     let follow = false
     let terse = false
-    let custom = false
+    let disk = false
     let escapes = false
-    let format = std.bytes.Bytes.new()
+    let fresh: u64 = 0
+    let format: Option<std.bytes.Bytes> = .None
     for h in p.hits {
         match h.id {
             'L' => follow = true
             't' => terse = true
-            'c' | 'p' => {
-                let .Some(v) = h.value else { return false }
-                format = v.clone()
-                custom = true
-                escapes = h.id == 'p'
-            }
-            _ => return false
+            'f' => disk = true
+            // AT_STATX_FORCE_SYNC and AT_STATX_DONT_SYNC
+            'C' => { let .Some(k) = choice(mut c, h.value ?? std.bytes.Bytes.new(), ["default", "never", "always"], "--cached", 1) else { return true }; fresh = [0u64, 0x2000, 0x4000][k] }
+            _ => { format = h.value.clone(); escapes = h.id == 'p' }
         }
     }
-    if p.rest.len() == 0 {
-        let message = own(b"missing operand")
-        return info_try(mut c, mut message)
+    if p.broken { return refuse(mut c, 1, b"Ltc:f", longs, STAT_HELP, 1) }
+    if p.rest.len() == 0 { return usage(mut c, "missing operand", 1) }
+    let custom = format is .Some(_)
+    let plan = StatPlan { full: !custom && !terse }
+    let labels = id_security()
+    let text = std.bytes.Bytes.new()
+    if format is .Some(f) { text = f.clone() } else {
+        text.push_str(if disk { if terse { STAT_DISK_TERSE } else { STAT_DISK } } else if terse { STAT_TERSE } else { STAT_FULL })
+        if labels && !disk {
+            if terse { text.push_str(" %C") } else {
+                let at = std.bytes.rfind_byte(text, 'A') ?? 0
+                // The context has a line of its own before the times.
+                let lines = std.bytes.find(text, 0, text.len(), b"Access: %x")
+                let more = own(text.view_range(0, lines))
+                more.push_str("Context: %C\n")
+                more.push_bytes(text.view_range(lines, text.len()))
+                text = move more
+                let _ = at
+            }
+        }
     }
-    if !custom {
-        if id_security() { return false }
-        format = own(if terse { STAT_TERSE } else { STAT_FULL })
-    }
-    let plan = StatFormat { full: !custom && !terse }
-    if !stat_parse(mut plan, format, escapes) { return false }
-    let users = false
-    let groups = false
-    let times = false
+    if !stat_parse(mut c, mut plan, text, escapes, disk) { return true }
     for f in plan.fields {
         match f.key {
-            'U' => users = true
-            'G' => groups = true
-            'x' | 'y' | 'z' | 'w' => times = true
-            'N' => { if custom && env_get("QUOTING_STYLE\0") is .Some(_) { return false } }
+            'U' => if !disk && plan.users.len() == 0 { local_entries(mut c, mut plan.users, false) }
+            'G' => if !disk && plan.groups.len() == 0 { local_entries(mut c, mut plan.groups, true) }
+            'x' | 'y' | 'z' | 'w' => if !disk && plan.zone is .None { plan.zone = .Some(zone_load(env_get("TZ\0"))) }
+            'N' => if env_get("QUOTING_STYLE\0") is .Some(v) {
+                let k: Option<u64> = .None
+                for i in 0..LS_QUOTES.len() { if std.bytes.eq(LS_QUOTES[i], v) { k = .Some(i) } }
+                if k is .Some(i) { plan.quote = ls_quote_of(i) } else { let m = own(b"ignoring invalid value of environment variable QUOTING_STYLE: "); m.push_bytes(said(v)); c.warn(m) }
+            }
             _ => {}
         }
     }
-    if times {
-        if known_locale(["LC_ALL\0", "LC_TIME\0", "LANG\0"]) is .None || env_get("TZDIR\0") is .Some(_) { return false }
-        if env_get("TZ\0") is .Some(tz) && !std.bytes.eq(tz, b"UTC") && !std.bytes.eq(tz, b"UTC0") { return false }
-    }
-    if users && !id_entries(mut c, mut plan.users, false) { return false }
-    if groups && !id_entries(mut c, mut plan.groups, true) { return false }
-
-    // A later unsupported timestamp or missing syscall must not duplicate earlier output.
-    let lines: Vec<StatLine> = []
-    let total: u64 = 0
     for name in p.rest {
-        let line = StatLine {}
-        if !stat_one(mut line, name, follow, plan) { return false }
-        total += line.text.len() + line.message.len()
-        if total > 16 * 1024 * 1024 { return false }
-        lines.push(move line)
-    }
-    for line in lines {
-        if line.code != 0 { c.complain(line.message, line.code) }
-        c.put(line.text)
+        if disk { stat_disk(mut c, name, plan) } else { stat_one(mut c, name, follow, fresh, plan) }
+        c.room()
     }
     true
 }
 
-/// Compile the entire format before inspecting any operand. Unsupported fields,
-/// modifiers and escape sequences belong to the original.
-priv fn stat_parse(mut plan: StatFormat, text: [u8], escapes: bool) -> bool {
+/// Takes a format apart. False after saying what is wrong with it.
+priv fn stat_parse(mut c: Ctx, mut plan: StatPlan, text: [u8], escapes: bool, disk: bool) -> bool needs { Sys, std.os.Libc } {
     let literal = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < text.len() {
         let b = text[i]
         i += 1
         if escapes && b == '\\' {
-            if i == text.len() { return false }
-            let ch: u8 = match text[i] {
-                'n' => '\n', 't' => '\t', 'r' => '\r', '\\' => '\\',
-                '0' => {
-                    if i + 1 < text.len() && text[i + 1] >= '0' && text[i + 1] <= '7' { return false }
-                    0
-                }
-                _ => return false
-            }
-            literal.push_byte(ch)
+            if i == text.len() { c.warn("warning: backslash at end of format"); literal.push_byte(b); continue }
+            let x = text[i]
             i += 1
+            if x >= '0' && x <= '7' {
+                let v = (x - '0').to_u32()
+                for _k in 0..2 { if i < text.len() && text[i] >= '0' && text[i] <= '7' { v = v * 8 + (text[i] - '0').to_u32(); i += 1 } }
+                literal.push_byte((v & 255).to_u8())
+                continue
+            }
+            if x == 'x' && i < text.len() && say_hex(text[i]) < 16 {
+                let v = say_hex(text[i])
+                i += 1
+                if i < text.len() && say_hex(text[i]) < 16 { v = v * 16 + say_hex(text[i]); i += 1 }
+                literal.push_byte(v.to_u8())
+                continue
+            }
+            let y: u8 = match x { 'a' => 7, 'b' => 8, 'e' => 27, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, '"' | '\\' => x, _ => 0 }
+            if y == 0 {
+                let m = own(b"warning: unrecognized escape '\\")
+                m.push_byte(x)
+                m.push_byte('\'')
+                c.warn(m)
+                y = x
+            }
+            literal.push_byte(y)
             continue
         }
         if b != '%' { literal.push_byte(b); continue }
-        if i < text.len() && text[i] == '%' { literal.push_byte('%'); i += 1; continue }
-        if literal.len() > 0 {
-            plan.fields.push(StatField { literal: move literal })
-            literal = std.bytes.Bytes.new()
-        }
+        let from = i - 1
         let f = StatField {}
-        if i < text.len() && (text[i] == '0' || text[i] == '-' || text[i] == '#') { f.flag = text[i]; i += 1 }
-        while i < text.len() && text[i] >= '0' && text[i] <= '9' {
-            f.width = f.width * 10 + (text[i] - '0').to_u64()
-            if f.width > 256 { return false }
+        loop {
+            if i == text.len() { break }
+            match text[i] { '-' => f.left = true, '0' => f.zero = true, '#' => f.other = true, '+' => f.plus = true, ' ' => f.space = true, '\'' | 'I' => {}, _ => break }
             i += 1
+            continue()
         }
-        if i < text.len() && (text[i] == 'H' || text[i] == 'L') { f.part = text[i]; i += 1 }
-        if i == text.len() { return false }
+        while i < text.len() && text[i] >= '0' && text[i] <= '9' { if f.width < 1 << 24 { f.width = f.width * 10 + (text[i] - '0').to_u64() }; i += 1 }
+        if i < text.len() && text[i] == '.' {
+            i += 1
+            let e = lines_digits(text, i)
+            f.exact = if e == i { -2 } else { (count_of(text[i..e]) ?? 0).to_i64() }
+            i = e
+        }
+        // A `%` alone, or one more, is just that.
+        if i == from + 1 && (i == text.len() || text[i] == '%') { literal.push_byte('%'); i += 1; continue }
+        if i >= text.len() || text[i] == '%' {
+            let m = said(text[from..(if i < text.len() { i + 1 } else { i })])
+            m.push_str(": invalid directive")
+            c.complain(m, 0)
+            return false
+        }
+        if !disk && (text[i] == 'H' || text[i] == 'L') {
+            if i + 1 < text.len() && (text[i + 1] == 'd' || text[i + 1] == 'r') { f.part = text[i]; i += 1 } else {
+                // One of these before anything else means nothing by itself.
+                if literal.len() > 0 { plan.fields.push(StatField { literal: move literal }); literal = std.bytes.Bytes.new() }
+                f.key = '?'
+                plan.fields.push(move f)
+                i += 1
+                continue
+            }
+        }
         f.key = text[i]
         i += 1
-        if f.part != 0 && f.key != 'd' && f.key != 'r' { return false }
-        if f.flag == '#' && (f.key != 'a' || f.width != 0) { return false }
-        match f.key {
-            'a' | 'b' | 'B' | 'd' | 'D' | 'f' | 'g' | 'h' | 'i' | 'o' | 'r' | 'R' | 's' | 't' | 'T' | 'u' => {}
-            'n' | 'F' | 'A' | 'U' | 'G' => { if f.flag == '0' { return false } }
-            'N' | 'x' | 'y' | 'z' | 'w' | 'X' | 'Y' | 'Z' | 'W' => { if f.width != 0 || f.flag != 0 { return false } }
-            _ => return false
-        }
+        if literal.len() > 0 { plan.fields.push(StatField { literal: move literal }); literal = std.bytes.Bytes.new() }
         plan.fields.push(move f)
     }
     if !escapes { literal.push_byte('\n') }
@@ -156,104 +171,147 @@ priv fn stat_parse(mut plan: StatFormat, text: [u8], escapes: bool) -> bool {
     true
 }
 
-priv fn stat_one(mut line: StatLine, name: [u8], follow: bool, plan: StatFormat) -> bool needs { Sys, std.os.Libc } {
+/// Puts a text into its field.
+priv fn stat_text(mut c: Ctx, f: StatField, text: [u8]) {
+    let t = if f.exact >= 0 && f.exact.to_u64() < text.len() { text[..f.exact.to_u64()] } else if f.exact == -2 { text[..0] } else { text }
+    if !f.left { for _k in t.len()..f.width { c.out.push_byte(' ') } }
+    c.out.push_bytes(t)
+    if f.left { for _k in t.len()..f.width { c.out.push_byte(' ') } }
+}
+
+/// The same for a number, which can have zeros in front.
+priv fn stat_number(mut c: Ctx, f: StatField, n: u64, base: u64) {
+    let h = SayHow { left: f.left, zero: f.zero, other: f.other, wide: f.width.to_i64(), exact: if f.exact == -2 { 0 } else { f.exact } }
+    printf_number(mut c.out, n, false, if base == 8 { 'o' } else if base == 16 { 'x' } else { 'u' }, h)
+}
+
+priv fn stat_one(mut c: Ctx, name: [u8], follow: bool, fresh: u64, plan: StatPlan) needs { Sys, std.os.Libc } {
     let stdin = std.bytes.eq(name, b"-")
     let path = if stdin { own(b"\0") } else { cpath(name) }
     // AT_NO_AUTOMOUNT, with AT_EMPTY_PATH for stdin or AT_SYMLINK_NOFOLLOW by default.
-    let flags: u64 = if stdin { 0x1800 } else if follow { 0x800 } else { 0x900 }
+    let flags: u64 = (if stdin { 0x1800 } else if follow { 0x800 } else { 0x900 }) | fresh
     let st = StatX {}
     let code: i32 = try {
-        let _ = Sys.sys_statx(332, if stdin { 0 } else { HERE.to_i64() }, path, flags, 0xfff, mut st)?
+        let _ = Sys.sys_statx(332, if stdin { 0 } else { HERE.to_i64() }, path, flags, 0x1fff, mut st)?
         0
     } catch { std.os.Errno { code } => code }
-    if code == 38 { return false }
+    // Kernels before 4.11, and some sandboxes, don't have it. Without it nobody knows when a file was born.
+    if code == 38 { code = stat_older(if stdin { 0 } else { HERE }, path, if stdin { 0x1000 } else if follow { 0 } else { NO_FOLLOW }, mut st) }
     if code != 0 {
-        line.code = code
-        if stdin { line.message.push_str("cannot stat standard input") }
-        else { line.message.push_str("cannot statx "); line.message.push_bytes(quoted(name, true)) }
-        return true
+        if stdin { c.complain("cannot stat standard input", code) } else { let m = own(b"cannot statx "); m.push_bytes(quoted(name, true)); c.complain(m, code) }
+        return
     }
     let kind = st.mode >> 12
     for f in plan.fields {
-        if f.key == 0 { line.text.push_bytes(f.literal); continue }
-        let value = std.bytes.Bytes.new()
         match f.key {
-            'n' => value.push_bytes(name)
+            0 => c.out.push_bytes(f.literal)
+            'n' => stat_text(mut c, f, name)
             'N' => {
-                if plan.full { value.push_bytes(name) } else { value.push_bytes(quoted(name, true)) }
+                // A width is for each of the two names, which then have no quotes.
+                let style: LsQuote = if plan.full || f.width > 0 || f.exact != -1 { .Literal } else { plan.quote }
+                stat_text(mut c, f, stat_quoted(name, style))
                 if kind == 10 {
                     let buf = std.bytes.Bytes.zeroed(256)
                     let n = names_link(path, mut buf)
                     if n < 0 {
-                        if line.code != 0 { return false }
-                        line.code = -n.to_i32()
-                        line.message.push_str("cannot read symbolic link ")
-                        line.message.push_bytes(quoted(name, true))
-                    } else {
-                        let target = buf.view_range(0, n.to_u64())
-                        value.push_str(" -> ")
-                        if plan.full { value.push_bytes(target) } else { value.push_bytes(quoted(target, true)) }
+                        let m = own(b"cannot read symbolic link ")
+                        m.push_bytes(quoted(name, true))
+                        c.complain(m, (-n).to_i32())
+                        continue
                     }
+                    c.out.push_str(" -> ")
+                    stat_text(mut c, f, stat_quoted(buf.view_range(0, n.to_u64()), style))
                 }
             }
-            'a' => {
-                let bits = st.mode.to_u64() & 0xfff
-                if f.flag == '#' && bits != 0 { value.push_byte('0') }
-                od_put_base_zero(mut value, bits, 8, 1)
-            }
-            'A' => value = ls_mode(st.mode.to_u32())
-            'f' => od_put_base_zero(mut value, st.mode.to_u64(), 16, 1)
-            'F' => {
-                let description: str = match kind {
-                    1 => "fifo", 2 => "character special file", 4 => "directory", 6 => "block special file",
-                    8 => if st.size == 0 { "regular empty file" } else { "regular file" },
-                    10 => "symbolic link", 12 => "socket",
-                    _ => return false
-                }
-                value.push_str(description)
-            }
-            's' => value.push_u64(st.size)
-            'b' => value.push_u64(st.blocks)
-            'B' => value.push_str("512")
-            'o' => value.push_u64(st.block.to_u64())
-            'i' => value.push_u64(st.inode)
+            'a' => stat_number(mut c, f, st.mode.to_u64() & 0xfff, 8)
+            'A' => stat_text(mut c, f, ls_mode(st.mode.to_u32()))
+            'f' => stat_number(mut c, f, st.mode.to_u64(), 16)
+            'F' => stat_text(mut c, f, match kind {
+                1 => "fifo", 2 => "character special file", 4 => "directory", 6 => "block special file",
+                8 => if st.size == 0 { "regular empty file" } else { "regular file" },
+                10 => "symbolic link", 12 => "socket", _ => "weird file"
+            })
+            's' => stat_number(mut c, f, st.size, 10)
+            'b' => stat_number(mut c, f, st.blocks, 10)
+            'B' => stat_number(mut c, f, 512, 10)
+            'o' => stat_number(mut c, f, st.block.to_u64(), 10)
+            'i' => stat_number(mut c, f, st.inode, 10)
             'h' => {
-                value.push_u64(st.links.to_u64())
                 if plan.full && (kind == 2 || kind == 6) {
+                    let value = std.bytes.Bytes.new()
+                    value.push_u64(st.links.to_u64())
                     while value.len() < 5 { value.push_byte(' ') }
                     value.push_str(" Device type: ")
                     value.push_u64(st.rmajor.to_u64())
                     value.push_byte(',')
                     value.push_u64(st.rminor.to_u64())
-                }
+                    c.out.push_bytes(value)
+                } else { stat_number(mut c, f, st.links.to_u64(), 10) }
             }
-            'u' => value.push_u64(st.uid.to_u64())
-            'g' => value.push_u64(st.gid.to_u64())
-            'U' => value = stat_owner(plan.users, st.uid.to_u64())
-            'G' => value = stat_owner(plan.groups, st.gid.to_u64())
-            't' => od_put_base_zero(mut value, st.rmajor.to_u64(), 16, 1)
-            'T' => od_put_base_zero(mut value, st.rminor.to_u64(), 16, 1)
+            'u' => stat_number(mut c, f, st.uid.to_u64(), 10)
+            'g' => stat_number(mut c, f, st.gid.to_u64(), 10)
+            'U' => stat_text(mut c, f, stat_owner(plan.users, st.uid.to_u64()))
+            'G' => stat_text(mut c, f, stat_owner(plan.groups, st.gid.to_u64()))
+            't' => stat_number(mut c, f, st.rmajor.to_u64(), 16)
+            'T' => stat_number(mut c, f, st.rminor.to_u64(), 16)
             'd' | 'D' | 'r' | 'R' => {
                 let dev = f.key == 'd' || f.key == 'D'
                 let major = (if dev { st.major } else { st.rmajor }).to_u64()
                 let minor = (if dev { st.minor } else { st.rminor }).to_u64()
                 // Linux dev_t keeps the low twelve major and eight minor bits together.
                 let number = (minor & 255) | ((major & 0xfff) << 8) | ((minor >> 8) << 20) | ((major >> 12) << 44)
-                if f.part == 'H' { value.push_u64(major) }
-                else if f.part == 'L' { value.push_u64(minor) }
-                else if f.key == 'D' || f.key == 'R' { od_put_base_zero(mut value, number, 16, 1) }
-                else { value.push_u64(number) }
+                stat_number(mut c, f, if f.part == 'H' { major } else if f.part == 'L' { minor } else { number }, if f.key == 'D' || f.key == 'R' { 16 } else { 10 })
             }
-            _ => { if !stat_time(mut value, st, f.key) { return false } }
+            'm' => stat_text(mut c, f, stat_mount(name, stdin, st))
+            'C' => {
+                let value = std.bytes.Bytes.new()
+                let n = CpBag.of(if stdin { 0 } else { -1 }, HERE, path).get(b"security.selinux\0", mut value)
+                while value.len() > 0 && value.byte(value.len() - 1) == 0 { value.truncate(value.len() - 1) }
+                if n < 0 {
+                    let m = own(b"failed to get security context of ")
+                    m.push_bytes(quoted(name, true))
+                    c.complain(m, (-n).to_i32())
+                    value = own(b"?")
+                }
+                stat_text(mut c, f, value)
+            }
+            'x' | 'y' | 'z' | 'w' | 'X' | 'Y' | 'Z' | 'W' => stat_time(mut c, f, st, plan)
+            _ => {
+                // `%Hs` leaves its `s` behind.
+                c.out.push_byte('?')
+            }
         }
-        if f.flag != '-' {
-            for k in value.len()..f.width { line.text.push_byte(if f.flag == '0' { '0' } else { ' ' }) }
-        }
-        line.text.push_bytes(value)
-        if f.flag == '-' { for k in value.len()..f.width { line.text.push_byte(' ') } }
-        if line.text.len() > 16 * 1024 * 1024 { return false }
     }
-    true
+}
+
+priv fn stat_older(dir: i32, path: [u8], flags: i32, mut st: StatX) -> i32 needs { Sys, std.os.Libc } {
+    let old = std.sys.zero_stat()
+    let code: i32 = try { let _ = Sys.sys_statat(dir, path, mut old, flags)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 { return code }
+    let w = old.words
+    let a = cp_seen(old, 0)
+    st.links = a.links.to_u32()
+    st.uid = a.uid.to_u32()
+    st.gid = a.gid.to_u32()
+    st.mode = (a.mode & 0xffff).to_u16()
+    st.inode = a.id.ino
+    st.size = a.i.size
+    st.blocks = a.blocks
+    st.block = a.i.block.to_u32()
+    st.major = ls_major(a.id.dev).to_u32()
+    st.minor = ls_minor(a.id.dev).to_u32()
+    st.rmajor = ls_major(a.rdev).to_u32()
+    st.rminor = ls_minor(a.rdev).to_u32()
+    st.times = [w[9], w[10], 0, 0, w[13], w[14], w[11], w[12]]
+    0
+}
+
+priv fn stat_quoted(name: [u8], style: LsQuote) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    if style == .ShellAlways || style == .EscapeAlways { return quoted(name, true) }
+    let o = Ls { quote: style, old: std.bytes.Bytes.new(), recent: std.bytes.Bytes.new(), size: LsSize { unit: 1 }, block: LsSize { unit: 1 }, colors: LsColors { all: [], rules: [] }, utf8: utf8_locale() ?? true, host: std.bytes.Bytes.new() }
+    let out = std.bytes.Bytes.new()
+    let _ = ls_shown(o, mut out, name, false)
+    out
 }
 
 priv fn stat_owner(entries: Vec<IdEntry>, id: u64) -> std.bytes.Bytes {
@@ -261,21 +319,107 @@ priv fn stat_owner(entries: Vec<IdEntry>, id: u64) -> std.bytes.Bytes {
     own(b"UNKNOWN")
 }
 
-priv fn stat_time(mut out: std.bytes.Bytes, st: StatX, key: u8) -> bool needs { Sys, std.os.Libc } {
-    let index: u64 = match key {
-        'x' | 'X' => 0, 'w' | 'W' => 2, 'z' | 'Z' => 4, 'y' | 'Y' => 6,
-        _ => return false
+/// The highest folder above a file that is still on the same mount.
+priv fn stat_mount(name: [u8], stdin: bool, st: StatX) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let here = names_cwd() ?? std.bytes.Bytes.new()
+    if here.len() == 1 { here.clear() }
+    let path = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.zeroed(256)
+    if stdin || names_resolve(name, if st.mode >> 12 == 10 { .Parents } else { .All }, here, mut path, mut buf) != 0 { return own(b"?") }
+    if st.mode >> 12 == 10 {
+        // A link is where its name is, not where it leads.
+        let whole = if name[0] == '/' { std.bytes.Bytes.new() } else { here.clone() }
+        if name[0] != '/' { whole.push_byte('/') }
+        whole.push_bytes(name)
+        let end = std.bytes.rfind_byte(whole, '/') ?? 0
+        let _ = names_resolve(whole.view_range(0, if end == 0 { 1 } else { end }), .All, here, mut path, mut buf)
     }
-    let human = key >= 'a'
-    if index == 2 && st.mask & 0x800 == 0 {
-        out.push_byte(if human { '-' } else { '0' })
-        return true
+    while path.len() > 1 {
+        let end = std.bytes.rfind_byte(path, '/') ?? 0
+        let up = own(path.view_range(0, if end == 0 { 1 } else { end }))
+        let x = StatX {}
+        let code: i32 = try { let _ = Sys.sys_statx(332, HERE.to_i64(), cpath(up), 0x800, 0x1fff, mut x)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 || x.major != st.major || x.minor != st.minor || st.mask & 0x1000 != 0 && x.mount != st.mount { break }
+        path = move up
     }
-    let at = st.times[index]
-    if !human { out.push_i64(at); return true }
-    if at < -30_578_000_000 || at > 253_370_000_000 { return false }
-    let tm = Tm { f: [0; 9], pad: 0, offset: 0, zone: 0 }
-    if Sys.sys_localtime([at], mut tm) == 0 { return false }
-    let d = DateParts { at, nano: st.times[index + 1] & 0xffff_ffff, tm, zone: text_at(tm.zone) }
-    date_format(mut out, b"%Y-%m-%d %H:%M:%S.%N %z", d)
+    path
+}
+
+priv fn stat_time(mut c: Ctx, f: StatField, st: StatX, plan: StatPlan) needs { Sys, std.os.Libc } {
+    let index: u64 = match f.key { 'x' | 'X' => 0, 'w' | 'W' => 2, 'z' | 'Z' => 4, _ => 6 }
+    let human = f.key >= 'a'
+    let known = index != 2 || st.mask & 0x800 != 0
+    if human {
+        let out = std.bytes.Bytes.new()
+        if !known { out.push_byte('-') }
+        else if plan.zone is .Some(z) && zone_parts(z, st.times[index], st.times[index + 1] & 0xffff_ffff) is .Some(d) { let _ = date_format(mut out, b"%Y-%m-%d %H:%M:%S.%N %z", d) }
+        else { out.push_i64(st.times[index]) }
+        stat_text(mut c, f, out)
+        return
+    }
+    let at = if known { st.times[index] } else { 0 }
+    let nano = if known { st.times[index + 1] & 0xffff_ffff } else { 0 }
+    let places: u64 = if f.exact == -2 { 9 } else if f.exact > 0 { f.exact.to_u64() } else { 0 }
+    // Before 1970 the parts of a second count the other way.
+    let minus = at < 0
+    if places > 0 && minus && nano > 0 { at += 1; nano = 1_000_000_000 - nano }
+    let digits = std.bytes.Bytes.new()
+    digits.push_i64(if at < 0 { -at } else { at })
+    if places > 0 {
+        digits.push_byte('.')
+        let rest = std.bytes.Bytes.new()
+        rest.push_i64(nano + 1_000_000_000)
+        for k in 0..places { digits.push_byte(if k < 9 { rest.byte(k + 1) } else { '0' }) }
+    }
+    let sign: [u8] = if minus { "-" } else if f.plus { "+" } else if f.space { " " } else { "" }
+    let size = digits.len() + sign.len()
+    if !f.left && !f.zero { for _k in size..f.width { c.out.push_byte(' ') } }
+    c.out.push_bytes(sign)
+    if !f.left && f.zero { for _k in size..f.width { c.out.push_byte('0') } }
+    c.out.push_bytes(digits)
+    if f.left { for _k in size..f.width { c.out.push_byte(' ') } }
+}
+
+/// What a disk is called by the number that begins it.
+priv const STAT_KINDS: [(u64, str); 47] = [
+    (0xef53, "ext2/ext3"), (0x58465342, "xfs"), (0x01021994, "tmpfs"), (0x9fa0, "proc"), (0x62656572, "sysfs"), (0x794c7630, "overlayfs"), (0x9123683e, "btrfs"),
+    (0x6969, "nfs"), (0x6e667364, "nfsd"), (0x27e0eb, "cgroupfs"), (0x63677270, "cgroup2fs"), (0x1cd1, "devpts"), (0x19800202, "mqueue"), (0x64626720, "debugfs"),
+    (0x74726163, "tracefs"), (0x73636673, "securityfs"), (0x6165676c, "pstorefs"), (0xcafe4a11, "bpf_fs"), (0x958458f6, "hugetlbfs"), (0x65735546, "fuseblk"),
+    (0x4d44, "msdos"), (0x2011bab0, "exfat"), (0x9660, "isofs"), (0x73717368, "squashfs"), (0xf2f52010, "f2fs"), (0x5346544e, "ntfs"), (0x2fc12fc1, "zfs"),
+    (0xfe534d42, "smb2"), (0xff534d42, "cifs"), (0x517b, "smb"), (0x01021997, "v9fs"), (0x42494e4d, "binfmt_misc"), (0x6e736673, "nsfs"), (0x50495045, "pipefs"),
+    (0x534f434b, "sockfs"), (0x858458f6, "ramfs"), (0xca451a4e, "bcachefs"), (0xf97cff8c, "selinux"), (0x43415d53, "smackfs"), (0xde5e81e4, "efivarfs"),
+    (0x62656570, "configfs"), (0x65735543, "fusectl"), (0x0187, "autofs"), (0xe0f5e1e2, "erofs"), (0x15013346, "udf"), (0x52654973, "reiserfs"), (0x00c36400, "ceph"),
+]
+
+priv fn stat_disk(mut c: Ctx, name: [u8], plan: StatPlan) needs { Sys, std.os.Libc } {
+    if std.bytes.eq(name, b"-") { c.complain("using '-' to denote standard input does not work in file system mode", 0); return }
+    let fs: [u64; 15] = [0; 15]
+    let fd = files_open(HERE, name, O_PATH, 0)
+    let code = if fd < 0 { -fd } else { try { let _ = Sys.sys_fstatfs(138, fd.to_i64(), mut fs)?; 0 } catch { std.os.Errno { code } => code } }
+    if fd >= 0 { let _ = Sys.sys_close(fd) }
+    if code != 0 { let m = own(b"cannot read file system information for "); m.push_bytes(quoted(name, true)); c.complain(m, code); return }
+    for f in plan.fields {
+        match f.key {
+            0 => c.out.push_bytes(f.literal)
+            'n' => stat_text(mut c, f, name)
+            // The two halves of the ID stand in the order in which they are stored.
+            'i' => stat_number(mut c, f, (fs[7] & 0xffff_ffff) << 32 | fs[7] >> 32, 16)
+            'l' => stat_number(mut c, f, fs[8], 10)
+            't' => stat_number(mut c, f, fs[0] & 0xffff_ffff, 16)
+            'T' => {
+                let value = std.bytes.Bytes.new()
+                for k in STAT_KINDS { if k.0 == fs[0] & 0xffff_ffff { value.push_str(k.1) } }
+                if value.len() == 0 { value.push_str("UNKNOWN (0x"); od_put_base_zero(mut value, fs[0] & 0xffff_ffff, 16, 1); value.push_byte(')') }
+                stat_text(mut c, f, value)
+            }
+            'b' => stat_number(mut c, f, fs[2], 10)
+            'f' => stat_number(mut c, f, fs[3], 10)
+            'a' => stat_number(mut c, f, fs[4], 10)
+            's' => stat_number(mut c, f, fs[1], 10)
+            'S' => stat_number(mut c, f, if fs[9] == 0 { fs[1] } else { fs[9] }, 10)
+            'c' => stat_number(mut c, f, fs[5], 10)
+            'd' => stat_number(mut c, f, fs[6], 10)
+            _ => c.out.push_byte('?')
+        }
+    }
 }

@@ -23,10 +23,15 @@ priv struct Nl {
     /// The next number would be too large, which matters only once a line needs it.
     over: bool = false
     style: u8 = 't'
+    /// Which of the sections this is, and the patterns of those numbered by one.
+    part: u64 = 1
+    patterns: [Option<Regex>; 3] = [.None, .None, .None]
     empty: u64 = 0
     /// Once output was lost: how much the original would have waiting for its next write.
     left: Option<u64> = .None
 }
+
+priv const NL_HELP: str = "Usage: nl [OPTION]... [FILE]...\nWrite the lines of FILE, or of standard input for none or -, with numbers.\n\n  -b, --body-numbering=STYLE; -h, --header-numbering=STYLE; -f, --footer-numbering=STYLE\n    a all lines, t those with something in them, n none, pPATTERN those that match\n  -v, --starting-line-number=N; -i, --line-increment=N\n  -l, --join-blank-lines=N  N empty lines count as one\n  -n, --number-format=ln|rn|rz  left, right, right with zeros\n  -w, --number-width=N; -s, --number-separator=TEXT\n  -d, --section-delimiter=CC  what sections of a page begin with; -p, --no-renumber  go on counting there\n"
 
 pub fn nl(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs = [
@@ -37,11 +42,14 @@ pub fn nl(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "number-width", takes: .Value, id: 'w' }, Long { name: "number-format", takes: .Value, id: 'n' },
         Long { name: "section-delimiter", takes: .Value, id: 'd' },
     ]
-    let .Some(p) = parse(c.words, 1, b"h:b:f:v:i:pl:s:w:n:d:", longs) else { return false }
+    let p = demand_part(c, 1, b"h:b:f:v:i:pl:s:w:n:d:", longs)
     let s = Nl { styles: ['n', 't', 'n'], mark: own(b"\\:"), sep: own(b"\t"), pad: std.bytes.Bytes.new() }
+    let wrong = false
     for h in p.hits {
-        if h.value is .Some(v) { if !nl_option(mut s, h.id, v) { return false } } else { s.keep = true }
+        if h.value is .Some(v) { if !nl_option(mut c, mut s, h.id, v, mut wrong) { return true } } else { s.keep = true }
     }
+    if p.broken { return refuse(mut c, 1, b"h:b:f:v:i:pl:s:w:n:d:", longs, NL_HELP, 1) }
+    if wrong { return usage_hint(mut c) }
     s.next = s.first
     s.style = s.styles[1]
     let spare: [u8; 32] = [0; 32]
@@ -74,45 +82,58 @@ pub fn nl(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     true
 }
 
-/// Takes an option with a value, or answers `false` for what the original has to judge.
-priv fn nl_option(mut s: Nl, id: u8, v: [u8]) -> bool {
+/// Takes an option with a value. False after a mistake that ends the call; `wrong` for one that lets the others be told as well.
+priv fn nl_option(mut c: Ctx, mut s: Nl, id: u8, v: [u8], mut wrong: bool) -> bool needs { Sys, std.os.Libc } {
     match id {
         'h' | 'b' | 'f' => {
-            if v.len() == 0 || (v[0] != 'a' && v[0] != 't' && v[0] != 'n') { return false }
             let part: u64 = if id == 'f' { 0 } else if id == 'b' { 1 } else { 2 }
+            if v.len() == 0 || v[0] != 'a' && v[0] != 't' && v[0] != 'n' && v[0] != 'p' {
+                let _ = misread(mut c, ["invalid footer numbering style: ", "invalid body numbering style: ", "invalid header numbering style: "][part], v, 0)
+                wrong = true
+                return true
+            }
             s.styles[part] = v[0]
+            if v[0] == 'p' {
+                let g = try { Regex.read(v[1..], utf8_locale() ?? false)? } catch { ReWrong { text } => { c.complain(text, 0); return false } }
+                s.patterns[part] = .Some(move g)
+            }
         }
-        'n' => { s.align = if std.bytes.eq(v, b"ln") { .Left } else if std.bytes.eq(v, b"rn") { .Right } else if std.bytes.eq(v, b"rz") { .Zeros } else { return false } }
+        'n' => {
+            if std.bytes.eq(v, b"ln") { s.align = .Left } else if std.bytes.eq(v, b"rn") { s.align = .Right } else if std.bytes.eq(v, b"rz") { s.align = .Zeros }
+            else { let _ = misread(mut c, "invalid line numbering format: ", v, 0); wrong = true }
+        }
         's' => { s.sep = own(v) }
         'd' => {
-            // What one character is depends on the locale.
-            if !std.bytes.is_ascii(v) { return false }
             s.mark = own(v)
-            if v.len() == 1 { s.mark.push_byte(':') }
+            // One letter gets a colon behind it.
+            if v.len() == 1 || v.len() > 1 && (utf8_locale() ?? false) && utf8_len(v, 0) == v.len() { s.mark.push_byte(':') }
         }
         _ => {
-            let .Some(n) = nl_number(v) else { return false }
+            let what = match id { 'v' => "invalid starting line number: ", 'i' => "invalid line number increment: ", 'l' => "invalid line number of blank lines: ", _ => "invalid line number field width: " }
+            let far = false
+            let .Some(n) = nl_number(v, mut far) else { let _ = misread(mut c, what, v, if far { 75 } else { 0 }); return false }
             if id == 'v' { s.first = n; return true }
             if id == 'i' { s.step = n; return true }
-            if n < 0 { return false }
-            if id == 'l' { s.join = n.to_u64(); return true }
-            if n == 0 || n > 4096 { return false }
-            s.width = n.to_u64()
+            if id == 'l' && n >= 0 { s.join = n.to_u64(); return true }
+            if id == 'w' && n >= 1 && n <= 2147483647 { s.width = n.to_u64(); return true }
+            let _ = misread(mut c, what, v, if n > 2147483647 { 75 } else { 34 })
+            return false
         }
     }
     true
 }
 
-/// A whole number, perhaps with blanks before it and a sign. `None` for anything else.
-priv fn nl_number(v: [u8]) -> Option<i64> {
+/// A whole number, perhaps with blanks before it and a sign. `None` for anything else, `far` if it is only too large.
+priv fn nl_number(v: [u8], mut far: bool) -> Option<i64> {
     let i: u64 = 0
     while i < v.len() && std.bytes.is_space(v[i]) { i += 1 }
     let minus = i < v.len() && v[i] == '-'
     if minus || (i < v.len() && v[i] == '+') { i += 1 }
-    // Up to 18 digits always fit.
-    if i == v.len() || lines_digits(v, i) != v.len() || v.len() - i > 18 { return .None }
-    let .Some(n) = count_of(v[i..]) else { return .None }
-    .Some(if minus { 0 - n.to_i64() } else { n.to_i64() })
+    if i == v.len() || lines_digits(v, i) != v.len() { return .None }
+    let n = count_of(v[i..]) ?? std.u64.MAX
+    let top: u64 = 1 << 63
+    if n > top || n == top && !minus { far = true; return .None }
+    .Some(if n == top { std.i64.MIN } else if minus { 0 - n.to_i64() } else { n.to_i64() })
 }
 
 priv fn nl_file(mut c: Ctx, mut s: Nl, fd: i32, mut buf: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {
@@ -167,6 +188,7 @@ priv fn nl_lines(mut s: Nl, d: [u8], mut out: [u8], mut stuck: bool) -> u64 {
             let part = nl_section(d[at..e], s.mark)
             if part > 0 {
                 s.style = s.styles[part - 1]
+                s.part = part - 1
                 if !s.keep { s.next = s.first; s.over = false }
                 out[n] = '\n'
                 n += 1
@@ -182,7 +204,7 @@ priv fn nl_lines(mut s: Nl, d: [u8], mut out: [u8], mut stuck: bool) -> u64 {
                 if len == 0 { counts = s.empty == s.join }
                 if counts { s.empty = 0 }
             }
-        } else if s.style == 't' { counts = len > 0 }
+        } else if s.style == 't' { counts = len > 0 } else if s.style == 'p' { if s.patterns[s.part] is .Some(g) { counts = g.match_(d[at..e], true).found } }
         if counts {
             if s.over { stuck = true; return n }
             n = nl_put(s.next, s.align, s.width, mut out, n)

@@ -1,14 +1,18 @@
-/// `seq` for whole numbers. Fractions, exponents and formats go to the original.
+/// `seq`: numbers in a row. Whole ones are counted here, those with a fraction by the C library's rules.
 namespace bcore
 
-/// A whole number as given, and the width it asks `-w` for. A plus sign takes no room, a minus sign does.
-@derive(Copy)
-priv struct SeqNumber { v: i64, width: u64 }
+/// A number as given. `digits` is how many it has in front of the point with its sign, `behind` how many behind it, or `None` if only
+/// a calculation can tell.
+priv struct SeqNumber { text: std.bytes.Bytes, whole: Option<i64>, digits: u64, behind: Option<u64> }
+
+priv const SEQ_HELP: str = "Usage: seq [OPTION]... [FIRST [STEP]] LAST\nWrite the numbers from FIRST (1) to LAST, STEP (1) apart.\n\n  -w, --equal-width  zeros in front, so that all are equally long\n  -s, --separator=TEXT  put TEXT between them instead of a new line\n  -f, --format=FORMAT  as in printf, with one of %a %e %f %g %A %E %F %G\n"
 
 pub fn seq(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs: Vec<Long> = [Long { name: "equal-width", takes: .Nothing, id: 'w' }, Long { name: "format", takes: .Value, id: 'f' }, Long { name: "separator", takes: .Value, id: 's' }]
+    let shorts = b"+wf:s:"
     let even = false
     let sep = own(b"\n")
+    let form: Option<std.bytes.Bytes> = .None
     let i: u64 = 1
     // `-5` is a number, so the options are read one by one until the first word that is none.
     while i < c.words.len() {
@@ -16,52 +20,178 @@ pub fn seq(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         if w.len() < 2 || w[0] != '-' || w[1] == '.' || (w[1] >= '0' && w[1] <= '9') { break }
         if w.len() == 2 && w[1] == '-' { i += 1; break }
         let used: u64 = 1
-        let one = parse(c.words.slice(i, i + 1), 0, b"+wf:s:", longs)
+        let one = parse(c.words.slice(i, i + 1), 0, shorts, longs)
         if one is .None && i + 1 < c.words.len() {
             used = 2
-            one = parse(c.words.slice(i, i + 2), 0, b"+wf:s:", longs)
+            one = parse(c.words.slice(i, i + 2), 0, shorts, longs)
         }
-        let .Some(p) = one else { return false }
-        if p.rest.len() > 0 { return false }
-        for h in p.hits {
-            if h.id == 'f' { return false }
-            if h.id == 'w' { even = true }
-            if h.value is .Some(v) { sep = v.clone() }
+        let bad = true
+        if one is .Some(p) && p.rest.len() == 0 {
+            bad = false
+            for h in p.hits {
+                let v: std.bytes.Bytes = h.value ?? std.bytes.Bytes.new()
+                if h.id == 'w' { even = true } else if h.id == 'f' { form = .Some(own(v)) } else { sep = own(v) }
+            }
         }
+        if bad { return refuse(mut c, i, shorts, longs, SEQ_HELP, 1) }
         i += used
     }
     let count = c.words.len() - i
-    if count == 0 || count > 3 { return false }
+    if count == 0 { return usage(mut c, "missing operand", 1) }
+    if count > 3 { let m = own(b"extra operand "); m.push_bytes(said(c.words[i + 3])); return usage(mut c, m, 1) }
+    let shown = std.bytes.Bytes.new()
+    let told: [i64; 3] = [0; 3]
+    if form is .Some(f) { if !seq_form(mut c, f, mut shown, mut told[2]) { return true } }
+    if even && form is .Some(_) { return usage(mut c, "format string may not be specified when printing equal width strings", 1) }
     let given: Vec<SeqNumber> = []
+    let endless = false
     for k in i..c.words.len() {
-        let .Some(n) = seq_number(c.words[k]) else { return false }
-        given.push(n)
+        let w = c.words[k].clone()
+        let kind = Sys.sys_number_kind(cpath(w))
+        if kind == 0 || kind == 2 || count == 3 && k == i + 1 && kind == 4 {
+            let m = std.bytes.of_str(if kind == 0 { "invalid floating point argument: " } else if kind == 4 { "invalid Zero increment value: " } else { "invalid " })
+            if kind == 2 { m.push_bytes(said(b"not-a-number")); m.push_str(" argument: ") }
+            m.push_bytes(said(w))
+            return usage(mut c, m, 1)
+        }
+        given.push(seq_number(w, kind == 3))
+        endless = kind == 3
     }
-    let last = given[count - 1]
-    let first = if count > 1 { given[0] } else { SeqNumber { v: 1, width: 1 } }
-    let step: i64 = if count == 3 { given[1].v } else { 1 }
-    if step == 0 { return false }
-    let width: u64 = if !even { 0 } else if first.width > last.width { first.width } else { last.width }
-    // An output that isn't waited for takes as much of the original's pages as fits, and less of pieces of other sizes.
-    let way = last.v - first.v
-    if way / step > 4000 && Sys.sys_fd_flags(1, 3) & 2048 != 0 && std.os.linux() { return false }
-    seq_print(mut c, first.v, step, last.v, width, sep)
+    let last = given[count - 1].clone()
+    let first = if count > 1 { given[0].clone() } else { seq_number(b"1", false) }
+    let step = if count == 3 { given[1].clone() } else { seq_number(b"1", false) }
+    // Zeros in front only help if every number is written in the plain way.
+    let behind: Option<u64> = .None
+    if first.behind is .Some(a) && step.behind is .Some(b) { behind = .Some(if a > b { a } else { b }) }
+    let width: u64 = 0
+    if even && behind is .Some(b) && last.behind is .Some(_) { width = (if first.digits > last.digits { first.digits } else { last.digits }) + (if b > 0 { b + 1 } else { 0 }) }
+    if form is .None {
+        let end = last.whole
+        // Without an end, counting goes on as long as somebody reads.
+        if endless && step.whole is .Some(by) {
+            let below = last.text.byte(0) == '-'
+            end = .Some(if below { -(1 << 62) } else { 1 << 62 })
+            if (by < 0) != below { return true }
+        }
+        if first.whole is .Some(from) && step.whole is .Some(by) && end is .Some(to) { seq_print(mut c, from, by, to, width, sep); return true }
+        if behind == .Some(0) && seq_far(mut c, first, step, last, width, sep) { return true }
+        shown.push_byte('%')
+        if behind is .Some(b) {
+            if width > 0 { shown.push_byte('0'); shown.push_u64(width) }
+            shown.push_byte('.')
+            shown.push_u64(b)
+            shown.push_str("Lf")
+        } else { shown.push_str("Lg") }
+    }
+    shown.push_byte(0)
+    let room: u64 = 32768
+    let out = std.bytes.Bytes.zeroed(room)
+    let a = cpath(first.text)
+    let b = cpath(step.text)
+    let z = cpath(last.text)
+    let gap = cpath(sep)
+    let any = false
+    loop {
+        let n = Sys.sys_number_row(mut out.slice_mut(0, room), room, a, b, z, shown, gap, sep.len(), mut told)
+        if n > 0 { any = true; c.put(out.view_range(0, n.to_u64())) }
+        if told[1] == 1 { break }
+        if told[1] == 2 { told[1] = 0; room *= 4; out = std.bytes.Bytes.zeroed(room) }
+        continue()
+    }
+    if any { c.out.push_byte('\n') }
     true
 }
 
-/// `None` for whatever isn't a plain whole number of at most 17 digits, and for `-0`, which keeps its sign.
-priv fn seq_number(w: [u8]) -> Option<SeqNumber> {
-    let from: u64 = if w.len() > 0 && (w[0] == '-' || w[0] == '+') { 1 } else { 0 }
-    let digits = w.len() - from
-    if digits == 0 || digits > 17 { return .None }
-    let v: i64 = 0
-    for b in w[from..] {
-        if b < '0' || b > '9' { return .None }
-        v = v * 10 + (b - '0').to_i64()
+/// Checks a format and puts an `L` into its only conversion. False after saying what is wrong.
+/// `before` gets how much stands in front of the number.
+priv fn seq_form(mut c: Ctx, f: [u8], mut out: std.bytes.Bytes, mut before: i64) -> bool needs { Sys, std.os.Libc } {
+    let what = std.bytes.Bytes.new()
+    let seen = false
+    let i: u64 = 0
+    while i < f.len() {
+        if f[i] != '%' { out.push_byte(f[i]); i += 1; continue }
+        if i + 1 < f.len() && f[i + 1] == '%' { out.push_str("%%"); i += 2; continue }
+        if seen { what.push_str(" has too many % directives"); break }
+        seen = true
+        before = (out.len() - std.bytes.count_byte(out, '%') / 2).to_i64()
+        let from = i
+        i += 1
+        while i < f.len() && std.bytes.find_byte(b"-+#0 '", 0, 6, f[i]) < 6 { i += 1 }
+        i = lines_digits(f, i)
+        if i < f.len() && f[i] == '.' { i = lines_digits(f, i + 1) }
+        for b in f[from..i] { if b != '\'' { out.push_byte(b) } }
+        out.push_byte('L')
+        if i < f.len() && f[i] == 'L' { i += 1 }
+        if i == f.len() { what.push_str(" ends in %"); break }
+        if std.bytes.find_byte(b"efgaEFGA", 0, 8, f[i]) == 8 { what.push_str(" has unknown %"); what.push_byte(f[i]); what.push_str(" directive"); break }
+        out.push_byte(f[i])
+        i += 1
     }
-    if from == 0 || w[0] == '+' { return .Some(SeqNumber { v, width: digits }) }
-    if v == 0 { return .None }
-    .Some(SeqNumber { v: 0 - v, width: digits + 1 })
+    if what.len() == 0 && !seen { what.push_str(" has no % directive") }
+    if what.len() == 0 { return true }
+    let m = own(b"format ")
+    m.push_bytes(said(f))
+    m.push_bytes(what)
+    c.complain(m, 0)
+    false
+}
+
+priv fn seq_number(w: [u8], endless: bool) -> SeqNumber {
+    let i: u64 = 0
+    while i < w.len() && std.bytes.is_space(w[i]) { i += 1 }
+    if i < w.len() && w[i] == '+' { i += 1 }
+    let t = w[i..]
+    let r = SeqNumber { text: own(t), whole: .None, digits: 0, behind: .None }
+    let from: u64 = if t[0] == '-' { 1 } else { 0 }
+    if endless || t.len() > from + 1 && t[from] == '0' && t[from + 1] | 32 == 'x' { return r }
+    let e = lines_digits(t, from)
+    if e == t.len() && e - from <= 17 && !(from == 1 && std.bytes.count_byte(t, '0') == t.len() - 1) {
+        let v: i64 = 0
+        for b in t[from..e] { v = v * 10 + (b - '0').to_i64() }
+        r.whole = .Some(if from == 1 { 0 - v } else { v })
+    }
+    let digits = e - from
+    let behind: u64 = 0
+    let k = e
+    if k < t.len() && t[k] == '.' { k = lines_digits(t, k + 1); behind = k - e - 1 }
+    if k < t.len() && t[k] | 32 == 'e' {
+        k += 1
+        let less = t[k] == '-'
+        if t[k] == '-' || t[k] == '+' { k += 1 }
+        let n: u64 = 0
+        for b in t[k..] { if n < 100000 { n = n * 10 + (b - '0').to_u64() } }
+        // The exponent moves the point.
+        if less { behind += n; digits = if digits > n { digits - n } else { 1 } } else {
+            digits += n
+            behind = if behind > n { behind - n } else { 0 }
+        }
+    }
+    r.digits = (if digits == 0 { 1 } else { digits }) + from
+    r.behind = .Some(behind)
+    r
+}
+
+/// Whole numbers past 64 bits, counted digit by digit. False if there are others among them.
+priv fn seq_far(mut c: Ctx, first: SeqNumber, step: SeqNumber, last: SeqNumber, width: u64, sep: [u8]) -> bool needs { Sys, std.os.Libc } {
+    for n in [first.text.clone(), step.text.clone(), last.text.clone()] { if n.byte(0) == '-' && std.bytes.count_byte(n, '0') == n.len() - 1 || lines_digits(n, if n.byte(0) == '-' { 1 } else { 0 }) != n.len() { return false } }
+    let x = Big.read(first.text)
+    let by = Big.read(step.text)
+    let to = Big.read(last.text)
+    let any = false
+    loop {
+        let order = big_order(x, to)
+        if by.minus && order < 0 || !by.minus && order > 0 { break }
+        if any { c.out.push_bytes(sep) }
+        any = true
+        let t = x.show()
+        for _k in t.len()..width { c.out.push_byte('0') }
+        c.out.push_bytes(t)
+        c.room()
+        x = big_add(x, by, false)
+        continue()
+    }
+    if any { c.out.push_byte('\n') }
+    true
 }
 
 priv fn seq_print(mut c: Ctx, first: i64, step: i64, last: i64, width: u64, sep: [u8]) needs { Sys, std.os.Libc } {

@@ -1,79 +1,317 @@
-/// File system usage for Linux mounts and explicit paths. Read the mount table once and
-/// get the device, mount ID and space counts from the same open file.
+/// `df`: how full the mounted disks are, or those that hold the given files.
 namespace bcore
 
-priv struct DfMount {
-    id: u64, device: std.bytes.Bytes, target: std.bytes.Bytes, source: std.bytes.Bytes, kind: std.bytes.Bytes
-}
-priv struct DfRow { fields: Vec<std.bytes.Bytes> }
+priv struct DfMount { id: u64, device: std.bytes.Bytes, target: std.bytes.Bytes, source: std.bytes.Bytes, kind: std.bytes.Bytes }
+
+/// The numbers of a disk; all ones for what isn't known. Blocks are of `unit` bytes.
+@derive(Copy)
+priv struct DfSpace { unit: u64 = 1, blocks: u64 = std.u64.MAX, free: u64 = std.u64.MAX, avail: u64 = std.u64.MAX, files: u64 = std.u64.MAX, spare: u64 = std.u64.MAX }
+
+/// The columns in the order of `DF_FIELDS`.
+priv const DF_FIELDS: [str; 12] = ["source", "fstype", "itotal", "iused", "iavail", "ipcent", "size", "used", "avail", "pcent", "file", "target"]
+priv const DF_LEAST: [u64; 12] = [14, 4, 5, 5, 5, 4, 5, 5, 5, 4, 0, 0]
+priv const DF_HELP: str = "Usage: df [OPTION]... [FILE]...\nShow how full the disks are that hold each FILE, or all that are mounted.\n\n  -h, --human-readable; -H, --si  by 1000; -k; -m; -B, --block-size=SIZE\n  -i, --inodes  files instead of blocks; -T, --print-type  with the type; -P, --portability  as POSIX has it\n  -a, --all  also those without room and those hidden by others; -l, --local  none on other machines\n  -t, --type=TYPE; -x, --exclude-type=TYPE  only those, or none of those\n      --total  a line for all together; --sync, --no-sync  write everything out before\n      --output[=LIST]  columns: source, fstype, itotal, iused, iavail, ipcent, size, used, avail, pcent, file, target\n"
 
 pub fn df(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    let .Some(p) = parse(c.words, 1, b"hk", [
-        Long { name: "human-readable", takes: .Nothing, id: 'h' },
-    ]) else {
-        if c.words.len() != 2 || !std.bytes.eq(c.words[1], b"--help") || original_there(c.tool) { return false }
-        c.out.push_str("Usage: df [-hk] [FILE]...\nShow space on mounted file systems or those containing the given paths. Use -h for human-readable sizes and -k for KiB.\n")
-        return true
-    }
-    if utf8_locale() is .None { return false }
-    for key in ["DF_BLOCK_SIZE\0", "BLOCK_SIZE\0", "BLOCKSIZE\0"] {
-        if env_get(key) is .Some(_) { return false }
-    }
-    let human = false
-    for h in p.hits { human = h.id == 'h' }
-    let .Some(mounts) = df_mounts(mut c) else { return false }
-    let listing = p.rest.len() == 0
-    if listing && !df_select(mounts, mut p.rest) { return false }
-    let rows: Vec<DfRow> = [DfRow { fields: [
-        own(b"Filesystem"), own(if human { "Size" } else { "1K-blocks" }), own(b"Used"),
-        own(if human { "Avail" } else { "Available" }), own(b"Use%"), own(b"Mounted on")
-    ] }]
-    let errors: Vec<(u64, i32)> = []
-    for i in 0..p.rest.len() {
-        let path = p.rest[i].view_of()
-        let fd = files_open(HERE, path, O_PATH, 0)
-        if fd < 0 {
-            let code = -fd
-            if listing && (code == EACCES || code == ENOENT) { continue }
-            if code != ENOENT && code != ENOTDIR && code != EACCES && code != ELOOP && code != ENAMETOOLONG { return false }
-            errors.push((i, code))
-            continue
+    let shorts = b"aB:iHhklmPTt:vx:"
+    let longs = [
+        Long { name: "all", takes: .Nothing, id: 'a' }, Long { name: "block-size", takes: .Value, id: 1 }, Long { name: "inodes", takes: .Nothing, id: 'i' },
+        Long { name: "human-readable", takes: .Nothing, id: 'h' }, Long { name: "si", takes: .Nothing, id: 'H' }, Long { name: "local", takes: .Nothing, id: 'l' },
+        Long { name: "output", takes: .Maybe, id: 2 }, Long { name: "portability", takes: .Nothing, id: 'P' }, Long { name: "print-type", takes: .Nothing, id: 'T' },
+        Long { name: "sync", takes: .Nothing, id: 3 }, Long { name: "no-sync", takes: .Nothing, id: 4 }, Long { name: "total", takes: .Nothing, id: 5 },
+        Long { name: "type", takes: .Value, id: 't' }, Long { name: "exclude-type", takes: .Value, id: 'x' },
+    ]
+    let p = demand_part(c, 1, shorts, longs)
+    let size = sizes_usual(["DF_BLOCK_SIZE\0", "BLOCK_SIZE\0", "BLOCKSIZE\0"])
+    let all = false
+    let inodes = false
+    let posix = false
+    let kinds = false
+    let near = false
+    let total = false
+    let sync = false
+    let only: Vec<std.bytes.Bytes> = []
+    let without: Vec<std.bytes.Bytes> = []
+    let fields: Vec<u64> = []
+    let output = false
+    for h in p.hits {
+        let v = own(h.value ?? std.bytes.Bytes.new())
+        match h.id {
+            'a' => all = true
+            'B' | 1 => { let .Some(s) = ls_size_of(v) else { return sizes_wrong(mut c, if h.id == 1 { "--block-size" } else { "-B" }, v) }; size = move s }
+            'i' | 'P' | 'T' => {
+                if output { let m = own(b"options -"); m.push_byte(h.id); m.push_str(" and --output are mutually exclusive"); return usage(mut c, m, 1) }
+                if h.id == 'i' { inodes = true } else if h.id == 'P' { posix = true } else { kinds = true }
+            }
+            'h' => size = LsSize { unit: 1, scale: 1024 }
+            'H' => size = LsSize { unit: 1, scale: 1000 }
+            'k' => size = LsSize { unit: 1024 }
+            'm' => size = LsSize { unit: 1 << 20 }
+            'l' => near = true
+            2 => {
+                let other: u8 = if inodes { 'i' } else if posix && !kinds { 'P' } else if kinds { 'T' } else { 0 }
+                if other != 0 { let m = own(b"options -"); m.push_byte(other); m.push_str(" and --output are mutually exclusive"); return usage(mut c, m, 1) }
+                output = true
+                if h.value is .Some(_) { if !df_fields(mut c, v, mut fields) { return true } }
+            }
+            3 => sync = true
+            4 => sync = false
+            5 => total = true
+            't' => only.push(move v)
+            'x' => without.push(move v)
+            _ => {}
         }
-        defer { let _ = Sys.sys_close(fd) }
-        let .Some(m) = df_find(mounts, path, fd) else { return false }
-        // A mount may have disappeared or been covered since mountinfo was read.
-        if listing && !std.bytes.eq(mounts[m].target, path) { return false }
-        let fs: [u64; 15] = [0; 15]
-        let code: i32 = try { let _ = Sys.sys_fstatfs(138, fd.to_i64(), mut fs)?; 0 } catch { std.os.Errno { code } => code }
-        if code != 0 {
-            if !listing || code == 38 { return false }
-            if code != ENOENT && code != EACCES { errors.push((i, code)) }
-            continue
-        }
-        if listing && fs[2] == 0 { continue }
-        let .Some(row) = df_row(mounts[m], fs, human) else { return false }
-        rows.push(move row)
     }
+    if p.broken { return refuse(mut c, 1, shorts, longs, DF_HELP, 1) }
+    let clash = false
+    for a in only { for b in without { if std.bytes.eq(a, b) { let m = own(b"file system type "); m.push_bytes(said(a)); m.push_str(" both selected and excluded"); c.complain(m, 0); clash = true } } }
+    if clash { return true }
+    if output { if fields.len() == 0 { for k in 0..12 { fields.push(k) } } } else {
+        fields.push(0)
+        if kinds { fields.push(1) }
+        for k in (if inodes { [2u64, 3, 4, 5] } else { [6u64, 7, 8, 9] }) { fields.push(k) }
+        fields.push(11)
+    }
+    if posix && size.scale == 0 && size.unit == 1024 { size = LsSize { unit: 1024 } }
+    if sync { let _ = Sys.sys_identity(162, 0) }
 
-    // A later unsupported operand can still send the entire call to the original.
-    for e in errors { c.complain(quoted(p.rest[e.0], false), e.1) }
-    if rows.len() == 1 {
-        if errors.len() == 0 { c.complain("no file systems processed", 0) }
-        return true
-    }
-    let width: [u64; 5] = [14, 5, 5, 5, 4]
-    for row in rows {
-        for i in 0..5 {
-            if row.fields[i].len() > width[i] { width[i] = row.fields[i].len() }
+    let mounts = df_mounts(mut c) ?? []
+    let rows: Vec<Vec<std.bytes.Bytes>> = []
+    let sum = DfSpace { unit: 1, blocks: 0, free: 0, avail: 0, files: 0, spare: 0 }
+    let count: u64 = 0
+    if p.rest.len() == 0 {
+        for i in df_list(mounts, all, near, only, without) {
+            let m = mounts[i]
+            let fs: [u64; 15] = [0; 15]
+            let code = df_ask(m.target, mut fs, m.device)
+            let s = DfSpace {}
+            if code != 0 {
+                // Whoever may not look at it isn't bothered, unless everything was asked for.
+                if !all { if code != EACCES && code != ENOENT && code != DF_HIDDEN { c.complain(quoted(m.target, false), code) }; continue }
+            } else { s = df_space(fs) }
+            if s.blocks == 0 && !all && only.len() == 0 { continue }
+            if code == 0 { df_sum(mut sum, s) }
+            count += 1
+            rows.push(df_row(m, s, fields, size, b"-"))
+        }
+    } else {
+        for path in p.rest {
+            let fd = files_open(HERE, path, O_PATH, 0)
+            if fd < 0 { c.complain(quoted(path, false), -fd); continue }
+            let found = df_find(mounts, path, fd)
+            let fs: [u64; 15] = [0; 15]
+            let code: i32 = try { let _ = Sys.sys_fstatfs(138, fd.to_i64(), mut fs)?; 0 } catch { std.os.Errno { code } => code }
+            let _ = Sys.sys_close(fd)
+            let m = if found is .Some(i) { DfMount { id: mounts[i].id, device: mounts[i].device.clone(), target: mounts[i].target.clone(), source: mounts[i].source.clone(), kind: mounts[i].kind.clone() } } else { DfMount { id: 0, device: std.bytes.Bytes.new(), target: own(b"-"), source: own(b"-"), kind: own(b"-") } }
+            // A disk itself stands for what is on it.
+            if found is .Some(_) && path_info(path) is .Some(x) && x.mode >> 12 == 6 { code = df_ask(m.target, mut fs, b"") }
+            if code != 0 { c.complain(quoted(path, false), code); continue }
+            if near && df_far(m) || !df_wanted(m, only, without) { continue }
+            let s = df_space(fs)
+            df_sum(mut sum, s)
+            count += 1
+            rows.push(df_row(m, s, fields, size, path))
         }
     }
-    for row in rows {
-        for i in 0..5 { ls_field(mut c.out, row.fields[i], width[i], i != 0) }
-        c.out.push_bytes(row.fields[5])
+    if count == 0 {
+        if c.status == 0 { c.complain("no file systems processed", 0) }
+        return true
+    }
+    if total {
+        let named = false
+        for f in fields { if f == 0 { named = true } }
+        rows.push(df_row(DfMount { id: 0, device: std.bytes.Bytes.new(), target: own(if named { "-" } else { "total" }), source: own(b"total"), kind: own(b"-") }, sum, fields, size, b"-"))
+    }
+    df_table(mut c, rows, fields, size, posix, output)
+    true
+}
+
+/// Not an error of the system: something else is mounted there by now.
+priv const DF_HIDDEN: i32 = -2
+
+priv fn df_fields(mut c: Ctx, list: [u8], mut fields: Vec<u64>) -> bool needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    while at <= list.len() {
+        let e = std.bytes.find_byte(list, at, list.len(), ',')
+        let one = list[at..e]
+        at = e + 1
+        let found: Option<u64> = .None
+        for k in 0..12 { if std.bytes.eq(one, DF_FIELDS[k]) { found = .Some(k) } }
+        let m = own(b"option --output: field ")
+        m.push_bytes(said(one))
+        let .Some(k) = found else { m.push_str(" unknown"); return !usage(mut c, m, 1) }
+        for f in fields { if f == k { m.push_str(" used more than once"); return !usage(mut c, m, 1) } }
+        fields.push(k)
+    }
+    true
+}
+
+priv fn df_table(mut c: Ctx, rows: Vec<Vec<std.bytes.Bytes>>, fields: Vec<u64>, size: LsSize, posix: bool, output: bool) needs { Sys, std.os.Libc } {
+    let human = size.scale != 0
+    let head: Vec<std.bytes.Bytes> = []
+    for f in fields {
+        head.push(match f {
+            0 => own(b"Filesystem"), 1 => own(b"Type"), 2 => own(b"Inodes"), 3 => own(b"IUsed"), 4 => own(b"IFree"), 5 => own(b"IUse%")
+            6 => if human { own(b"Size") } else { df_unit(size, posix) }
+            7 => own(b"Used"), 8 => own(if human || output { "Avail" } else { "Available" }), 9 => own(if posix && !human { "Capacity" } else { "Use%" }), 10 => own(b"File"), _ => own(b"Mounted on")
+        })
+    }
+    let utf8 = utf8_locale() ?? false
+    let width: Vec<u64> = []
+    for k in 0..fields.len() {
+        let w = DF_LEAST[fields[k]]
+        let own_ = df_cells(head[k], utf8)
+        if own_ > w { w = own_ }
+        for row in rows { let n = df_cells(row[k], utf8); if n > w { w = n } }
+        width.push(w)
+    }
+    for r in 0..rows.len() + 1 {
+        for k in 0..fields.len() {
+            let text = if r == 0 { head[k].clone() } else { rows[r - 1][k].clone() }
+            let left = fields[k] < 2 || fields[k] > 9
+            if k > 0 { c.out.push_byte(' ') }
+            let gap = width[k] - df_cells(text, utf8)
+            if !left { for _i in 0..gap { c.out.push_byte(' ') } }
+            // What can't be shown must not move the lines.
+            for b in text.view_of() { c.out.push_byte(if b < 32 || b == 127 { '?' } else { b }) }
+            if left && k + 1 < fields.len() { for _i in 0..gap { c.out.push_byte(' ') } }
+        }
         c.out.push_byte('\n')
         c.room()
     }
-    true
+}
+
+priv fn df_cells(text: [u8], utf8: bool) -> u64 {
+    let at: u64 = 0
+    let most: u64 = 0
+    let shown = std.bytes.Bytes.new()
+    for b in text { shown.push_byte(if b < 32 || b == 127 { '?' } else { b }) }
+    if !utf8 { return shown.len() }
+    wc_cells(shown, true, mut at, mut most)
+    at
+}
+
+/// `1K-blocks`, `1MB-blocks`, and for POSIX a plain number.
+priv fn df_unit(size: LsSize, posix: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if posix { out.push_u64(size.unit); out.push_str("-blocks"); return out }
+    let n = size.unit
+    let binary: u64 = 0
+    while n % 1024 == 0 { n = n / 1024; binary += 1 }
+    let m = size.unit
+    let decimal: u64 = 0
+    while m % 1000 == 0 { m = m / 1000; decimal += 1 }
+    if binary >= decimal {
+        out.push_u64(n)
+        if binary > 0 { out.push_byte(b"KMGTPE"[binary - 1]) } else { out.push_byte('B') }
+    } else {
+        out.push_u64(m)
+        out.push_byte(b"kMGTPE"[decimal - 1])
+        out.push_byte('B')
+    }
+    out.push_str("-blocks")
+    out
+}
+
+priv fn df_space(fs: [u64]) -> DfSpace {
+    // Linux x86-64 fstatfs. Counts are in fragments, with the block size
+    // standing in when the file system does not supply a fragment size.
+    DfSpace { unit: if fs[9] == 0 { fs[1] } else { fs[9] }, blocks: fs[2], free: fs[3], avail: fs[4], files: fs[5], spare: fs[6] }
+}
+
+/// Everything in bytes from here on.
+priv fn df_sum(mut a: DfSpace, s: DfSpace) {
+    a.blocks += s.blocks.wrapping_mul(s.unit)
+    a.free += s.free.wrapping_mul(s.unit)
+    a.avail += s.avail.wrapping_mul(s.unit)
+    a.files += s.files
+    a.spare += s.spare
+}
+
+priv fn df_row(m: DfMount, s: DfSpace, fields: Vec<u64>, size: LsSize, path: [u8]) -> Vec<std.bytes.Bytes> {
+    let known = s.blocks != std.u64.MAX
+    let files = LsSize { unit: 1, scale: size.scale }
+    let row: Vec<std.bytes.Bytes> = []
+    for f in fields {
+        row.push(match f {
+            0 => m.source.clone(), 1 => m.kind.clone(), 10 => own(path), 11 => m.target.clone()
+            _ => if !known { own(b"-") } else {
+                match f {
+                    2 => ls_scaled(s.files, files)
+                    3 => ls_scaled(s.files.wrapping_sub(s.spare), files)
+                    4 => ls_scaled(s.spare, files)
+                    5 => df_percent(s.files.wrapping_sub(s.spare), s.spare)
+                    6 => ls_scaled(s.blocks.wrapping_mul(s.unit), size)
+                    7 => ls_scaled((s.blocks.wrapping_sub(s.free)).wrapping_mul(s.unit), size)
+                    8 => ls_scaled(s.avail.wrapping_mul(s.unit), size)
+                    _ => df_percent(s.blocks.wrapping_sub(s.free), s.avail)
+                }
+            }
+        })
+    }
+    row
+}
+
+/// Blocks kept for root are free, but not for others. Rounded up.
+priv fn df_percent(used: u64, avail: u64) -> std.bytes.Bytes {
+    let all = used.wrapping_add(avail)
+    if all == 0 || all < used { return own(b"-") }
+    let b = std.bytes.Bytes.new()
+    b.push_u64(if used <= std.u64.MAX / 100 - 1 { (used * 100 + all - 1) / all } else { used / (all / 100) })
+    b.push_byte('%')
+    b
+}
+
+/// Asks about the disk mounted at `path`, unless another device is there than `device`.
+priv fn df_ask(path: [u8], mut fs: [u64; 15], device: [u8]) -> i32 needs { Sys, std.os.Libc } {
+    let fd = files_open(HERE, path, O_PATH, 0)
+    if fd < 0 { return -fd }
+    let there = if file_info(fd) is .Some(i) { df_device(i.dev) } else { std.bytes.Bytes.new() }
+    let code: i32 = try { let _ = Sys.sys_fstatfs(138, fd.to_i64(), mut fs)?; 0 } catch { std.os.Errno { code } => code }
+    let _ = Sys.sys_close(fd)
+    if code == 0 && device.len() > 0 && !std.bytes.eq(there, device) { DF_HIDDEN } else { code }
+}
+
+priv fn df_device(dev: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64((dev >> 8 & 0xfff) | (dev >> 32 & 0xffff_f000))
+    b.push_byte(':')
+    b.push_u64((dev & 255) | (dev >> 12 & 0xffff_ff00))
+    b
+}
+
+/// Whether it is on another machine.
+priv fn df_far(m: DfMount) -> bool {
+    for k in ["nfs", "nfs4", "cifs", "smb3", "smbfs", "afs", "coda", "ncpfs", "ceph", "gfs", "gfs2", "ocfs2", "glusterfs", "lustre", "gpfs", "panfs", "acfs"] { if std.bytes.eq(m.kind, k) { return true } }
+    std.bytes.find_byte(m.source, 0, m.source.len(), ':') < m.source.len()
+}
+
+priv fn df_wanted(m: DfMount, only: Vec<std.bytes.Bytes>, without: Vec<std.bytes.Bytes>) -> bool {
+    for x in without { if std.bytes.eq(x, m.kind) { return false } }
+    if only.len() == 0 { return true }
+    for x in only { if std.bytes.eq(x, m.kind) { return true } }
+    false
+}
+
+/// Which mounts to show: each device once, where its path is shortest, and without those that only the kernel fills.
+priv fn df_list(mounts: Vec<DfMount>, all: bool, near: bool, only: Vec<std.bytes.Bytes>, without: Vec<std.bytes.Bytes>) -> Vec<u64> {
+    let list: Vec<u64> = []
+    for i in 0..mounts.len() {
+        let m = mounts[i]
+        if near && df_far(m) || !df_wanted(m, only, without) { continue }
+        if all { list.push(i); continue }
+        let empty = false
+        for k in ["autofs", "proc", "subfs", "debugfs", "devpts", "fusectl", "fuse.portal", "mqueue", "rpc_pipefs", "sysfs", "devfs", "kernfs", "ignore", "binfmt_misc", "cgroup", "securityfs", "tracefs", "pstore", "configfs", "bpf", "nsfs"] { if std.bytes.eq(m.kind, k) { empty = true } }
+        if empty && only.len() == 0 { continue }
+        let k: u64 = 0
+        while k < list.len() && !std.bytes.eq(mounts[list[k]].device, m.device) { k += 1 }
+        if k == list.len() { list.push(i); continue }
+        let old = mounts[list[k]]
+        let path = std.bytes.find_byte(m.source, 0, m.source.len(), '/') < m.source.len()
+        let was_path = std.bytes.find_byte(old.source, 0, old.source.len(), '/') < old.source.len()
+        if path && !was_path || path == was_path && (m.target.len() < old.target.len() || std.bytes.eq(m.target, old.target)) { list[k] = i }
+    }
+    list
 }
 
 priv fn df_mounts(mut c: Ctx) -> Option<Vec<DfMount>> needs { Sys, std.os.Libc } {
@@ -95,125 +333,60 @@ priv fn df_mounts(mut c: Ctx) -> Option<Vec<DfMount>> needs { Sys, std.os.Libc }
         if sep + 2 >= f.len() { return .None }
         let id = count_of(text[..f[0].to])?
         mounts.push(DfMount {
-            id, kind: own(text[f[sep + 1].from..f[sep + 1].to]), device: own(text[f[2].from..f[2].to]), target: own(text[f[4].from..f[4].to]),
-            source: own(text[f[sep + 2].from..f[sep + 2].to])
+            id, kind: own(text[f[sep + 1].from..f[sep + 1].to]), device: own(text[f[2].from..f[2].to]), target: df_plain_text(text[f[4].from..f[4].to]),
+            source: df_plain_text(text[f[sep + 2].from..f[sep + 2].to])
         })
         continue()
     }
     .Some(move mounts)
 }
 
-/// Keep a device's first position but prefer its shortest mount point. Two
-/// tmpfs instances can have the same source label and still be different devices.
-priv fn df_select(mounts: Vec<DfMount>, mut paths: Vec<std.bytes.Bytes>) -> bool {
-    let selected: Vec<u64> = []
-    let targets = Set.new<str>()
-    let root = false
-    if mounts.len() > 4096 { return false }
-    for i in 0..mounts.len() {
-        let m = mounts[i]
-        // Multiple layers at the same target need the original's visibility rules.
-        let .Ok(target) = try m.target.to_str() else { return false }
-        if !targets.insert(target) { return false }
-        let .Ok(kind) = try m.kind.to_str() else { return false }
-        match kind {
-            "proc" | "sysfs" | "devpts" | "mqueue" | "cgroup" | "debugfs" | "securityfs" | "tracefs" | "pstore" | "binfmt_misc" => continue
-            "ext2" | "ext3" | "ext4" | "xfs" | "overlay" | "tmpfs" | "devtmpfs" | "cgroup2" => {}
-            _ => return false
-        }
-        if !df_plain(m.target) || !df_plain(m.source) { return false }
-        if std.bytes.eq(m.target, b"/") { root = true }
-        let k: u64 = 0
-        while k < selected.len() && !std.bytes.eq(mounts[selected[k]].device, m.device) { k += 1 }
-        if k == selected.len() { selected.push(i); continue }
-        let old = mounts[selected[k]]
-        if !std.bytes.eq(m.source, old.source) || !std.bytes.eq(m.kind, old.kind) { return false }
-        if m.target.len() < old.target.len() { selected[k] = i }
+/// `\040` and the like stand for bytes that would break the table.
+priv fn df_plain_text(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '\\' && i + 3 < d.len() && d[i + 1] >= '0' && d[i + 1] <= '3' && d[i + 2] >= '0' && d[i + 2] <= '7' && d[i + 3] >= '0' && d[i + 3] <= '7' {
+            out.push_byte((d[i + 1] - '0') << 6 | (d[i + 2] - '0') << 3 | (d[i + 3] - '0'))
+            i += 4
+        } else { out.push_byte(d[i]); i += 1 }
     }
-    if !root { return false }
-    for i in selected { paths.push(mounts[i].target.clone()) }
-    true
+    out
 }
 
-/// Kernels without STATX_MNT_ID can still distinguish bind mounts by the
-/// longest enclosing path on the same device, after resolving symbolic links.
+/// The mount that holds an open file. Older kernels don't say which one, so there the longest path above it on the same device counts.
 priv fn df_find(mounts: Vec<DfMount>, path: [u8], fd: i32) -> Option<u64> needs { Sys, std.os.Libc } {
-    let info = file_info(fd)?
-    if info.mode >> 12 == 6 { return .None }
-    let dev = info.dev
-    let device = ls_number((dev >> 8 & 0xfff) | (dev >> 32 & 0xffff_f000), false)
-    device.push_byte(':')
-    device.push_u64((dev & 255) | (dev >> 12 & 0xffff_ff00))
     let st = StatX {}
-    let _ = try Sys.sys_statx(332, fd.to_i64(), b"\0", 0x1000, 0x1000, mut st)
-    let known = st.mask & 0x1000 != 0
+    let code: i32 = try { let _ = Sys.sys_statx(332, fd.to_i64(), b"\0", 0x1000, 0x1fff, mut st)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 { let _ = stat_older(fd, b"\0", 0x1000, mut st) }
+    let here = names_cwd() ?? std.bytes.Bytes.new()
+    if here.len() == 1 { here.clear() }
     let full = std.bytes.Bytes.new()
-    if !known {
-        let here = if path[0] == '/' { std.bytes.Bytes.new() } else { names_cwd()? }
-        if here.len() == 1 { here.clear() }
-        let buf = std.bytes.Bytes.zeroed(256)
-        if names_resolve(path, .All, here, mut full, mut buf) != 0 { return .None }
-    }
+    let buf = std.bytes.Bytes.zeroed(256)
+    let _ = names_resolve(path, .Nothing, here, mut full, mut buf)
     let found: Option<u64> = .None
+    if st.mode >> 12 == 6 {
+        // A disk that is mounted somewhere.
+        let longest = std.u64.MAX
+        for i in 0..mounts.len() {
+            let same = std.bytes.eq(mounts[i].source, full)
+            if same && mounts[i].target.len() < longest { longest = mounts[i].target.len(); found = .Some(i) }
+        }
+        if found is .Some(_) { return found }
+    }
+    let device = std.bytes.Bytes.new()
+    device.push_u64(st.major.to_u64())
+    device.push_byte(':')
+    device.push_u64(st.minor.to_u64())
     let longest: u64 = 0
-    let copies: u64 = 0
     for i in 0..mounts.len() {
         let m = mounts[i]
-        if !std.bytes.eq(m.device, device) { continue }
-        copies += 1
-        if known {
-            if m.id != st.mount { continue }
-        } else {
-            let target = m.target.view_of()
-            if !df_plain(target) { return .None }
-            if !std.bytes.starts_with(full, target) { continue }
-            let n = target.len()
-            if n > 1 && full.len() > n && full.byte(n) != '/' { continue }
-            if n < longest { continue }
-            if n == longest { return .None }
-            longest = n
-        }
+        if st.mask & 0x1000 != 0 { if m.id == st.mount { return .Some(i) }; continue }
+        if !std.bytes.eq(m.device, device) || !std.bytes.starts_with(full, m.target) { continue }
+        let n = m.target.len()
+        if n > 1 && full.len() > n && full.byte(n) != '/' || n < longest { continue }
+        longest = n
         found = .Some(i)
     }
-    let i = found?
-    // GNU chooses among duplicate proc mounts by different rules. Escaped
-    // names and non-ASCII column widths also belong to the original.
-    if copies > 1 && std.bytes.eq(mounts[i].kind, b"proc") { return .None }
-    if !df_plain(mounts[i].source) || !df_plain(mounts[i].target) { return .None }
-    .Some(i)
-}
-
-priv fn df_plain(text: [u8]) -> bool {
-    for b in text { if b < 33 || b > 126 || b == '\\' { return false } }
-    text.len() > 0
-}
-
-priv fn df_size(blocks: u64, unit: u64, human: bool) -> std.bytes.Bytes {
-    let bytes = blocks * unit
-    if human { return ls_number(bytes, true) }
-    let kib = bytes / 1024
-    ls_number(if bytes % 1024 == 0 { kib } else { kib + 1 }, false)
-}
-
-priv fn df_row(m: DfMount, fs: [u64], human: bool) -> Option<DfRow> {
-    // Linux x86-64 fstatfs. Counts are in fragments, with the block size
-    // standing in when the file system does not supply a fragment size.
-    let unit = if fs[9] == 0 { fs[1] } else { fs[9] }
-    let total = fs[2]
-    let free = fs[3]
-    let avail = fs[4]
-    if unit < 512 || total > std.u64.MAX / unit || free > total || avail > free { return .None }
-    let used = total - free
-    let percent = std.bytes.Bytes.new()
-    // Reserved blocks are free, but unavailable to ordinary users. Round the
-    // percentage up using the original counts, before rounding any column.
-    let usable = used + avail
-    if usable == 0 { percent.push_byte('-') } else {
-        percent.push_u64((used * 100 + usable - 1) / usable)
-        percent.push_byte('%')
-    }
-    .Some(DfRow { fields: [
-        m.source.clone(), df_size(total, unit, human), df_size(used, unit, human),
-        df_size(avail, unit, human), percent, m.target.clone()
-    ] })
+    found
 }

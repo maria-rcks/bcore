@@ -1,0 +1,154 @@
+/// Whole numbers of any length, for `expr`.
+namespace bcore
+
+/// The digits are in pieces of nine, the lowest first and none for 0.
+pub struct Big { minus: bool = false, parts: Vec<u64> = [] }
+
+priv const BIG_UNIT: u64 = 1_000_000_000
+
+/// Digits, perhaps behind one `-`.
+pub fn Big.read(text: [u8]) -> Big {
+    let from: u64 = if text.len() > 0 && text[0] == '-' { 1 } else { 0 }
+    let b = Big { minus: from == 1 }
+    let end = text.len()
+    while end > from {
+        let at = if end - from > 9 { end - 9 } else { from }
+        let v: u64 = 0
+        for x in text[at..end] { v = v * 10 + (x - '0').to_u64() }
+        b.parts.push(v)
+        end = at
+    }
+    b.tidy()
+    b
+}
+
+pub fn Big.of(n: i64) -> Big {
+    let text = std.bytes.Bytes.new()
+    text.push_i64(n)
+    Big.read(text)
+}
+
+priv fn Big.tidy(mut b: Big) {
+    while b.parts.len() > 0 && b.parts[b.parts.len() - 1] == 0 { b.parts.truncate(b.parts.len() - 1) }
+    if b.parts.len() == 0 { b.minus = false }
+}
+
+pub fn Big.nothing(b: Big) -> bool { b.parts.len() == 0 }
+
+pub fn Big.show(b: Big) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if b.parts.len() == 0 { out.push_byte('0'); return out }
+    if b.minus { out.push_byte('-') }
+    let k = b.parts.len() - 1
+    out.push_u64(b.parts[k])
+    while k > 0 {
+        k -= 1
+        let piece = std.bytes.Bytes.new()
+        piece.push_u64(b.parts[k] + BIG_UNIT)
+        out.push_bytes(piece.view_range(1, 10))
+    }
+    out
+}
+
+/// The number if it fits into 64 bits, or the nearest one that does.
+pub fn Big.near(b: Big) -> i64 {
+    let v: u64 = 0
+    let k = b.parts.len()
+    if k > 3 { return if b.minus { std.i64.MIN } else { std.i64.MAX } }
+    while k > 0 {
+        k -= 1
+        if v > (std.i64.MAX.to_u64() - b.parts[k]) / BIG_UNIT { return if b.minus { std.i64.MIN } else { std.i64.MAX } }
+        v = v * BIG_UNIT + b.parts[k]
+    }
+    if b.minus { -v.to_i64() } else { v.to_i64() }
+}
+
+/// The order without the signs: below 0, 0 or above.
+priv fn big_size(a: Big, b: Big) -> i64 {
+    if a.parts.len() != b.parts.len() { return if a.parts.len() < b.parts.len() { -1 } else { 1 } }
+    let k = a.parts.len()
+    while k > 0 {
+        k -= 1
+        if a.parts[k] != b.parts[k] { return if a.parts[k] < b.parts[k] { -1 } else { 1 } }
+    }
+    0
+}
+
+pub fn big_order(a: Big, b: Big) -> i64 {
+    if a.minus != b.minus { return if a.minus { -1 } else { 1 } }
+    let size = big_size(a, b)
+    if a.minus { -size } else { size }
+}
+
+/// `a + b`, or `a - b` with `less`.
+pub fn big_add(a: Big, b: Big, less: bool) -> Big {
+    let turned = b.minus != less
+    let r = Big {}
+    if a.minus == turned {
+        let over: u64 = 0
+        let k: u64 = 0
+        while k < a.parts.len() || k < b.parts.len() || over > 0 {
+            let v = over + (if k < a.parts.len() { a.parts[k] } else { 0 }) + (if k < b.parts.len() { b.parts[k] } else { 0 })
+            r.parts.push(v % BIG_UNIT)
+            over = v / BIG_UNIT
+            k += 1
+        }
+        r.minus = a.minus
+    } else {
+        let bigger = big_size(a, b) >= 0
+        let n = if bigger { a.parts.len() } else { b.parts.len() }
+        let owed: u64 = 0
+        for k in 0..n {
+            let x = if k < a.parts.len() { a.parts[k] } else { 0 }
+            let y = if k < b.parts.len() { b.parts[k] } else { 0 }
+            let v = (if bigger { x } else { y }) + BIG_UNIT - (if bigger { y } else { x }) - owed
+            r.parts.push(v % BIG_UNIT)
+            owed = if v < BIG_UNIT { 1 } else { 0 }
+        }
+        r.minus = if bigger { a.minus } else { turned }
+    }
+    r.tidy()
+    r
+}
+
+pub fn big_times(a: Big, b: Big) -> Big {
+    let r = Big { minus: a.minus != b.minus, parts: Vec.filled(a.parts.len() + b.parts.len(), 0) }
+    for i in 0..a.parts.len() {
+        let over: u64 = 0
+        for j in 0..b.parts.len() {
+            let v = r.parts[i + j] + a.parts[i] * b.parts[j] + over
+            r.parts[i + j] = v % BIG_UNIT
+            over = v / BIG_UNIT
+        }
+        r.parts[i + b.parts.len()] = over
+    }
+    r.tidy()
+    r
+}
+
+/// `a / b` towards 0 and what is left, which has the sign of `a`. `b` isn't 0.
+pub fn big_over(a: Big, b: Big) -> (Big, Big) {
+    let whole = Big { parts: Vec.filled(a.parts.len(), 0) }
+    let rest = Big {}
+    let plus = Big { parts: b.parts.clone() }
+    let k = a.parts.len()
+    while k > 0 {
+        k -= 1
+        let _ = rest.parts.insert(0, a.parts[k]) ?? ()
+        rest.tidy()
+        // The largest number that `b` can be taken away so many times.
+        let lo: u64 = 0
+        let hi: u64 = BIG_UNIT - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if big_size(big_times(plus, Big { parts: [mid] }), rest) <= 0 { lo = mid } else { hi = mid - 1 }
+        }
+        whole.parts[k] = lo
+        if lo > 0 { rest = big_add(rest, big_times(plus, Big { parts: [lo] }), true) }
+    }
+    whole.minus = a.minus != b.minus
+    rest.minus = a.minus
+    whole.tidy()
+    rest.tidy()
+    (whole, rest)
+}

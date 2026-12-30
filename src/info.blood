@@ -5,14 +5,12 @@ pub fn pwd(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs = [Long { name: "logical", takes: .Nothing, id: 'L' }, Long { name: "physical", takes: .Nothing, id: 'P' }]
     let logical = env_get("POSIXLY_CORRECT\0") is .Some(_)
     let shorts: [u8] = if logical { "+LP" } else { "LP" }
-    let .Some(p) = parse(c.words, 1, shorts, longs) else {
-        return info_option(mut c, shorts, longs, "Usage: pwd [-L | -P]\nPrint the current directory. -L uses a valid PWD, -P resolves links.\n")
-    }
+    let .Some(p) = demand(mut c, 1, shorts, longs, "Usage: pwd [-L | -P]\nPrint the current directory. -L, --logical uses a valid PWD, -P, --physical resolves links.\n", 1) else { return true }
     for h in p.hits { logical = h.id == 'L' }
     let path = std.bytes.Bytes.new()
     if logical && env_get("PWD\0") is .Some(given) && pwd_valid(given) { path = given.clone() }
     if path.len() == 0 {
-        let .Some(here) = names_cwd() else { return false }
+        let .Some(here) = pwd_far(mut c) else { return true }
         path = move here
     }
     if p.rest.len() > 0 {
@@ -22,6 +20,39 @@ pub fn pwd(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     c.out.push_bytes(path)
     c.out.push_byte('\n')
     true
+}
+
+/// The current folder, also where its name is longer than the kernel tells: then it is put together from below.
+priv fn pwd_far(mut c: Ctx) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    if names_cwd() is .Some(here) { return .Some(here) }
+    let all = std.bytes.Bytes.new()
+    let at = files_open(HERE, b".", O_RDONLY | O_DIRECTORY, 0)
+    let batch = std.bytes.Bytes.new()
+    let top = cp_look(HERE, b"/\0", 0).id
+    while at >= 0 {
+        let here = cp_look_fd(at)
+        if here.id == top { let _ = Sys.sys_close(at); if all.len() == 0 { all.push_byte('/') }; return .Some(all) }
+        let up = files_open(at, b"..", O_RDONLY | O_DIRECTORY, 0)
+        let _ = Sys.sys_close(at)
+        at = up
+        if up < 0 { break }
+        let names = files_names(up, mut batch)
+        let found = false
+        for n in names.all {
+            let name = names.text.view_range(n.at, n.end)
+            // The number in the list is another one where a disk is mounted, so that alone decides nothing.
+            if !(cp_look(up, name, NO_FOLLOW).id == here.id) { continue }
+            let longer = own(b"/")
+            longer.push_bytes(name[..name.len() - 1])
+            longer.push_bytes(all)
+            all = move longer
+            found = true
+            break
+        }
+        if !found { c.complain("couldn't find directory entry in '..' with matching i-node", 0); return .None }
+    }
+    c.complain("cannot open directory '..'", ENOENT)
+    .None
 }
 
 /// Preserve the spelling (including repeated slashes) only for an absolute name
@@ -50,14 +81,10 @@ pub fn uname(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     ]
     // In output order. Linux utsname supplies the first five fields, each 65 bytes.
     let shorts: [u8] = b"snrvmpioa"
-    let .Some(p) = parse(c.words, 1, shorts, longs) else {
-        return info_option(mut c, shorts, longs, "Usage: uname [-asnrvmpio]\nPrint kernel name, node, release, version, machine, processor, platform or OS. -a prints all known fields.\n")
-    }
+    let .Some(p) = demand(mut c, 1, shorts, longs, "Usage: uname [OPTION]...\nPrint facts about the system, the kernel's name without options.\n\n  -s, --kernel-name; -n, --nodename; -r, --kernel-release; -v, --kernel-version; -m, --machine\n  -p, --processor; -i, --hardware-platform; -o, --operating-system; -a, --all  all that are known\n", 1) else { return true }
     if p.rest.len() > 0 {
-        let .Some(utf8) = utf8_locale() else { return false }
-        let .Some(name) = launch_quoted(p.rest[0], utf8) else { return false }
         let m = own(b"extra operand ")
-        m.push_bytes(name)
+        m.push_bytes(said(p.rest[0]))
         return info_try(mut c, mut m)
     }
     let want: [bool; 9] = [false; 9]
@@ -84,61 +111,6 @@ pub fn uname(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     c.out.push_byte('\n')
     true
-}
-
-/// For tools that take flags without values. If parse declined a call,
-/// find the first bad option to give a useful diagnostic even without an original.
-priv fn info_option(mut c: Ctx, shorts: [u8], longs: [Long], help: str) -> bool needs { Sys, std.os.Libc } {
-    for i in 1..c.words.len() {
-        let w = c.words[i].view_of()
-        if w.len() < 2 || w[0] != '-' { continue }
-        if w[1] != '-' {
-            for k in 1..w.len() {
-                if w[k] == 'Z' && std.bytes.eq(c.tool, b"id") { return id_context(mut c) }
-                if opts_short(shorts, w[k]) is .Some(_) { continue }
-                let m = own(b"invalid option -- '")
-                m.push_byte(w[k])
-                m.push_byte('\'')
-                c.full_name = true
-                return info_try(mut c, mut m)
-            }
-            continue
-        }
-        if w.len() == 2 { break }
-        let eq = std.bytes.find_byte(w, 2, w.len(), '=')
-        let key = w[2..eq]
-        let names: Vec<str> = []
-        for opt in longs {
-            if std.bytes.eq(opt.name, key) { names = [opt.name.clone()]; break }
-            if std.bytes.starts_with(opt.name, key) { names.push(opt.name.clone()) }
-        }
-        for name in ["help", "version"] { if std.bytes.starts_with(name, key) { names.push(name.clone()) } }
-        let m = std.bytes.Bytes.new()
-        if names.len() == 0 {
-            m.push_str("unrecognized option '")
-            m.push_bytes(w)
-            m.push_byte('\'')
-        } else if names.len() > 1 {
-            m.push_str("option '")
-            m.push_bytes(w)
-            m.push_str("' is ambiguous; possibilities:")
-            for name in names { m.push_str(" '--"); m.push_str(name); m.push_byte('\'') }
-        } else if eq < w.len() {
-            m.push_str("option '--")
-            m.push_str(names[0])
-            m.push_str("' doesn't allow an argument")
-        } else {
-            if names[0] == "context" { return id_context(mut c) }
-            if names[0] == "version" { return false }
-            if names[0] != "help" { continue }
-            if original_there(c.tool) { return false }
-            c.out.push_str(help)
-            return true
-        }
-        c.full_name = true
-        return info_try(mut c, mut m)
-    }
-    false
 }
 
 priv fn info_try(mut c: Ctx, mut message: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {

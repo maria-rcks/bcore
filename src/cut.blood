@@ -25,6 +25,8 @@ priv struct Cut {
     some: bool = false
 }
 
+priv const CUT_HELP: str = "Usage: cut OPTION... [FILE]...\nWrite parts of each line of FILE, or of standard input for none or -.\n\n  -b, --bytes=LIST; -c, --characters=LIST; -f, --fields=LIST  what to write\n  -d, --delimiter=LETTER  what separates fields, instead of a tab\n  -s, --only-delimited  leave out lines without any\n      --complement  everything but LIST\n      --output-delimiter=TEXT  what to put between the parts\n  -z, --zero-terminated  lines end in a NUL\n\nLIST is numbers and ranges with commas between them: 2, 3-, 4-6, -7.\n"
+
 pub fn cut(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs: [Long; 8] = [
         Long { name: "bytes", takes: .Value, id: 'b' }, Long { name: "characters", takes: .Value, id: 'b' },
@@ -32,7 +34,7 @@ pub fn cut(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "only-delimited", takes: .Nothing, id: 's' }, Long { name: "output-delimiter", takes: .Value, id: 'o' },
         Long { name: "complement", takes: .Nothing, id: 'C' }, Long { name: "zero-terminated", takes: .Nothing, id: 'z' },
     ]
-    let .Some(p) = parse(c.words, 1, b"b:c:d:f:nsz", longs) else { return false }
+    let p = demand_part(c, 1, b"b:c:d:f:nsz", longs)
     let list: Option<std.bytes.Bytes> = .None
     let by_field = false
     let delim: Option<u8> = .None
@@ -43,13 +45,13 @@ pub fn cut(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     for h in p.hits {
         match h.id {
             'b' | 'c' | 'f' => {
-                if list is .Some(_) { return false }
+                if list is .Some(_) { return usage(mut c, "only one list may be specified", 1) }
                 list = h.value.clone()
                 by_field = h.id == 'f'
             }
             'd' => {
                 let v = h.value.clone() ?? std.bytes.Bytes.new()
-                if v.len() > 1 { return false }
+                if v.len() > 1 { return usage(mut c, "the delimiter must be a single character", 1) }
                 delim = .Some(if v.len() == 0 { 0 } else { v.view_of()[0] })
             }
             'o' => {
@@ -63,11 +65,12 @@ pub fn cut(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             _ => {}
         }
     }
-    let .Some(text) = list else { return false }
-    if !by_field && (only_delimited || delim is .Some(_)) { return false }
-    let .Some(ranges) = cut_ranges(text, invert) else { return false }
+    if p.broken { return refuse(mut c, 1, b"b:c:d:f:nsz", longs, CUT_HELP, 1) }
+    let .Some(text) = list else { return usage(mut c, "you must specify a list of bytes, characters, or fields", 1) }
+    if !by_field && delim is .Some(_) { return usage(mut c, "an input delimiter may be specified only when operating on fields", 1) }
+    if !by_field && only_delimited { return usage(mut c, "suppressing non-delimited lines makes sense\n\tonly when operating on fields", 1) }
+    let .Some(ranges) = cut_ranges(mut c, text, invert, by_field) else { return true }
     let d: u8 = delim ?? '\t'
-    if by_field && d == eol { return false }
     if by_field && between is .None { between = .Some(own([d])) }
 
     let early: u64 = 0
@@ -80,7 +83,7 @@ pub fn cut(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         match c.open(name, .Bare) {
             .Skip => {}
             .Open(fd) => {
-                let failed: i32 = try { cut_file(mut c, mut job, fd, by_field, mut buf)?; 0 } catch { std.os.Errno { code } => code }
+                let failed: i32 = try { if by_field && d == eol { cut_whole(mut c, job, fd)? } else { cut_file(mut c, mut job, fd, by_field, mut buf)? }; 0 } catch { std.os.Errno { code } => code }
                 if failed != 0 { c.complain(quoted(name, false), failed) }
                 c.close(fd)
             }
@@ -90,31 +93,52 @@ pub fn cut(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
 }
 
 /// Reads a list such as `1-3,5,8-` into ranges that go up and don't overlap. Ranges that merely
-/// touch stay apart, because an output delimiter goes between them. `None` for what is refused.
-priv fn cut_ranges(text: [u8], invert: bool) -> Option<Vec<CutRange>> {
+/// touch stay apart, because an output delimiter goes between them. `None` after saying what is wrong with it.
+priv fn cut_ranges(mut c: Ctx, text: [u8], invert: bool, by_field: bool) -> Option<Vec<CutRange>> needs { Sys, std.os.Libc } {
     let got: Vec<CutRange> = []
     let at: u64 = 0
+    let wrong = std.bytes.Bytes.new()
     loop {
-        let end = at
-        while end < text.len() && text[end] != ',' && text[end] != ' ' && text[end] != '\t' { end += 1 }
-        let item = text[at..end]
-        let dash = std.bytes.find_byte(item, 0, item.len(), '-')
         let lo: u64 = 1
-        let hi: u64 = std.u64.MAX
-        if dash == item.len() {
-            lo = cut_number(item)?
-            hi = lo
-        } else {
-            if item.len() == 1 { return .None }
-            if dash > 0 { lo = cut_number(item[0..dash])? }
-            if dash + 1 < item.len() { hi = cut_number(item[dash + 1..])? }
+        let hi: u64 = 0
+        let dash = false
+        let from = false
+        let to = false
+        while at < text.len() && text[at] != ',' && text[at] != ' ' && text[at] != '\t' {
+            if text[at] == '-' {
+                if dash { wrong.push_str(if by_field { "invalid field range" } else { "invalid byte or character range" }); break }
+                if from && lo == 0 { break }
+                dash = true
+                at += 1
+                continue
+            }
+            let e = lines_digits(text, at)
+            if e == at {
+                wrong.push_str(if by_field { "invalid field value " } else { "invalid byte/character position " })
+                wrong.push_bytes(said(text[at..]))
+                break
+            }
+            let v = count_of(text[at..e]) ?? std.u64.MAX
+            if v == std.u64.MAX {
+                wrong.push_str(if by_field { "field number " } else { "byte/character offset " })
+                wrong.push_bytes(said(text[at..e]))
+                wrong.push_str(" is too large")
+                break
+            }
+            if dash { hi = v; to = true } else { lo = v; from = true }
+            at = e
         }
-        if lo == 0 || hi < lo { return .None }
+        if wrong.len() > 0 { break }
+        if dash && !from && !to { wrong.push_str("invalid range with no endpoint: -"); break }
+        if !dash && !from || from && lo == 0 { wrong.push_str(if by_field { "fields are numbered from 1" } else { "byte/character positions are numbered from 1" }); break }
+        if !dash { hi = lo } else if !to { hi = std.u64.MAX }
+        if hi < lo { wrong.push_str("invalid decreasing range"); break }
         got.push(CutRange { lo, hi })
-        if end == text.len() { break }
-        at = end + 1
+        if at >= text.len() { break }
+        at += 1
         continue()
     }
+    if wrong.len() > 0 { let _ = usage(mut c, wrong, 1); return .None }
     got.sort_by { (a: CutRange, b: CutRange) -> Ordering => a.lo.cmp(b.lo) }
     let out: Vec<CutRange> = []
     for r in got {
@@ -149,6 +173,36 @@ priv fn cut_number(d: [u8]) -> Option<u64> {
 priv fn cut_wants(ranges: Vec<CutRange>, k: u64) -> bool {
     for r in ranges { if k <= r.hi { return k >= r.lo } }
     false
+}
+
+/// Lines as the fields of a file, for a delimiter that ends them.
+priv fn cut_whole(mut c: Ctx, job: Cut, fd: i32) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let all = std.bytes.Bytes.new()
+    while fill_more(mut all, fd, CUT_BLOCK)? > 0 {}
+    if all.len() == 0 { return }
+    let d = all.view_of()
+    let end = if d[d.len() - 1] == job.eol { d.len() - 1 } else { d.len() }
+    let whole = std.bytes.find_byte(d, 0, end, job.delim) == end
+    if whole && (job.only_delimited || cut_wants(job.ranges, 1)) || whole && end == d.len() {
+        let wanted = cut_wants(job.ranges, 1)
+        if wanted { c.put(d[..end]) }
+        if wanted || !job.only_delimited { c.put([job.eol]) }
+        return
+    }
+    let field: u64 = 1
+    let at: u64 = 0
+    let some = false
+    while at <= end {
+        let e = std.bytes.find_byte(d, at, end, job.delim)
+        if cut_wants(job.ranges, field) {
+            if some { c.put(job.between ?? std.bytes.Bytes.new()) }
+            some = true
+            c.put(d[at..e])
+        }
+        field += 1
+        at = e + 1
+    }
+    c.put([job.eol])
 }
 
 priv fn cut_file(mut c: Ctx, mut job: Cut, fd: i32, by_field: bool, mut buf: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {

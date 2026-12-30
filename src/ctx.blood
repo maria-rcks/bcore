@@ -413,6 +413,13 @@ pub fn Ctx.warn(mut c: Ctx, text: [u8]) needs { Sys, std.os.Libc } {
     c.status = had
 }
 
+/// The same with the reason behind it.
+pub fn Ctx.warn_code(mut c: Ctx, text: [u8], code: i32) needs { Sys, std.os.Libc } {
+    let had = c.status
+    c.complain(text, code)
+    c.status = had
+}
+
 /// The same with another last byte.
 pub fn Ctx.complain_end(mut c: Ctx, text: [u8], code: i32, end: u8) needs { Sys, std.os.Libc } {
     let all = c.given + c.out.len()
@@ -626,15 +633,20 @@ priv fn ctx_scratch_in(dir: [u8]) -> i32 needs { Sys, std.os.Libc } fails { std.
 
 // The locale.
 
-/// What the first of three variables that is set says: whether its locale is one of UTF-8, or `None` where
-/// only the original knows if it is installed.
+/// Whether the locale that the first of three variables names is one of UTF-8. Only that much of a locale is looked at: texts are in the
+/// order of their bytes and messages in English everywhere.
 pub fn known_locale(names: [str; 3]) -> Option<bool> needs { Sys, std.os.Libc } {
     for name in names {
         let .Some(v) = env_get(name) else { continue }
         if v.len() == 0 { continue }
-        if std.bytes.eq(v, b"C") || std.bytes.eq(v, b"POSIX") { return .Some(false) }
-        if std.bytes.eq(v, b"C.UTF-8") || std.bytes.eq(v, b"C.utf8") { return .Some(true) }
-        return .None
+        let t: [u8] = v.view_of()
+        let .Some(dot) = std.bytes.rfind_byte(t, '.') else { return .Some(false) }
+        let set = std.bytes.Bytes.new()
+        for b in t[dot + 1..] {
+            if b == '@' { break }
+            if b != '-' { set.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+        }
+        return .Some(std.bytes.eq(set, b"utf8"))
     }
     .Some(false)
 }

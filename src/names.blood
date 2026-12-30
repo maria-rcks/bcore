@@ -1,9 +1,14 @@
 /// `basename`, `dirname`, `readlink` and `realpath`. The first two only look at the text.
 namespace bcore
 
+priv const BASENAME_HELP: str = "Usage: basename NAME [SUFFIX]\n       basename OPTION... NAME...\nWrite the last part of NAME, without SUFFIX.\n\n  -a, --multiple  several names; -s, --suffix=SUFFIX  the same, all without SUFFIX\n  -z, --zero  end each with a NUL\n"
+priv const DIRNAME_HELP: str = "Usage: dirname [OPTION] NAME...\nWrite each NAME without its last part.\n\n  -z, --zero  end each with a NUL\n"
+priv const READLINK_HELP: str = "Usage: readlink [OPTION]... FILE...\nWrite what a link says, or the full name of a file.\n\n  -f, --canonicalize  follow every link; all parts but the last one must be there\n  -e, --canonicalize-existing  all must be there; -m, --canonicalize-missing  none need be\n  -n, --no-newline; -z, --zero  end each with a NUL\n  -q, --quiet, -s, --silent  say nothing about failures (default); -v, --verbose\n"
+priv const REALPATH_HELP: str = "Usage: realpath [OPTION]... FILE...\nWrite the full name of each FILE. All parts but the last one must be there.\n\n  -e, --canonicalize-existing  all must be there; -m, --canonicalize-missing  none need be\n  -L, --logical  .. goes back before links are followed; -P, --physical  after (default)\n  -s, --strip, --no-symlinks  follow no links\n      --relative-to=DIR  as seen from DIR; --relative-base=DIR  only for those below DIR\n  -q, --quiet; -z, --zero  end each with a NUL\n"
+
 pub fn basename(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs: Vec<Long> = [Long { name: "multiple", takes: .Nothing, id: 'a' }, Long { name: "suffix", takes: .Value, id: 's' }, Long { name: "zero", takes: .Nothing, id: 'z' }]
-    let .Some(p) = parse(c.words, 1, b"+as:z", longs) else { return false }
+    let .Some(p) = demand(mut c, 1, b"+as:z", longs, BASENAME_HELP, 1) else { return true }
     let many = false
     let end: u8 = '\n'
     let suffix = std.bytes.Bytes.new()
@@ -12,7 +17,8 @@ pub fn basename(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         if h.value is .Some(v) { suffix = v.clone() }
     }
     let count = p.rest.len()
-    if count == 0 || (!many && count > 2) { return false }
+    if count == 0 { return usage(mut c, "missing operand", 1) }
+    if !many && count > 2 { let m = own(b"extra operand "); m.push_bytes(said(p.rest[2])); return usage(mut c, m, 1) }
     if !many && count == 2 {
         suffix = p.rest[1].clone()
         count = 1
@@ -30,8 +36,8 @@ pub fn basename(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
 
 pub fn dirname(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs: Vec<Long> = [Long { name: "zero", takes: .Nothing, id: 'z' }]
-    let .Some(p) = parse(c.words, 1, b"z", longs) else { return false }
-    if p.rest.len() == 0 { return false }
+    let .Some(p) = demand(mut c, 1, b"z", longs, DIRNAME_HELP, 1) else { return true }
+    if p.rest.len() == 0 { return usage(mut c, "missing operand", 1) }
     let end: u8 = if p.hits.len() > 0 { 0 } else { '\n' }
     for w in p.rest {
         let d: [u8] = w.view_of()
@@ -80,7 +86,7 @@ pub fn readlink(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "canonicalize-missing", takes: .Nothing, id: 'm' }, Long { name: "no-newline", takes: .Nothing, id: 'n' },
         Long { name: "quiet", takes: .Nothing, id: 'q' }, Long { name: "silent", takes: .Nothing, id: 'q' },
         Long { name: "verbose", takes: .Nothing, id: 'v' }, Long { name: "zero", takes: .Nothing, id: 'z' }]
-    let .Some(p) = parse(c.words, 1, b"femnqsvz", longs) else { return false }
+    let .Some(p) = demand(mut c, 1, b"femnqsvz", longs, READLINK_HELP, 1) else { return true }
     let must: Option<Must> = .None
     let r = NameRun { end: .Some('\n'), loud: false }
     let bare = false
@@ -95,14 +101,14 @@ pub fn readlink(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             _ => { r.loud = false }
         }
     }
-    if p.rest.len() == 0 { return false }
-    if must is .Some(m) { return names_resolve_all(mut c, p.rest, m, mut r, bare) }
+    if p.rest.len() == 0 { return usage(mut c, "missing operand", 1) }
+    if must is .Some(m) { names_resolve_all(mut c, p.rest, m, mut r, bare); return true }
     names_bare(mut c, p.rest, mut r, bare)
     let buf = std.bytes.Bytes.zeroed(256)
     for w in p.rest {
         let n = names_link(cpath(w), mut buf)
         if n < 0 {
-            if !names_failed(mut c, mut r, w, (0 - n).to_i32()) { return false }
+            names_failed(mut c, mut r, w, (0 - n).to_i32())
         } else {
             names_print(mut c, r, buf.view_range(0, n.to_u64()))
         }
@@ -117,7 +123,7 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "quiet", takes: .Nothing, id: 'q' }, Long { name: "strip", takes: .Nothing, id: 's' },
         Long { name: "no-symlinks", takes: .Nothing, id: 's' }, Long { name: "relative-to", takes: .Value, id: 'r' },
         Long { name: "relative-base", takes: .Value, id: 'b' }, Long { name: "zero", takes: .Nothing, id: 'z' }]
-    let .Some(p) = parse(c.words, 1, b"emLPqsz", longs) else { return false }
+    let .Some(p) = demand(mut c, 1, b"emLPqsz", longs, REALPATH_HELP, 1) else { return true }
     let must: Must = .Parents
     let mode: u8 = 'P'
     let relative: Option<std.bytes.Bytes> = .None
@@ -130,35 +136,31 @@ pub fn realpath(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             'P' | 'L' | 's' => mode = h.id
             'q' => { r.loud = false }
             'r' | 'b' => {
-                let .Some(v) = h.value else { return false }
+                let v: std.bytes.Bytes = h.value ?? std.bytes.Bytes.new()
                 if h.id == 'r' { relative = .Some(v.clone()) } else { base = .Some(v.clone()) }
             }
-            'z' => { r.end = .Some(0) }
-            _ => return false
+            _ => { r.end = .Some(0) }
         }
     }
-    if p.rest.len() == 0 { return false }
-    let empty = false
+    if p.rest.len() == 0 { return usage(mut c, "missing operand", 1) }
     if mode == 'L' {
         must = match must { .All => .LogicalAll, .Parents => .LogicalParents, _ => .LogicalMissing }
     } else if mode == 's' {
-        // Buffer even -ms with empty operands so a later failure can still hand over.
-        for name in p.rest { if name.len() == 0 { empty = true; break } }
         must = match must { .All => .LexicalAll, .Parents => .LexicalLast, _ => .Lexical }
     }
-    if empty || mode == 'L' || must == .LexicalLast || must == .LexicalAll ||
-        relative is .Some(_) || base is .Some(_) {
-        return names_buffered(mut c, p.rest, relative, base, must, r)
-    }
-    names_resolve_all(mut c, p.rest, must, mut r, false)
+    if relative is .Some(_) || base is .Some(_) { names_from(mut c, p.rest, relative, base, must, mut r) } else { names_resolve_all(mut c, p.rest, must, mut r, false) }
+    true
 }
 
-/// Only -e requires the reference path to be an existing directory.
-priv fn names_reference(name: [u8], must: Must, here: [u8], mut path: std.bytes.Bytes, mut buf: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
-    if names_resolve(name, must, here, mut path, mut buf) != 0 { return false }
-    if must != .All && must != .LexicalAll && must != .LogicalAll { return true }
-    let .Some(info) = path_info(path) else { return false }
-    info.mode >> 12 == 4
+/// Finds the folder that paths are to be told from. Only -e requires that it is one. False after saying why not.
+priv fn names_reference(mut c: Ctx, name: [u8], must: Must, here: [u8], mut path: std.bytes.Bytes, mut buf: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    let code = names_resolve(name, must, here, mut path, mut buf)
+    if code == ENDLESS { code = ELOOP }
+    if code == 0 && (must == .All || must == .LexicalAll || must == .LogicalAll) {
+        if path_info(path) is .Some(info) { if info.mode >> 12 != 4 { code = ENOTDIR } } else { code = ENOENT }
+    }
+    if code != 0 { c.complain(quoted(name, false), code) }
+    code == 0
 }
 
 /// A missing boundary or the root includes every canonical path.
@@ -167,39 +169,27 @@ priv fn names_inside(boundary: [u8], path: [u8]) -> bool {
         (path.len() == boundary.len() || path[boundary.len()] == '/'))
 }
 
-/// Leave the entire invocation to the original if any path needs a diagnostic.
-priv fn names_buffered(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option<std.bytes.Bytes>, base: Option<std.bytes.Bytes>, must: Must, r: NameRun) -> bool needs { Sys, std.os.Libc } {
-    let .Some(here) = names_cwd() else { return false }
+/// Paths as they are seen from another folder.
+priv fn names_from(mut c: Ctx, names: Vec<std.bytes.Bytes>, relative: Option<std.bytes.Bytes>, base: Option<std.bytes.Bytes>, must: Must, mut r: NameRun) needs { Sys, std.os.Libc } {
+    let here = names_cwd() ?? std.bytes.Bytes.new()
+    let nowhere = here.len() == 0
     if here.len() == 1 { here.clear() }
     let buf = std.bytes.Bytes.zeroed(256)
-    let boundary = std.bytes.Bytes.new()
-    if base is .Some(b) && !names_reference(b, must, here, mut boundary, mut buf) { return false }
     let from = std.bytes.Bytes.new()
-    if relative is .Some(dir) {
-        if !names_reference(dir, must, here, mut from, mut buf) { return false }
-    } else { from = boundary.clone() }
+    if relative is .Some(dir) { if !names_reference(mut c, dir, must, here, mut from, mut buf) { return } }
+    let boundary = std.bytes.Bytes.new()
+    if base is .Some(b) { if !names_reference(mut c, b, must, here, mut boundary, mut buf) { return } }
+    if relative is .None { from = boundary.clone() }
     // Keep absolute paths without a reference or when the start is outside the boundary.
     let inside = from.len() > 0 && names_inside(boundary, from)
     let path = std.bytes.Bytes.new()
-    let out = std.bytes.Bytes.new()
-    let skipped = false
     for name in names {
-        let code = names_resolve(name, must, here, mut path, mut buf)
-        if !r.loud && (code == ENOTDIR || code == ENOENT || code == ELOOP) {
-            skipped = true
-            continue
-        }
-        if code != 0 { return false }
-        let start = out.len()
-        if inside && names_inside(boundary, path) { names_relative(mut out, from, path) }
-        else { out.push_bytes(path) }
-        if out.len() - start >= 4096 { return false }
-        out.push_byte(r.end ?? '\n')
-        if out.len() > 16 * 1024 * 1024 { return false }
+        let code = if nowhere && name.len() > 0 && name.byte(0) != '/' { ENOENT } else { names_resolve(name, must, here, mut path, mut buf) }
+        if code != 0 { names_failed(mut c, mut r, name, if code == ENDLESS { ELOOP } else { code }); continue }
+        if inside && names_inside(boundary, path) { names_relative(mut c.out, from, path) } else { c.out.push_bytes(path) }
+        c.out.push_byte(r.end ?? '\n')
+        c.room()
     }
-    if skipped { c.status = 1 }
-    c.put(out)
-    true
 }
 
 /// Both paths are absolute and canonical. Only whole components can be
@@ -241,23 +231,9 @@ priv fn names_print(mut c: Ctx, r: NameRun, name: [u8]) needs { Sys, std.os.Libc
     c.room()
 }
 
-/// Reports a name, or answers `false` when the original should run instead: it knows best how to
-/// quote an odd name, and as long as nothing has left this process it can still start over.
-priv fn names_failed(mut c: Ctx, mut r: NameRun, name: [u8], code: i32) -> bool needs { Sys, std.os.Libc } {
-    if r.loud {
-        if !r.said && !c.wrote && !names_plain(name) { return false }
-        c.complain(quoted(name, false), code)
-        r.said = true
-    }
+priv fn names_failed(mut c: Ctx, mut r: NameRun, name: [u8], code: i32) needs { Sys, std.os.Libc } {
+    if r.loud { c.complain(quoted(name, false), code); r.said = true }
     c.status = 1
-    true
-}
-
-priv fn names_plain(name: [u8]) -> bool {
-    for b in name {
-        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '_' || b == '-') { return false }
-    }
-    name.len() > 0
 }
 
 /// The physical current directory, including the slash at the root.
@@ -272,12 +248,13 @@ priv fn names_cwd() -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
     .Some(here)
 }
 
-priv fn names_resolve_all(mut c: Ctx, names: Vec<std.bytes.Bytes>, must: Must, mut r: NameRun, bare: bool) -> bool needs { Sys, std.os.Libc } {
+priv fn names_resolve_all(mut c: Ctx, names: Vec<std.bytes.Bytes>, must: Must, mut r: NameRun, bare: bool) needs { Sys, std.os.Libc } {
     let here = std.bytes.Bytes.new()
+    let nowhere = false
     for w in names {
         if w.len() == 0 || w.view_of()[0] == '/' { continue }
-        // Without a current folder every relative name fails, for reasons the original words.
-        let .Some(cwd) = names_cwd() else { return false }
+        // Without a current folder every relative name fails.
+        let .Some(cwd) = names_cwd() else { nowhere = true; break }
         if cwd.len() > 1 { here = move cwd }
         break
     }
@@ -285,15 +262,9 @@ priv fn names_resolve_all(mut c: Ctx, names: Vec<std.bytes.Bytes>, must: Must, m
     let buf = std.bytes.Bytes.zeroed(256)
     let path = std.bytes.Bytes.with_capacity(256)
     for w in names {
-        let code = names_resolve(w, must, here, mut path, mut buf)
-        if code == ENDLESS && !r.said && !c.wrote { return false }
-        if code != 0 {
-            if !names_failed(mut c, mut r, w, if code == ENDLESS { ELOOP } else { code }) { return false }
-        } else {
-            names_print(mut c, r, path)
-        }
+        let code = if nowhere && w.len() > 0 && w.byte(0) != '/' { ENOENT } else { names_resolve(w, must, here, mut path, mut buf) }
+        if code != 0 { names_failed(mut c, mut r, w, if code == ENDLESS { ELOOP } else { code }) } else { names_print(mut c, r, path) }
     }
-    true
 }
 
 priv const EINVAL: i32 = 22

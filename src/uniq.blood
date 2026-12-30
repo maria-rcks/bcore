@@ -1,5 +1,4 @@
-/// `uniq`: groups of neighbouring lines that are alike. An output file, `-N`, `+N` and, in UTF-8, `-w`
-/// go to the original.
+/// `uniq`: groups of neighbouring lines that are alike.
 namespace bcore
 
 /// Which lines come out, and what stands around a group of them.
@@ -24,6 +23,8 @@ priv struct Uniq {
     wide: bool = false
 }
 
+priv const UNIQ_HELP: str = "Usage: uniq [OPTION]... [INPUT [OUTPUT]]\nWrite one line for each group of neighbouring lines that are alike.\n\n  -c, --count  how many there were; -d, --repeated  only groups of several; -u, --unique  only single lines\n  -D, --all-repeated[=none|prepend|separate]  all lines of groups of several\n      --group[=separate|prepend|append|both]  all lines, with empty ones between groups\n  -f, --skip-fields=N; -s, --skip-chars=N  what not to compare at the start of lines\n  -w, --check-chars=N  compare N bytes at most; -i, --ignore-case\n  -z, --zero-terminated  lines end in a NUL\n"
+
 pub fn uniq(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs: [Long; 10] = [
         Long { name: "count", takes: .Nothing, id: 'c' }, Long { name: "repeated", takes: .Nothing, id: 'd' },
@@ -32,10 +33,11 @@ pub fn uniq(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         Long { name: "zero-terminated", takes: .Nothing, id: 'z' }, Long { name: "skip-fields", takes: .Value, id: 'f' },
         Long { name: "skip-chars", takes: .Value, id: 's' }, Long { name: "check-chars", takes: .Value, id: 'w' },
     ]
-    let .Some(p) = parse(c.words, 1, b"cdDuizf:s:w:", longs) else { return false }
-    // Which lines count as alike can also depend on the order a locale sorts in.
-    let .Some(wide) = utf8_locale() else { return false }
-    if !order_known() { return false }
+    // `-3` is an old way to write `-f 3`. The digits of one number may even stand apart.
+    let shorts = b"0123456789cdDuizf:s:w:"
+    let p = demand_part(c, 1, shorts, longs)
+    let wide = utf8_locale() ?? false
+    let figures = false
     let u = Uniq { wide }
     for h in p.hits {
         match h.id {
@@ -49,26 +51,50 @@ pub fn uniq(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
                 if group { u.grouped = true } else { u.all = true }
                 u.gap = if group { .Between } else { .Never }
                 if h.value is .Some(v) {
-                    let .Some(gap) = uniq_gap(v, group) else { return false }
-                    u.gap = gap
+                    let found = if group { choice(mut c, v, ["prepend", "append", "separate", "both"], "--group", 1) } else { choice(mut c, v, ["none", "prepend", "separate"], "--all-repeated", 1) }
+                    let .Some(k) = found else { return true }
+                    u.gap = if group { [UniqGap.Before, UniqGap.After, UniqGap.Between, UniqGap.Around][k] } else { [UniqGap.Never, UniqGap.Before, UniqGap.Between][k] }
                 }
             }
             _ => {
-                let .Some(v) = h.value else { return false }
-                for b in v.view_of() { if b < '0' || b > '9' { return false } }
-                let .Some(n) = count_of(v) else { return false }
-                if h.id == 'f' { u.fields = n } else if h.id == 's' { u.chars = n } else { u.most = n; if wide { return false } }
+                let .Some(v) = h.value else {
+                    // A digit goes behind the ones before it.
+                    if !figures { u.fields = 0; figures = true }
+                    u.fields = if u.fields > 1 << 58 { std.u64.MAX } else { u.fields * 10 + (h.id - '0').to_u64() }
+                    continue
+                }
+                let last: u8 = if v.len() == 0 { 0 } else { v.byte(v.len() - 1) }
+                let n = count_of(v)
+                if n is .None || last < '0' || last > '9' {
+                    let m = own(v)
+                    m.push_str(if h.id == 'f' { ": invalid number of fields to skip" } else if h.id == 's' { ": invalid number of bytes to skip" } else { ": invalid number of bytes to compare" })
+                    c.complain(m, 0)
+                    return true
+                }
+                let size = n ?? 0
+                if h.id == 'f' { u.fields = size; figures = false } else if h.id == 's' { u.chars = size } else { u.most = size }
             }
         }
     }
-    if u.grouped && (u.count || u.all || !u.single || !u.many) { return false }
-    if u.all && u.count { return false }
-    if p.rest.len() > 1 { return false }
+    if p.broken { return refuse(mut c, 1, shorts, longs, UNIQ_HELP, 1) }
+    // `+3` is as old, for `-s 3`.
+    let names: Vec<std.bytes.Bytes> = []
+    for w in p.rest {
+        if w.len() > 1 && w.byte(0) == '+' && lines_digits(w, 1) == w.len() && !(env_get("_POSIX2_VERSION\0") is .Some(_)) { u.chars = count_of(w) ?? 0 } else { names.push(w.clone()) }
+    }
+    p.rest = move names
+    if p.rest.len() > 2 { let m = own(b"extra operand "); m.push_bytes(said(p.rest[2])); return usage(mut c, m, 1) }
+    if u.grouped && (u.count || u.all || !u.single || !u.many) { return usage(mut c, "--group is mutually exclusive with -c/-d/-D/-u", 1) }
+    if u.all && u.count { return usage(mut c, "printing all duplicated lines and repeat counts is meaningless", 1) }
     if p.rest.len() == 0 { p.rest.push(own(b"-")) }
     let name = p.rest[0].clone()
-    // `+N` is an old way to write `-s N`.
-    if name.len() > 1 && name.view_of()[0] == '+' { return false }
     let .Open(fd) = c.open(name, .Bare) else { return true }
+    if p.rest.len() == 2 && !std.bytes.eq(p.rest[1], b"-") {
+        let out = files_open(HERE, p.rest[1], O_WRONLY | O_CREAT | O_TRUNC, 0x1b6)
+        if out < 0 { c.complain(quoted(p.rest[1], false), -out); return true }
+        let _ = try { Sys.sys_dup2(out, 1)? } catch { std.os.Errno { code } => code }
+        let _ = Sys.sys_close(out)
+    }
     let r = Reader.new(fd)
     let failed: i32 = try {
         if u.grouped || u.all { uniq_groups(mut c, mut r, u)? } else { uniq_firsts(mut c, mut r, u)? }
@@ -80,23 +106,6 @@ pub fn uniq(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         c.die(m, failed)
     }
     true
-}
-
-/// How `--all-repeated` or `--group` sets groups apart. A word may be shortened, and all of them
-/// begin with different letters.
-priv fn uniq_gap(word: [u8], group: bool) -> Option<UniqGap> {
-    if word.len() == 0 { return .None }
-    if uniq_short(word, "separate") { return .Some(.Between) }
-    if uniq_short(word, "prepend") { return .Some(.Before) }
-    if !group && uniq_short(word, "none") { return .Some(.Never) }
-    if group && uniq_short(word, "append") { return .Some(.After) }
-    if group && uniq_short(word, "both") { return .Some(.Around) }
-    .None
-}
-
-priv fn uniq_short(word: [u8], full: str) -> bool {
-    let f: [u8] = full
-    std.bytes.starts_with(f, word)
 }
 
 /// One line for each group: its first.
@@ -221,8 +230,15 @@ priv fn uniq_part(d: [u8], u: Uniq) -> (u64, u64) {
         at += if n == 0 { 1 } else { n }
         k += 1
     }
-    let len = d.len() - at
-    (at, if u.most < len { u.most } else { len })
+    if !u.wide || u.most == std.u64.MAX { return (at, if u.most < d.len() - at { u.most } else { d.len() - at }) }
+    let end = at
+    k = 0
+    while k < u.most && end < d.len() {
+        let n: u64 = if d[end] >= 0x80 { wc_char(d, end) } else { 1 }
+        end += if n == 0 { 1 } else { n }
+        k += 1
+    }
+    (at, end - at)
 }
 
 /// How many bytes the blank at `at` has, or 0. In UTF-8 the wider blanks count, except U+2007 and
