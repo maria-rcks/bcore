@@ -114,7 +114,10 @@ pub fn uname(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
 }
 
 priv fn info_try(mut c: Ctx, mut message: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
-    message.push_str("\nTry '")
+    message.push_byte('\n')
+    // This one comes from another package, where the hint begins with the name, too.
+    if std.bytes.eq(c.tool, b"cmp") { message.push_bytes(c.words[0]); message.push_str(": ") }
+    message.push_str("Try '")
     // GNU keeps argv[0] in the option error but strips libtool's /.libs/ and lt- in the hint.
     let name = c.words[0].view_of()
     let from: u64 = 0

@@ -11,7 +11,7 @@ change.py crash OURS ORIGINALS [DIR]           kills both at every file operatio
 """
 import collections, hashlib, multiprocessing as mp, os, pty, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 STRACE = shutil.which("strace") or "strace"
-TOOLS = ["mkdir", "touch", "tee", "ln", "chmod", "chown", "cp", "mv", "rm"]
+TOOLS = ["mkdir", "rmdir", "touch", "tee", "ln", "chmod", "chown", "cp", "mv", "rm"]
 
 def setup(d, r):
     os.makedirs(d + "/dir/sub/deep"); os.makedirs(d + "/full/x"); os.mkdir(d + "/shut"); os.mkdir(d + "/other")
@@ -78,9 +78,10 @@ def gen(t, r):
         if r.random() < .3: return r.choice(["755", "644", "0600", "4755", "00755", "1777", "2755", "6755", "0", "7", "00644", "77", "02755", "=755", "+22", "-111", "=0644", "8", "77777", "", "755x", "u=7"])
         return ",".join("".join(r.choices("ugoa", k=r.choice([0, 1, 1, 1, 2]))) + "".join(r.choice("+-=") + r.choice(["r", "w", "x", "rw", "rx", "rwx", "X", "s", "t", "st", "u", "g", "o", "", "wX", "rwxst"]) for _ in range(r.choice([1, 1, 1, 2]))) for _ in range(r.choice([1, 1, 1, 2, 3])))
     if t == "mkdir": return mix("-p", "-p", "-p", "-v", "-m 700", "--parents", "-pv", "-m " + (mode() or "755"), "--mode=" + mode(), "-m 1777", "--context=x", "-Z", "--bogus") + r.choice([some(), ["new/x/y"], ["-p", "new/x/y", "other/q/r"], ["dir/n1", "dir/n1/n2"], ["-p", "a/x"], ["-p", "dlink/p/q"], ["-p", "new//a/./b/"], ["-p", "gone/x/../y"]])
-    if t == "touch": return opt("-c", "-c", "-t 202001020304", "-r a", "-m", "-h", "-d 2020-01-01") + some()
-    if t == "tee": return opt("-a", "-a", "-i", "--append") + [x for x in some() if x != "pipe"]
-    if t == "ln": return opt("-s", "-s", "-sf", "-sfn", "-f", "-n", "-v", "-snf") + two()
+    if t == "touch": return mix("-c", "-c", "-t 202001020304", "-t 01020304.05", "-t 6901020304", "-t x", "-r a", "-r link", "-r none", "-m", "-a", "-h", "-d 2020-01-01", "-d 2020-01-01T10:20:30.5Z", "-d x", "-d @5", "--time=atime", "--time=x", "-f", "--no-cr", "--bogus") + (["-r", "a", "-d", r.choice(["+1 day", "-3 hours", "12:00"])] if r.random() < .1 else []) + some()
+    if t == "tee": return mix("-a", "-a", "-i", "-p", "--append", "--output-error", "--output-error=exit", "--output-error=warn", "--output-error=x", "--bogus") + [x for x in some() if x != "pipe"]
+    if t == "rmdir": return mix("-p", "-v", "-pv", "--ignore-fail-on-non-empty", "--parents", "--bogus") + r.choice([some(), some(), ["dir/in", "dir"], ["full/./x/.."], ["dir/sub/deep/"]])
+    if t == "ln": return mix("-s", "-s", "-s", "-sf", "-sfn", "-f", "-n", "-v", "-v", "-snf", "-sr", "-r", "-T", "-b", "-i", "-L", "-P", "-d", "-S .old", "--backup=numbered", "--backup=simple", "--bogus") + r.choice([[], [], [], ["-t", r.choice(["other", "dir", "full", "dlink", n()])]]) + r.choice([two(), two(), two(), [n()]])
     if t == "chmod":
         o = mix("-R", "-R", "-R", "-v", "-v", "-c", "-f", "-h", "-H", "-L", "-RP", "--dereference", "--no-dereference", "--preserve-root", "--bogus", "-Rv", "-Rc", "--rec")
         return o + r.choice([[mode()]] * 5 + [["-w"], ["-x"], ["-rwx"], ["-r,+w"], ["--reference=" + n()], ["--", mode()]]) + some()

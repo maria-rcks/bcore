@@ -1,8 +1,4 @@
-/// The commands that change files besides `cp`, `mv` and `rm`: `mkdir`, `touch`, `mktemp`, `tee`, `ln` and `chmod`.
-///
-/// At the first unhandled case the original gets the operand at hand
-/// and all after it, so every operand is finished, untouched or safe to do again by then. What the
-/// original would remember from earlier operands is checked before anything changes.
+/// The small commands that change files: `touch`, `mktemp`, `tee`, `ln` and `rmdir`.
 namespace bcore
 
 // Every flag and number here is Linux's.
@@ -33,38 +29,6 @@ priv const EEXIST: i32 = 17
 priv const EISDIR: i32 = 21
 priv const EPIPE: i32 = 32
 priv const ENOTEMPTY: i32 = 39
-
-pub fn touch(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    if std.os.target() is .Linux { return touch_run(mut c) }
-    false
-}
-
-pub fn mktemp(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    if std.os.target() is .Linux { return mktemp_run(mut c) }
-    false
-}
-
-pub fn tee(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    if std.os.target() is .Linux { return tee_run(mut c) }
-    false
-}
-
-pub fn ln(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    if std.os.target() is .Linux { return ln_run(mut c) }
-    false
-}
-
-/// Leaves the operands from `from` on to the original, after the first `keep`, which it needs every time.
-priv fn files_hand(mut c: Ctx, opts: str, keep: u64, rest: Vec<std.bytes.Bytes>, from: u64) -> bool {
-    if from == keep { return false }
-    let words: Vec<std.bytes.Bytes> = [c.words[0].clone()]
-    if opts.len() > 0 { words.push(own(opts)) }
-    words.push(own(b"--"))
-    for i in 0..keep { words.push(rest[i].clone()) }
-    for i in from..rest.len() { words.push(rest[i].clone()) }
-    c.words = move words
-    false
-}
 
 /// What a name leads to, or the error that says why it leads nowhere.
 @derive(Copy)
@@ -126,24 +90,6 @@ priv fn files_base(path: [u8]) -> std.bytes.Bytes {
     own(name)
 }
 
-/// Whether two of the operands before the last may end up as one file in a folder. Some disks take
-/// names for the same that differ in case, in letters past ASCII, in dots at the end or by a short form with `~1`.
-priv fn files_clash(rest: Vec<std.bytes.Bytes>) -> bool {
-    let seen = Set.new<str>()
-    for i in 0..rest.len() - 1 {
-        let name = files_base(rest[i])
-        let len = name.len()
-        while len > 0 && (name.view_of()[len - 1] == '.' || name.view_of()[len - 1] == ' ') { len -= 1 }
-        let plain = std.bytes.Bytes.with_capacity(len)
-        for b in name.view_of()[0..len] {
-            if b > 127 || b == '~' { return true }
-            plain.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
-        }
-        if !seen.insert(plain.to_str() ?? "") { return true }
-    }
-    false
-}
-
 /// Appends `n` letters and digits nobody can guess.
 priv fn files_random(mut b: std.bytes.Bytes, n: u64) -> bool needs { Sys, std.os.Libc } {
     let letters: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -186,71 +132,214 @@ priv fn mkdir_all(name: [u8]) -> bool needs { Sys, std.os.Libc } {
     code == 0 || code == EEXIST && files_folder(files_look(HERE, name, 0))
 }
 
-priv fn touch_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    let longs = [Long { name: "no-create", takes: .Nothing, id: 'c' }, Long { name: "no-dereference", takes: .Nothing, id: 'h' }]
-    let .Some(p) = parse(c.words, 1, b"c", longs) else { return false }
-    for h in p.hits { if h.id != 'c' { return false } }
-    let make = p.hits.len() == 0
-    if p.rest.len() == 0 { return false }
-    // An old standard reads a first name of digits as a date.
-    if env_get("_POSIX2_VERSION\0") is .Some(_) { return false }
-    for i in 0..p.rest.len() {
-        let name: [u8] = p.rest[i]
-        let done = !std.bytes.eq(name, b"-")
-        if done && make {
+priv const TOUCH_HELP: str = "Usage: touch [OPTION]... FILE...\nSet the times of each FILE to now, and make those that aren't there. - is what standard output goes to.\n\n  -a; -m; --time=atime|mtime  only the time of access, or of change\n  -c, --no-create  make none; -h, --no-dereference  links themselves\n  -d, --date=TEXT  this time, as date reads it; -r, --reference=FILE  the times of FILE\n  -t [[CC]YY]MMDDhhmm[.ss]  this time; -f  nothing\n"
+
+pub fn touch(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "time", takes: .Value, id: 1 }, Long { name: "no-create", takes: .Nothing, id: 'c' }, Long { name: "date", takes: .Value, id: 'd' },
+        Long { name: "reference", takes: .Value, id: 'r' }, Long { name: "no-dereference", takes: .Nothing, id: 'h' },
+    ]
+    let p = demand_part(c, 1, b"acd:fhmr:t:", longs)
+    let make = true
+    let link = false
+    // Which of both times: access and change.
+    let some: [bool; 2] = [false, false]
+    let text: Option<std.bytes.Bytes> = .None
+    let like: Option<std.bytes.Bytes> = .None
+    let stamp: Option<i64> = .None
+    let zone: Option<Zone> = .None
+    for h in p.hits {
+        match h.id {
+            'a' => some[0] = true
+            'm' => some[1] = true
+            'c' => make = false
+            'h' => link = true
+            'd' => text = h.value.clone()
+            'r' => like = h.value.clone()
+            't' => {
+                if zone is .None { zone = .Some(zone_load(env_get("TZ\0"))) }
+                let v = own(h.value ?? std.bytes.Bytes.new())
+                let found: Option<i64> = .None
+                if zone is .Some(z) { found = touch_stamp(v, z) }
+                if found is .None { return misread(mut c, "invalid date format ", v, 0) }
+                stamp = found
+            }
+            1 => { let .Some(k) = choice(mut c, h.value ?? std.bytes.Bytes.new(), ["atime|access|use", "mtime|modify"], "--time", 1) else { return true }; some[k] = true }
+            _ => {}
+        }
+    }
+    if p.broken { return refuse(mut c, 1, b"acd:fhmr:t:", longs, TOUCH_HELP, 1) }
+    if !some[0] && !some[1] { some = [true, true] }
+    if stamp is .Some(_) && (text is .Some(_) || like is .Some(_)) { return usage(mut c, "cannot specify times from more than one source", 1) }
+    // Seconds and nanoseconds of both. These ones stand for now and for leaving it.
+    let now: i64 = (1 << 30) - 1
+    let keep: i64 = (1 << 30) - 2
+    let times: [i64; 4] = [0, now, 0, now]
+    if stamp is .Some(at) { times = [at, 0, at, 0] }
+    if like is .Some(name) {
+        let a = cp_look(HERE, cpath(name), if link { NO_FOLLOW } else { 0 })
+        if a.code != 0 { let m = own(b"failed to get attributes of "); m.push_bytes(quoted(name, true)); c.complain(m, a.code); return true }
+        times = a.times
+    }
+    if text is .Some(t) {
+        let z = zone_load(env_get("TZ\0"))
+        let base = std.os.Timespec { sec: 0, nsec: 0 }
+        let _ = clock_now(0, mut base)
+        for k in 0..2 {
+            // What the text leaves open comes from the other file, or is now.
+            let from = if like is .Some(_) { std.os.Timespec { sec: times[k * 2], nsec: times[k * 2 + 1] } } else { base }
+            let .Some(at) = date_read(t, z, from) else { return misread(mut c, "invalid date format ", t, 0) }
+            times[k * 2] = at.sec
+            times[k * 2 + 1] = at.nsec
+        }
+    }
+    let plain = text is .None && like is .None && stamp is .None
+    for k in 0..2 { if !some[k] { times[k * 2] = 0; times[k * 2 + 1] = keep } }
+    if p.rest.len() == 0 { return usage(mut c, "missing file operand", 1) }
+    for name in p.rest {
+        let stdout = std.bytes.eq(name, b"-")
+        let opened: i32 = 0
+        if !stdout && make && !link {
             // Whoever watches the file hears of it being opened and closed, as with the original.
             let fd = files_open(HERE, name, O_WRONLY | O_CREAT | O_NOCTTY | O_NONBLOCK, 0x1b6)
-            if fd >= 0 { let _ = Sys.sys_close(fd) }
+            if fd >= 0 { let _ = Sys.sys_close(fd) } else { opened = -fd }
         }
-        if done {
-            let path = cpath(name)
-            let code: i32 = try { Sys.sys_utimens(HERE, path.view_of(), 0, 0)? } catch { std.os.Errno { code } => code }
-            done = code == 0 || code == ENOENT && !make
-        }
-        if !done { return files_hand(mut c, if make { "" } else { "-c" }, 0, p.rest, i) }
+        let path = if stdout { own(b"\0") } else { cpath(name) }
+        let code: i32 = try {
+            if stdout { Sys.sys_times_set_fd(1, times)? } else if plain && some[0] && some[1] && !link { Sys.sys_utimens(HERE, path.view_of(), 0, 0)? } else { Sys.sys_times_set(HERE, path, times, if link { NO_FOLLOW } else { 0 })? }
+        } catch { std.os.Errno { code } => code }
+        if code == 0 || code == 9 && stdout && !make || code == ENOENT && !make { continue }
+        // Why it couldn't be made says more, unless it was never to be a file: a folder, or a name with a slash behind it.
+        let touched = opened != 0 && opened != EISDIR && !(opened == EINVAL && files_folder(files_look(HERE, name, 0)))
+        let m = own(if touched { "cannot touch " } else { "setting times of " })
+        m.push_bytes(quoted(name, true))
+        c.complain(m, if touched { opened } else { code })
     }
     true
 }
 
-priv fn mktemp_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    let longs = [Long { name: "directory", takes: .Nothing, id: 'd' }, Long { name: "dry-run", takes: .Nothing, id: 'u' }]
-    let .Some(p) = parse(c.words, 1, b"d", longs) else { return false }
-    for h in p.hits { if h.id != 'd' { return false } }
-    let folder = p.hits.len() > 0
-    if p.rest.len() > 1 { return false }
-    let form = std.bytes.Bytes.new()
-    if p.rest.len() == 1 {
-        form.push_bytes(p.rest[0])
-    } else {
-        if env_get("TMPDIR\0") is .Some(d) && d.len() > 0 { form.push_bytes(d) } else { form.push_str("/tmp") }
-        while form.len() > 1 && form.view_of()[form.len() - 1] == '/' { form.truncate(form.len() - 1) }
-        if form.view_of()[form.len() - 1] != '/' { form.push_byte('/') }
-        form.push_str("tmp.XXXXXXXXXX")
+/// `[[CC]YY]MMDDhhmm[.ss]`.
+priv fn touch_stamp(t: [u8], zone: Zone) -> Option<i64> needs { Sys, std.os.Libc } {
+    let end = std.bytes.find_byte(t, 0, t.len(), '.')
+    if lines_digits(t, 0) != end || end != 8 && end != 10 && end != 12 { return .None }
+    let now = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = clock_now(0, mut now)
+    // The other tool has the year behind the rest.
+    let turned = own(t[end - 8..end])
+    turned.push_bytes(t[..end - 8])
+    turned.push_bytes(t[end..])
+    // A leap second counts as the one before it.
+    if turned.len() >= 3 && std.bytes.eq(turned.view_range(turned.len() - 3, turned.len()), b".60") { let k = turned.len() - 2; turned.set(k, '5'); turned.set(k + 1, '9'); let at = date_digits(turned, zone, now)?; return .Some(at.sec + 1) }
+    let at = date_digits(turned, zone, now)?
+    .Some(at.sec)
+}
+
+priv const MKTEMP_HELP: str = "Usage: mktemp [OPTION]... [TEMPLATE]\nMake a file or folder that nobody else has or may open, and print its name.\nThe last Xs of TEMPLATE, three or more, become letters nobody can guess. Without one it is tmp.XXXXXXXXXX in $$TMPDIR or /tmp.\n\n  -d, --directory  a folder; -u, --dry-run  only print a name; -q, --quiet  say nothing about failures\n      --suffix=TEXT  what comes behind the Xs\n  -p DIR, --tmpdir[=DIR]  in DIR, or $$TMPDIR, or /tmp; -t  the same, with $$TMPDIR first\n"
+
+pub fn mktemp(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "directory", takes: .Nothing, id: 'd' }, Long { name: "quiet", takes: .Nothing, id: 'q' }, Long { name: "dry-run", takes: .Nothing, id: 'u' },
+        Long { name: "suffix", takes: .Value, id: 1 }, Long { name: "tmpdir", takes: .Maybe, id: 'p' },
+    ]
+    let p = demand_part(c, 1, b"dp:qtuV", longs)
+    let folder = false
+    let quiet = false
+    let dry = false
+    let old = false
+    let inside = false
+    let suffix: Option<std.bytes.Bytes> = .None
+    let place: Option<std.bytes.Bytes> = .None
+    for h in p.hits {
+        match h.id {
+            'd' => folder = true
+            'q' => quiet = true
+            'u' => dry = true
+            't' => { old = true; inside = true }
+            'V' => { c.put(b"mktemp (bcore)\n"); return true }
+            1 => suffix = h.value.clone()
+            _ => { inside = true; place = h.value.clone() }
+        }
     }
-    let text: [u8] = form.view_of()
-    let .Some(last) = std.bytes.rfind_byte(text, 'X') else { return false }
-    let from = last
-    while from > 0 && text[from - 1] == 'X' { from -= 1 }
-    let tail = text[last + 1..]
-    if last + 1 - from < 3 || std.bytes.rfind_byte(tail, '/') is .Some(_) { return false }
-    let name = std.bytes.Bytes.with_capacity(text.len() + 1)
-    let made = false
+    if p.broken { return refuse(mut c, 1, b"dp:qtuV", longs, MKTEMP_HELP, 1) }
+    if p.rest.len() > 1 { return usage(mut c, "too many templates", 1) }
+    let form = if p.rest.len() == 1 { p.rest[0].clone() } else { own(b"tmp.XXXXXXXXXX") }
+    if p.rest.len() == 0 { inside = true }
+    let last = std.bytes.rfind_byte(form, 'X')
+    if suffix is .Some(s) {
+        if form.len() == 0 || form.byte(form.len() - 1) != 'X' {
+            let m = own(b"with --suffix, template ")
+            m.push_bytes(said(form))
+            m.push_str(" must end in X")
+            c.complain(m, 0)
+            return true
+        }
+        form.push_bytes(s)
+    }
+    let to: u64 = if last is .Some(k) { k + 1 } else { 0 }
+    if suffix is .None && last is .Some(_) { suffix = .Some(own(form.view_range(to, form.len()))) }
+    if suffix is .Some(s) && std.bytes.find_byte(s, 0, s.len(), '/') < s.len() {
+        let m = own(b"invalid suffix ")
+        m.push_bytes(said(s))
+        m.push_str(", contains directory separator")
+        c.complain(m, 0)
+        return true
+    }
+    let from = to
+    while from > 0 && form.byte(from - 1) == 'X' { from -= 1 }
+    if to - from < 3 { return misread(mut c, "too few X's in template ", form, 0) }
+    if inside {
+        let home: Option<std.bytes.Bytes> = .None
+        if env_get("TMPDIR\0") is .Some(d) && d.len() > 0 { home = .Some(d.clone()) }
+        let dir = own(b"/tmp")
+        if old {
+            if std.bytes.find_byte(form, 0, form.len(), '/') < form.len() {
+                let m = own(b"invalid template, ")
+                m.push_bytes(said(form))
+                m.push_str(", contains directory separator")
+                c.complain(m, 0)
+                return true
+            }
+            if home is .Some(d) { dir = d.clone() } else if place is .Some(d) && d.len() > 0 { dir = d.clone() }
+        } else {
+            if place is .Some(d) && d.len() > 0 { dir = d.clone() } else if home is .Some(d) { dir = d.clone() }
+            if form.byte(0) == '/' {
+                let m = own(b"invalid template, ")
+                m.push_bytes(said(form))
+                m.push_str("; with --tmpdir, it may not be absolute")
+                c.complain(m, 0)
+                return true
+            }
+        }
+        while dir.len() > 1 && dir.byte(dir.len() - 1) == '/' { dir.truncate(dir.len() - 1) }
+        if dir.byte(dir.len() - 1) != '/' { dir.push_byte('/') }
+        from += dir.len()
+        to += dir.len()
+        dir.push_bytes(form)
+        form = move dir
+    }
+    let name = std.bytes.Bytes.with_capacity(form.len() + 1)
+    let failed = EEXIST
     for _try in 0..1000 {
         name.clear()
-        name.push_bytes(text[0..from])
-        if !files_random(mut name, last + 1 - from) { return false }
-        name.push_bytes(tail)
-        let code: i32 = if folder { files_mkdir(name, 0x1c0) } else {
+        name.push_bytes(form.view_range(0, from))
+        if !files_random(mut name, to - from) { failed = 5; break }
+        name.push_bytes(form.view_range(to, form.len()))
+        if dry { failed = if files_look(HERE, name, NO_FOLLOW).code == 0 { EEXIST } else { 0 } }
+        else if folder { failed = files_mkdir(name, 0x1c0) } else {
             let fd = files_open(HERE, name, O_RDWR | O_CREAT | O_EXCL, 0x180)
             if fd >= 0 { let _ = Sys.sys_close(fd) }
-            if fd >= 0 { 0 } else { -fd }
+            failed = if fd >= 0 { 0 } else { -fd }
         }
-        made = code == 0
-        if code != EEXIST { break }
+        if failed != EEXIST { break }
     }
-    if !made { return false }
+    if failed != 0 {
+        c.status = 1
+        if !quiet { let _ = misread(mut c, if folder { "failed to create directory via template " } else { "failed to create file via template " }, form, failed) }
+        return true
+    }
     c.out.push_bytes(name)
     c.out.push_byte('\n')
+    if dry { return true }
     // With nobody left to read the name, nothing may stay behind: outlive the signal and clean up first.
     let before = Sys.sys_signal(13, 1)
     let code = c.try_flush()
@@ -263,9 +352,32 @@ priv fn mktemp_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     true
 }
 
-priv fn tee_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    let .Some(p) = parse(c.words, 1, b"a", [Long { name: "append", takes: .Nothing, id: 'a' }]) else { return false }
-    let how = O_WRONLY | O_CREAT | (if p.hits.len() > 0 { O_APPEND } else { O_TRUNC })
+priv const TEE_HELP: str = "Usage: tee [OPTION]... [FILE]...\nCopy standard input to each FILE and to standard output.\n\n  -a, --append  behind what is there; -i, --ignore-interrupts\n  -p  as --output-error=warn-nopipe\n      --output-error[=warn|warn-nopipe|exit|exit-nopipe]  go on or end when an output fails, also a pipe or not\n"
+
+pub fn tee(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [Long { name: "append", takes: .Nothing, id: 'a' }, Long { name: "ignore-interrupts", takes: .Nothing, id: 'i' }, Long { name: "output-error", takes: .Maybe, id: 1 }]
+    let p = demand_part(c, 1, b"aip", longs)
+    let append = false
+    // Whether a failure ends everything, whether that of a pipe is told, and whether the signal for one is off.
+    let ends = false
+    let pipes = false
+    let deaf = false
+    for h in p.hits {
+        match h.id {
+            'a' => append = true
+            'i' => { let _ = Sys.sys_signal(2, 1) }
+            _ => {
+                let k: u64 = 1
+                if h.value is .Some(v) { let .Some(n) = choice(mut c, v, ["warn", "warn-nopipe", "exit", "exit-nopipe"], "--output-error", 1) else { return true }; k = n }
+                deaf = true
+                pipes = k == 0 || k == 2
+                ends = k > 1
+            }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, b"aip", longs, TEE_HELP, 1) }
+    if deaf { let _ = Sys.sys_signal(13, 1) }
+    let how = O_WRONLY | O_CREAT | (if append { O_APPEND } else { O_TRUNC })
     // Standard output comes first; the rest are the operands that opened.
     let outs: Vec<i32> = [1]
     let names: Vec<std.bytes.Bytes> = [own(b"standard output")]
@@ -275,8 +387,8 @@ priv fn tee_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             outs.push(fd)
             names.push(name.clone())
         } else {
-            // The call stays here: whoever reads a named pipe that is open by now would see it end.
             c.complain(quoted(name, false), -fd)
+            if ends { return true }
         }
     }
     let live = outs.len()
@@ -300,7 +412,7 @@ priv fn tee_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             let code = tee_write(outs[k], buf)
             if code == 0 { continue }
             // Where a broken pipe isn't deadly it only ends that output.
-            if code != EPIPE { c.complain(quoted(names[k], k == 0), code) }
+            if code != EPIPE || pipes { c.complain(quoted(names[k], k == 0), code); if ends { return true } }
             if k > 0 { let _ = Sys.sys_close(outs[k]) }
             outs[k] = -1
             live -= 1
@@ -313,6 +425,269 @@ priv fn tee_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         if code != 0 { c.complain(quoted(names[k], false), code) }
     }
     true
+}
+
+priv const LN_HELP: str = "Usage: ln [OPTION]... [-T] TARGET NAME\n       ln [OPTION]... TARGET\n       ln [OPTION]... TARGET... DIRECTORY\n       ln [OPTION]... -t DIRECTORY TARGET...\nMake NAME another name for TARGET, or with -s a link to it.\n\n  -s, --symbolic; -r, --relative  told from where the link is\n  -f, --force  remove what is there; -i, --interactive  ask before\n  -n, --no-dereference  a NAME that links to a folder is just a link\n  -L, --logical; -P, --physical  what TARGET links to, or the link itself\n  -d, -F, --directory  let root try folders\n  -b, --backup[=none|simple|existing|numbered], -S, --suffix=TEXT  keep what was there\n  -t, --target-directory=DIRECTORY; -T, --no-target-directory\n  -v, --verbose\n"
+
+priv struct Ln {
+    soft: bool = false, relative: bool = false, force: bool = false, ask: bool = false, keep: bool = false, logical: bool = false, folders: bool = false, say: bool = false
+    many: bool = false, placed: Set<Vec<u8>>
+}
+
+pub fn ln(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "backup", takes: .Maybe, id: 'b' }, Long { name: "directory", takes: .Nothing, id: 'd' }, Long { name: "no-dereference", takes: .Nothing, id: 'n' },
+        Long { name: "no-target-directory", takes: .Nothing, id: 'T' }, Long { name: "force", takes: .Nothing, id: 'f' }, Long { name: "interactive", takes: .Nothing, id: 'i' },
+        Long { name: "suffix", takes: .Value, id: 'S' }, Long { name: "target-directory", takes: .Value, id: 't' }, Long { name: "logical", takes: .Nothing, id: 'L' },
+        Long { name: "physical", takes: .Nothing, id: 'P' }, Long { name: "relative", takes: .Nothing, id: 'r' }, Long { name: "symbolic", takes: .Nothing, id: 's' },
+        Long { name: "verbose", takes: .Nothing, id: 'v' },
+    ]
+    let shorts = b"bdfinrst:vFLPS:T"
+    let p = demand_part(c, 1, shorts, longs)
+    let o = Ln { placed: Set.new<Vec<u8>>() }
+    let backup: Option<std.bytes.Bytes> = .None
+    let suffix: Option<std.bytes.Bytes> = .None
+    let exact = false
+    let target: Option<std.bytes.Bytes> = .None
+    for h in p.hits {
+        match h.id {
+            's' => o.soft = true
+            'r' => o.relative = true
+            'f' => { o.force = true; o.ask = false }
+            'i' => { o.ask = true; o.force = false }
+            'n' => o.keep = true
+            'L' => o.logical = true
+            'P' => o.logical = false
+            'd' | 'F' => o.folders = true
+            'v' => o.say = true
+            'T' => exact = true
+            'b' => { if h.value is .Some(v) { backup = .Some(v.clone()) } else if backup is .None { backup = .Some(std.bytes.Bytes.new()) } }
+            'S' => { suffix = h.value.clone(); if backup is .None { backup = .Some(std.bytes.Bytes.new()) } }
+            _ => {
+                if target is .Some(_) { c.complain("multiple target directories specified", 0); return true }
+                target = h.value.clone()
+            }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, LN_HELP, 1) }
+    if p.rest.len() == 0 { return usage(mut c, "missing file operand", 1) }
+    let j = cp_job(CpHow {})
+    if backup is .Some(_) { if !cp_backup_kind(mut c, mut j, CpWords { backup }) { return true } }
+    if suffix is .Some(x) { j.suffix = x.clone() } else if env_get("SIMPLE_BACKUP_SUFFIX\0") is .Some(x) { j.suffix = x.clone() }
+    if j.suffix.len() == 0 || std.bytes.rfind_byte(j.suffix, '/') is .Some(_) { j.suffix = own(b"~") }
+    let n = p.rest.len()
+    if exact {
+        if target is .Some(_) { c.complain("cannot combine --target-directory and --no-target-directory", 0); return true }
+        if n != 2 {
+            if n < 2 { let m = own(b"missing destination file operand after "); m.push_bytes(quoted(p.rest[0], true)); return usage(mut c, m, 1) }
+            let m = own(b"extra operand ")
+            m.push_bytes(quoted(p.rest[2], true))
+            return usage(mut c, m, 1)
+        }
+        if o.relative && !o.soft { return ln_related(mut c) }
+        let _ = ln_make(mut c, mut o, mut j, p.rest[0], p.rest[1].clone())
+        return true
+    }
+    let folder = own(b".")
+    let count = n
+    if target is .Some(t) { folder = t.clone() } else if n > 1 {
+        folder = p.rest[n - 1].clone()
+        count = n - 1
+        if n == 2 {
+            // First as a name of its own: that is all it takes where nothing is there.
+            let to = p.rest[1].clone()
+            let there = files_look(HERE, to, 0)
+            if !(files_folder(there) && !(o.keep && files_link(files_look(HERE, to, NO_FOLLOW)))) { if o.relative && !o.soft { return ln_related(mut c) }; let _ = ln_make(mut c, mut o, mut j, p.rest[0], to); return true }
+        }
+    }
+    if n > 1 || target is .Some(_) {
+        let there = files_look(HERE, folder, 0)
+        let bad = there.code != 0 || !files_folder(there)
+        if there.code != 0 && target is .Some(_) { let m = own(b"failed to access "); m.push_bytes(quoted(folder, true)); c.complain(m, there.code); return true }
+        if bad || o.keep && files_link(files_look(HERE, folder, NO_FOLLOW)) {
+            let m = own(b"target ")
+            m.push_bytes(quoted(folder, true))
+            let told = target is .Some(_) && bad
+            if told { m.push_str(" is not a directory") }
+            c.complain(m, if there.code != 0 { there.code } else if told { 0 } else { ENOTDIR })
+            return true
+        }
+    }
+    if o.relative && !o.soft { return ln_related(mut c) }
+    o.many = count > 1
+    for k in 0..count {
+        let to = folder.clone()
+        let last = cp_last(p.rest[k], true)
+        if to.len() == 0 || to.byte(to.len() - 1) != '/' { to.push_byte('/') }
+        to.push_bytes(last)
+        let _ = ln_make(mut c, mut o, mut j, p.rest[k], to)
+    }
+    true
+}
+
+priv fn ln_related(mut c: Ctx) -> bool needs { Sys, std.os.Libc } { c.complain("cannot do --relative without --symbolic", 0); true }
+
+/// One link. What is in its place goes only if it may, and in one step with the new one's coming.
+priv fn ln_make(mut c: Ctx, mut o: Ln, mut j: CpJob, from: [u8], to: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    let source = if o.soft { Seen { code: 0, i: files_look(HERE, b".", 0).i } } else { files_look(HERE, from, if o.logical { 0 } else { NO_FOLLOW }) }
+    if source.code != 0 { let m = own(b"failed to access "); m.push_bytes(quoted(from, true)); c.complain(m, source.code); return false }
+    if !o.soft && !o.folders && files_folder(source) { let m = quoted(from, false); m.push_str(": hard link not allowed for directory"); c.complain(m, 0); return false }
+    let text = if o.relative { ln_relative(from, to) } else { own(from) }
+    let backup = std.bytes.Bytes.new()
+    let careful = o.force || o.ask || j.how.backup != .Off
+    let old = if careful { files_look(HERE, to, NO_FOLLOW) } else { Seen { code: ENOENT, i: source.i } }
+    let place = false
+    if old.code != 0 && old.code != ENOENT && careful { let m = own(b"failed to access "); m.push_bytes(quoted(to, true)); c.complain(m, old.code); return false }
+    if old.code == 0 && careful {
+        if files_folder(old) { let m = quoted(to, false); m.push_str(": cannot overwrite directory"); c.complain(m, 0); return false }
+        if o.many && !o.soft && j.how.backup == .Off && o.placed.contains(cp_key(to, FileId { dev: old.i.dev, ino: old.i.ino })) {
+            let m = own(b"will not overwrite just-created ")
+            m.push_bytes(quoted(to, true))
+            m.push_str(" with ")
+            m.push_bytes(quoted(from, true))
+            c.complain(m, 0)
+            return false
+        }
+        if o.ask {
+            c.flush()
+            let m = c.words[0].clone()
+            m.push_str(": replace ")
+            m.push_bytes(quoted(to, true))
+            m.push_str("? ")
+            let _ = try write_all(2, m)
+            if !j.answers.yes() { c.status = 1; return false }
+            place = true
+        }
+        if o.ask && !(j.how.backup != .Off && ln_itself(o, source, old, from, to, true)) {
+            c.flush()
+            let m = c.words[0].clone()
+            m.push_str(": replace ")
+            m.push_bytes(quoted(to, true))
+            m.push_str("? ")
+            let _ = try write_all(2, m)
+            if !j.answers.yes() { c.status = 1; return false }
+            place = true
+        }
+        // Taking a file's place with a link to itself would lose it.
+        if ln_itself(o, source, old, from, to, j.how.backup != .Off) {
+            let m = quoted(from, true)
+            m.push_str(" and ")
+            m.push_bytes(quoted(to, true))
+            m.push_str(" are the same file")
+            c.complain(m, 0)
+            return false
+        }
+        if j.how.backup != .Off {
+            backup = cp_backup_name(mut j, HERE, cpath(to))
+            let code = cp_rename(HERE, cpath(to), backup)
+            if code != 0 && code != ENOENT { let m = own(b"cannot backup "); m.push_bytes(quoted(to, true)); c.complain(m, code); return false }
+            if code != 0 { backup.clear() }
+        } else { place = true }
+    }
+    let spot = CpSpot { from_dir: HERE, from: cpath(from), to_dir: HERE, to: cpath(to), top: true }
+    let code = if o.soft { cp_symlink_at(cpath(text), spot, place, place) } else { cp_link(HERE, cpath(from), spot, if o.logical { 0x400 } else { 0 }, place, place) }
+    if code == 0 {
+        if o.many { let now = files_look(HERE, to, NO_FOLLOW); if now.code == 0 { let _ = o.placed.insert(cp_key(to, FileId { dev: now.i.dev, ino: now.i.ino })) } }
+        if o.say {
+            if backup.len() > 0 { c.out.push_bytes(quoted(cp_backup_shown(to, backup), true)); c.out.push_str(" ~ ") }
+            c.out.push_bytes(quoted(to, true))
+            c.out.push_str(if o.soft { " -> " } else { " => " })
+            c.out.push_bytes(quoted(text, true))
+            c.out.push_byte('\n')
+            c.room()
+        }
+        return true
+    }
+    let m = own(if o.soft { "failed to create symbolic link " } else { "failed to create hard link " })
+    m.push_bytes(quoted(to, true))
+    // The other name matters unless it is clear that this one is to blame.
+    if o.soft && text.len() == 0 || code != EEXIST && code != 122 && code != 28 && code != 30 && !(o.soft && code != ENAMETOOLONG) {
+        m.push_str(if o.soft { " -> " } else { " => " })
+        m.push_bytes(quoted(text, true))
+    }
+    c.complain(m, code)
+    if backup.len() > 0 {
+        let undone = cp_rename(HERE, backup, cpath(to))
+        if undone != 0 { let m = own(b"cannot un-backup "); m.push_bytes(quoted(to, true)); c.complain(m, undone) }
+    }
+    false
+}
+
+/// Whether the new link would take the place of the very file it is for.
+priv fn ln_itself(o: Ln, source: Seen, old: Seen, from: [u8], to: [u8], backup: bool) -> bool needs { Sys, std.os.Libc } {
+    let same = if o.soft { files_look(HERE, from, 0) } else { source }
+    !(backup && o.soft) && same.code == 0 && files_same(same.i, old.i) && (backup || ln_one_name(from, to))
+}
+
+/// Whether both are the same name in the same folder, and not only the same file.
+priv fn ln_one_name(from: [u8], to: [u8]) -> bool needs { Sys, std.os.Libc } {
+    std.bytes.eq(files_base(from), files_base(to)) && cp_parent(HERE, cpath(from)).id == cp_parent(HERE, cpath(to)).id
+}
+
+/// `from` as it is seen from the folder that `to` is in.
+priv fn ln_relative(from: [u8], to: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let here = names_cwd() ?? std.bytes.Bytes.new()
+    if here.len() == 1 { here.clear() }
+    let buf = std.bytes.Bytes.zeroed(256)
+    let end = names_unslashed(to, to.len())
+    while end > 0 && to[end - 1] != '/' { end -= 1 }
+    let folder = std.bytes.Bytes.new()
+    let goal = std.bytes.Bytes.new()
+    if names_resolve(if end == 0 { "." } else { to[..end] }, .Nothing, here, mut folder, mut buf) != 0 || names_resolve(from, .Nothing, here, mut goal, mut buf) != 0 { return own(from) }
+    let out = std.bytes.Bytes.new()
+    names_relative(mut out, folder, goal)
+    out
+}
+
+priv const RMDIR_HELP: str = "Usage: rmdir [OPTION]... DIRECTORY...\nRemove each DIRECTORY, which must be empty.\n\n  -p, --parents  and then those it is in, as far as they are named; -v, --verbose\n      --ignore-fail-on-non-empty  say nothing about those that aren't empty\n"
+
+pub fn rmdir(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "ignore-fail-on-non-empty", takes: .Nothing, id: 1 }, Long { name: "path", takes: .Nothing, id: 'p' },
+        Long { name: "parents", takes: .Nothing, id: 'p' }, Long { name: "verbose", takes: .Nothing, id: 'v' },
+    ]
+    let .Some(p) = demand(mut c, 1, b"pv", longs, RMDIR_HELP, 1) else { return true }
+    let quiet = false
+    let up = false
+    let loud = false
+    for h in p.hits { if h.id == 1 { quiet = true } else if h.id == 'p' { up = true } else { loud = true } }
+    if p.rest.len() == 0 { return usage(mut c, "missing operand", 1) }
+    for name in p.rest {
+        let path = name.clone()
+        let first = true
+        loop {
+            if loud { let m = c.words[0].clone(); m.push_str(": removing directory, "); m.push_bytes(quoted(path, true)); m.push_byte('\n'); c.put(m) }
+            let code = files_unlink(HERE, cpath(path), AS_FOLDER)
+            if code != 0 {
+                // A folder in use or on a disk for reading only can be one with something in it.
+                let full = code == ENOTEMPTY || code == EEXIST || (code == EACCES || code == 1 || code == 30 || code == 16) && rmdir_full(path)
+                if quiet && full { break }
+                let m = own(if first { "failed to remove " } else { "failed to remove directory " })
+                m.push_bytes(quoted(path, true))
+                let link = code == ENOTDIR && path.len() > 0 && path.byte(path.len() - 1) == '/' && files_link(files_look(HERE, path.view_range(0, names_unslashed(path, path.len())), NO_FOLLOW)) && files_folder(files_look(HERE, path, 0))
+                if link { m.push_str(": Symbolic link not followed"); c.complain(m, 0) } else { c.complain(m, code) }
+                break
+            }
+            if !up { break }
+            first = false
+            let end = names_unslashed(path, path.len())
+            while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+            end = names_unslashed(path, end)
+            if end == 0 { break }
+            path.truncate(end)
+            continue()
+        }
+    }
+    true
+}
+
+priv fn rmdir_full(path: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let fd = files_open(HERE, path, O_RDONLY | O_DIRECTORY, 0)
+    if fd < 0 { return false }
+    let batch = std.bytes.Bytes.new()
+    let some = files_names(fd, mut batch).all.len() > 0
+    let _ = Sys.sys_close(fd)
+    some
 }
 
 /// Writes everything, waiting for a descriptor that isn't ready for more.
@@ -334,67 +709,6 @@ priv fn tee_write(fd: i32, data: [u8]) -> i32 needs { Sys, std.os.Libc } {
         } else if failed != 0 && failed != EINTR { return failed }
     }
     0
-}
-
-priv fn ln_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    let longs = [
-        Long { name: "symbolic", takes: .Nothing, id: 's' }, Long { name: "suffix", takes: .Value, id: 'S' }, Long { name: "force", takes: .Nothing, id: 'f' },
-        Long { name: "no-dereference", takes: .Nothing, id: 'n' }, Long { name: "no-target-directory", takes: .Nothing, id: 'T' },
-    ]
-    let .Some(p) = parse(c.words, 1, b"sfn", longs) else { return false }
-    let soft = false
-    let force = false
-    let keep = false
-    for h in p.hits {
-        match h.id {
-            's' => soft = true
-            'f' => force = true
-            'n' => keep = true
-            _ => return false
-        }
-    }
-    let n = p.rest.len()
-    if n != 1 && n != 2 { return false }
-    let from = cpath(p.rest[0])
-    // A single name is linked to from here, under its last part.
-    let inside = files_base(p.rest[0])
-    let name = if n == 2 { p.rest[1].clone() } else { inside.clone() }
-    if name.len() == 0 { return false }
-    let code = ln_make(from, name, soft)
-    if code == 0 { return true }
-    let old = files_look(HERE, name, NO_FOLLOW)
-    if n == 2 && inside.len() > 0 && (files_folder(old) || !keep && files_folder(files_look(HERE, name, 0))) {
-        // The name is a folder, and the link goes into it.
-        if name.view_of()[name.len() - 1] != '/' { name.push_byte('/') }
-        name.push_bytes(inside)
-        code = ln_make(from, name, soft)
-        if code == 0 { return true }
-        old = files_look(HERE, name, NO_FOLLOW)
-    } else if !keep && files_link(old) {
-        let there = files_look(HERE, name, 0)
-        if there.code != ENOENT && !files_plain(there) { return false }
-    }
-    if code != EEXIST || !soft || !force || !files_link(old) || name.view_of()[name.len() - 1] == '/' { return false }
-    // A new link takes the old one's place in one step, so there is always one of the two.
-    let fresh = own(name.view_of()[0..(if std.bytes.rfind_byte(name, '/') is .Some(k) { k + 1 } else { 0 })])
-    fresh.push_str("Cu")
-    if !files_random(mut fresh, 6) || ln_make(from, fresh, true) != 0 { return false }
-    let to = cpath(name)
-    fresh.push_byte(0)
-    try { Sys.sys_rename(fresh.view_of(), to.view_of())? == 0 } catch {
-        std.os.Errno { .. } => {
-            let _ = files_unlink(HERE, fresh, 0)
-            false
-        }
-    }
-}
-
-/// `from` ends in a NUL already.
-priv fn ln_make(from: [u8], name: [u8], soft: bool) -> i32 needs { Sys, std.os.Libc } {
-    let to = cpath(name)
-    try {
-        if soft { Sys.sys_symlink(from, to.view_of())? } else { Sys.sys_linkat(HERE, from, HERE, to.view_of(), 0)? }
-    } catch { std.os.Errno { code } => code }
 }
 
 /// An open folder on the way down: its name in the one above, and the batch of entries at hand.
@@ -480,20 +794,3 @@ priv fn rm_tree_in(top: [u8], force: bool, mut stack: Vec<Level>) -> bool needs 
     true
 }
 
-/// Remove exactly the named empty directories. Parse every option before the
-/// first unlink, so an unsupported call can still go to the original intact.
-pub fn rmdir(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    if !std.os.linux() { return false }
-    let .Some(p) = parse(c.words, 1, b"", [
-        Long { name: "ignore-fail-on-non-empty", takes: .Nothing, id: 'i' },
-    ]) else { return false }
-    if p.rest.len() == 0 { return false }
-    for name in p.rest {
-        let code = files_unlink(HERE, cpath(name), AS_FOLDER)
-        if code == 0 || (p.hits.len() > 0 && (code == ENOTEMPTY || code == EEXIST)) { continue }
-        let msg = own(b"failed to remove ")
-        msg.push_bytes(quoted(name, true))
-        c.complain(msg, code)
-    }
-    true
-}

@@ -1344,6 +1344,7 @@ priv fn cp_operands(mut c: Ctx, mut j: CpJob, w: CpWords, rest: Vec<std.bytes.By
     }
     j.mask = files_umask()
     j.root = Sys.sys_identity(107, 0) == 0
+    if j.suffix.len() == 0 && env_get("SIMPLE_BACKUP_SUFFIX\0") is .Some(v) { j.suffix = v.clone() }
     if j.suffix.len() == 0 || std.bytes.rfind_byte(j.suffix, '/') is .Some(_) { j.suffix = own(b"~") }
     let dir = HERE
     let place = std.bytes.Bytes.new()

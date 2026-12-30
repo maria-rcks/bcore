@@ -2,47 +2,92 @@
 namespace bcore
 
 priv struct Cmp {
-    quiet: bool = false, bytes: bool = false, limit: u64 = std.u64.MAX
+    quiet: bool = false, bytes: bool = false, all: bool = false, limit: u64 = std.u64.MAX
     utf8_messages: bool, discard: bool = false
+    /// How wide the numbers in front are with `-l`.
+    width: u64 = 19
+}
+
+priv const CMP_HELP: str = "Usage: cmp [OPTION]... FILE1 [FILE2 [SKIP1 [SKIP2]]]\nCompare two files byte by byte; - or no FILE2 is standard input. The status is 0 if they are equal, 1 if not, 2 for trouble.\n\n  -b, --print-bytes  show the bytes that differ; -l, --verbose  all of them, with their places\n  -i, --ignore-initial=SKIP1[:SKIP2]  leave out that many bytes at the start\n  -n, --bytes=N  compare N bytes at most; -s, --quiet, --silent  say nothing\n\nA number may end in kB (1000), K (1024), MB, M and so on.\n"
+
+/// A number of bytes: decimal, `0x` or `0` for octal, with a unit behind it.
+priv fn cmp_number(w: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < w.len() && std.bytes.is_space(w[i]) { i += 1 }
+    if i < w.len() && w[i] == '+' { i += 1 }
+    let base: u64 = 10
+    if i < w.len() && w[i] == '0' { base = 8; if i + 2 < w.len() && w[i + 1] | 32 == 'x' && say_hex(w[i + 2]) < 16 { base = 16; i += 2 } }
+    let from = i
+    let v: u64 = 0
+    while i < w.len() && say_hex(w[i]).to_u64() < base {
+        let d = say_hex(w[i]).to_u64()
+        if v > (std.i64.MAX.to_u64() - d) / base { return .None }
+        v = v * base + d
+        i += 1
+    }
+    if i < w.len() && w[i] == 'b' { return .None }
+    // A unit alone is one of it.
+    if i == from { if i == w.len() || opts_unit(w[i..]) is .None { return .None }; v = 1 }
+    let unit = opts_unit(w[i..])?
+    if v > 0 && unit > std.i64.MAX.to_u64() / v { return .None }
+    .Some(v * unit)
+}
+
+priv fn cmp_usage(mut c: Ctx, text: [u8], word: [u8]) -> bool needs { Sys, std.os.Libc } {
+    c.full_name = true
+    let m = own(text)
+    m.push_bytes(word)
+    m.push_str(if word.len() > 0 || text[text.len() - 1] == '\'' { "'\n" } else { "\n" })
+    m.push_bytes(c.words[0])
+    m.push_str(": Try '")
+    m.push_bytes(c.words[0])
+    m.push_str(" --help' for more information.")
+    c.complain(m, 0)
+    c.status = 2
+    true
 }
 
 pub fn cmp_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
-    if c.words.len() == 2 && std.bytes.eq(c.words[1], b"--help") && !original_there(c.tool) {
-        c.out.push_str("Usage: cmp [-sb] [-n LIMIT] FILE1 [FILE2]\nCompare bytes, reading - or an omitted FILE2 from standard input. -s suppresses normal output, -b shows differing bytes, -n limits the comparison. Exit 0 if equal, 1 if different or 2 on error.\n")
+    let longs = [
+        Long { name: "silent", takes: .Nothing, id: 's' }, Long { name: "quiet", takes: .Nothing, id: 's' },
+        Long { name: "print-bytes", takes: .Nothing, id: 'b' }, Long { name: "print-chars", takes: .Nothing, id: 'b' }, Long { name: "bytes", takes: .Value, id: 'n' },
+        Long { name: "ignore-initial", takes: .Value, id: 'i' }, Long { name: "verbose", takes: .Nothing, id: 'l' },
+    ]
+    let p = demand_part(c, 1, b"bci:ln:sv", longs)
+    let opt = Cmp { utf8_messages: known_locale(["LC_ALL\0", "LC_MESSAGES\0", "LANG\0"]) ?? false }
+    let skips: [u64; 2] = [0, 0]
+    for h in p.hits {
+        let v = own(h.value ?? std.bytes.Bytes.new())
+        match h.id {
+            's' => { if opt.all { return cmp_usage(mut c, b"options -l and -s are incompatible", b"") }; opt.quiet = true }
+            'l' => { if opt.quiet { return cmp_usage(mut c, b"options -l and -s are incompatible", b"") }; opt.all = true }
+            'b' | 'c' => opt.bytes = true
+            'v' => { c.put(b"cmp (bcore)\n"); return true }
+            'n' => { let .Some(n) = cmp_number(v) else { return cmp_usage(mut c, b"invalid --bytes value '", v) }; if n < opt.limit { opt.limit = n } }
+            _ => {
+                let mid = std.bytes.find_byte(v, 0, v.len(), ':')
+                let .Some(a) = cmp_number(v.view_range(0, mid)) else { return cmp_usage(mut c, b"invalid --ignore-initial value '", v) }
+                let b = a
+                if mid < v.len() { let .Some(n) = cmp_number(v.view_range(mid + 1, v.len())) else { return cmp_usage(mut c, b"invalid --ignore-initial value '", v.view_range(mid + 1, v.len())) }; b = n }
+                if a > skips[0] { skips[0] = a }
+                if b > skips[1] { skips[1] = b }
+            }
+        }
+    }
+    if p.broken {
+        // The hint of this one begins with the name as well.
+        let _ = refuse(mut c, 1, b"bci:ln:sv", longs, CMP_HELP, 2)
         return true
     }
-    let .Some(p) = parse(c.words, 1, b"sbn:", [
-        Long { name: "silent", takes: .Nothing, id: 's' }, Long { name: "quiet", takes: .Nothing, id: 's' },
-        Long { name: "print-bytes", takes: .Nothing, id: 'b' }, Long { name: "bytes", takes: .Value, id: 'n' },
-    ]) else { return false }
-    if p.rest.len() > 2 { return false }
-    let .Some(utf8_messages) = known_locale(["LC_ALL\0", "LC_MESSAGES\0", "LANG\0"]) else { return false }
-    let opt = Cmp { utf8_messages }
-    for h in p.hits {
-        match h.id {
-            's' => opt.quiet = true
-            'b' => opt.bytes = true
-            'n' => {
-                let .Some(v) = h.value else { return false }
-                // A leading zero selects octal. Leave signs, other prefixes and suffixes to the original.
-                for b in v.view_of() { if b < '0' || b > '9' { return false } }
-                let .Some(n) = od_parse_bytes(v) else { return false }
-                if n > 0x7fff_ffff_ffff_ffff { return false }
-                if n < opt.limit { opt.limit = n }
-            }
-            _ => return false
-        }
+    for k in 2..p.rest.len() {
+        if k == 4 { return cmp_usage(mut c, b"extra operand '", p.rest[4]) }
+        let .Some(n) = cmp_number(p.rest[k]) else { return cmp_usage(mut c, b"invalid --ignore-initial value '", p.rest[k]) }
+        if n > skips[k - 2] { skips[k - 2] = n }
     }
     c.full_name = true
     if p.rest.len() == 0 {
-        let m = own(b"missing operand after '")
-        m.push_bytes(c.words[c.words.len() - 1])
-        m.push_str("'\n")
-        m.push_bytes(c.words[0])
-        m.push_str(": Try '")
-        m.push_bytes(c.words[0])
-        m.push_str(" --help' for more information.")
-        return cmp_error(mut c, m, 0, false)
+        let last = c.words[c.words.len() - 1].clone()
+        return cmp_usage(mut c, b"missing operand after '", last)
     }
     if p.rest.len() == 1 { p.rest.push(own(b"-")) }
     let a = p.rest[0].view_of()
@@ -51,15 +96,26 @@ pub fn cmp_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     c.werr_status = 2
     let left = cmp_open(a)
     if left < 0 { return cmp_error(mut c, a, -left, opt.quiet) }
-    if std.bytes.eq(a, b) { return true }
+    if std.bytes.eq(a, b) && skips[0] == skips[1] { return true }
     let right = cmp_open(b)
     if right < 0 { return cmp_error(mut c, b, -right, opt.quiet) }
-    let .Some(x) = file_info(left) else { return false }
-    let .Some(y) = file_info(right) else { return false }
-    if files_same(x, y) || opt.quiet && x.regular() && y.regular() {
+    let .Some(x) = file_info(left) else { return cmp_error(mut c, a, 9, opt.quiet) }
+    let .Some(y) = file_info(right) else { return cmp_error(mut c, b, 9, opt.quiet) }
+    for k in 0..2 {
+        let code = cmp_skip(if k == 0 { left } else { right }, skips[k], if k == 0 { x } else { y })
+        if code != 0 { return cmp_error(mut c, if k == 0 { a } else { b }, code, false) }
+    }
+    if files_same(x, y) || opt.all || opt.quiet && x.regular() && y.regular() {
         let i = seek(left, 0, std.os.SEEK_CUR)
         let j = seek(right, 0, std.os.SEEK_CUR)
         if files_same(x, y) && i == j { return true }
+        if opt.all {
+            let most = opt.limit
+            for (info, at) in [(x, i), (y, j)] {
+                if info.regular() && at is .Some(n) { let left_ = if info.size > n { info.size - n } else { 0 }; if left_ < most { most = left_ } }
+            }
+            if most < std.u64.MAX { opt.width = std.text.decimal_len(most) }
+        }
         // A size difference decides -s only if the shorter input ends before the limit.
         if opt.quiet && x.regular() && y.regular() && i is .Some(u) && j is .Some(v) {
             let m: u64 = if x.size > u { x.size - u } else { 0 }
@@ -68,9 +124,9 @@ pub fn cmp_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         }
     }
     // On ordinary Linux files and pipes both preferred block sizes are 4096.
-    // Keep unusual combinations with the original before either stream is read.
     let block = if x.block > y.block { x.block } else { y.block }
-    if block > 1_048_576 || block % x.block != 0 || block % y.block != 0 { return false }
+    if block > 1_048_576 { block = 1_048_576 }
+    if block < 512 { block = 4096 }
     if !opt.quiet {
         let st = std.sys.zero_stat()
         let ok = try { let _ = std.os.Libc.fstat(1, mut st)?; true } catch { std.os.Errno { .. } => false }
@@ -125,7 +181,10 @@ priv fn cmp_compare(mut c: Ctx, opt: Cmp, a: [u8], b: [u8], left: i32, right: i3
         if n < 0 { let _ = cmp_error(mut c, b, -n.to_i32(), false); return }
         let common = if m < n { m.to_u64() } else { n.to_u64() }
         let prefix = x.view_range(0, common)
-        if !std.bytes.eq(prefix, y.view_range(0, common)) {
+        if opt.all {
+            for k in 0..common { if x.byte(k) != y.byte(k) { c.status = 1; cmp_row(mut c, opt, offset + k + 1, x.byte(k), y.byte(k)) } }
+            c.tick(left)
+        } else if !std.bytes.eq(prefix, y.view_range(0, common)) {
             c.status = 1
             if opt.quiet || opt.discard { return }
             let i: u64 = 0
@@ -155,12 +214,44 @@ priv fn cmp_compare(mut c: Ctx, opt: Cmp, a: [u8], b: [u8], left: i32, right: i3
         offset += common
         if m != n {
             c.status = 1
-            if !opt.quiet { cmp_eof(if m < n { a } else { b }, offset, line, newline, opt.discard) }
+            if !opt.quiet { c.flush(); cmp_eof(if m < n { a } else { b }, offset, line, newline, opt.discard || opt.all) }
             return
         }
         if common < want || offset == opt.limit { return }
         continue()
     }
+}
+
+/// A line of `-l`: the place and both bytes in octal, with `-b` also as letters.
+priv fn cmp_row(mut c: Ctx, opt: Cmp, at: u64, x: u8, y: u8) needs { Sys, std.os.Libc } {
+    for _k in std.text.decimal_len(at)..opt.width { c.out.push_byte(' ') }
+    c.out.push_u64(at)
+    let from = c.out.len()
+    if opt.bytes { cmp_byte(mut c.out, x); while c.out.len() < from + 9 { c.out.push_byte(' ') }; cmp_byte(mut c.out, y) } else {
+        for b in [x, y] {
+            c.out.push_byte(' ')
+            if b < 64 { c.out.push_byte(' ') }
+            if b < 8 { c.out.push_byte(' ') }
+            od_put_base_zero(mut c.out, b.to_u64(), 8, 1)
+        }
+    }
+    c.out.push_byte('\n')
+    c.room()
+}
+
+/// Passes over the first `n` bytes. 0, or the error.
+priv fn cmp_skip(fd: i32, n: u64, i: Info) -> i32 needs { Sys, std.os.Libc } {
+    if n == 0 { return 0 }
+    if i.regular() && seek(fd, n.to_i64(), std.os.SEEK_CUR) is .Some(_) { return 0 }
+    let left = n
+    let buf = std.bytes.Bytes.zeroed(65536)
+    while left > 0 {
+        let got = cmp_read(fd, mut buf, if left < 65536 { left } else { 65536 })
+        if got < 0 { return -got.to_i32() }
+        if got == 0 { return 0 }
+        left -= got.to_u64()
+    }
+    0
 }
 
 priv fn cmp_byte(mut out: std.bytes.Bytes, value: u8) {
