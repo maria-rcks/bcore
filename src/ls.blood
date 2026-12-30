@@ -857,7 +857,7 @@ priv fn ls_add(mut c: Ctx, mut r: LsRun, o: Ls, mut t: LsTable, dir: i32, name: 
             if o.time == 'm' { s.time = w[11]; s.nano = w[12] } else if o.time == 'a' { s.time = w[9]; s.nano = w[10] } else if o.time == 'c' { s.time = w[13]; s.nano = w[14] } else { ls_birth(dir, name, o.follow == 'L' || operand && !s.a.link(), mut s) }
             t.blocks += w[8].to_u64()
             if s.a.link() && (o.form == .Long || o.color || o.groups_first) { ls_leads(mut c, mut r, o, mut t, mut s, dir, name, path, operand) }
-            if o.form == .Long && !s.a.link() { s.acl = ls_listed(cp_proc(dir, cpath(name)), operand && o.follow != 'P' || o.follow == 'L'); if s.acl { t.acl = true } }
+            if o.form == .Long && !s.a.link() { s.acl = ls_listed(if path.len() < 4000 { cpath(path) } else { cp_proc(dir, cpath(name)) }, operand && o.follow != 'P' || o.follow == 'L'); if s.acl { t.acl = true } }
         }
         ls_measure(o, mut t, s)
         i.stat = t.stats.len()

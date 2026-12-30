@@ -1,8 +1,10 @@
 #!/bin/bash
 # Build a small static Linux binary: Blood emits LLVM IR, clang and lld link it against musl.
-# usage: ./build.sh OUT      Needs Blood 0.0.22 or 0.0.23, clang, lld and musl-dev (musl-tools on Ubuntu).
+# usage: ./build.sh OUT [x86-64]      For processors with AVX2, or with `x86-64` for every one of 64 bits, which is slower on
+# large inputs. Needs Blood 0.0.22 or 0.0.23, clang, lld and musl-dev (musl-tools on Ubuntu).
 set -eu
-here=$(cd "$(dirname "$0")" && pwd); out=$(realpath -m "$1")
+here=$(cd "$(dirname "$0")" && pwd); out=$(realpath -m "$1"); arch=${2:-x86-64-v3}; base=
+case $arch in x86-64) base=-DBASELINE ;; x86-64-v3) ;; *) echo "usage: ./build.sh OUT [x86-64]" >&2; exit 2 ;; esac
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 (cd "$here" && blood build bcore.main --emit ir -o "$w/ir")
 cflags=$(sed -n 's/^cflags: //p' "$w/ir/MANIFEST.txt" | sed 's/-fPIC/-fno-pic/')
@@ -33,15 +35,39 @@ flags=$((initial | 0x80000000 | 0x20000000))
 sed -i "/^@__blood_rt_tls = /c\\$tls { i64, [63 x i64] } { i64 $flags, [63 x i64] zeroinitializer }, align 16" "$w"/ir/*-rt.ll
 # bcore has one thread. Memory for each thread would cost a call to the system and a page at every start.
 sed -i -E 's/ thread_local(\([a-z]+\))? / /; s/call [^@]*@llvm\.threadlocal\.address\.p0\(ptr [^@]*(@[^ ),]+)\)/getelementptr i8, ptr \1, i64 0/' "$w"/ir/*.ll
+if [ -n "$base" ]; then
+  # The one instruction in there that these processors may lack, in both its sizes, spelled out: every byte picks one of the 16
+  # in its half, or 0.
+  cflags=${cflags//x86-64-v3/x86-64}
+  sed -i 's/"target-cpu"="x86-64-v3"/"target-cpu"="x86-64"/' "$w"/ir/*.ll
+  for n in 16 32; do
+    [ $n = 16 ] && name='llvm\.x86\.ssse3\.pshuf\.b\.128' || name='llvm\.x86\.avx2\.pshuf\.b'
+    {
+      echo "define internal <$n x i8> @base_pick$n(<$n x i8> %d, <$n x i8> %by) alwaysinline {"
+      echo "  %s = alloca <$n x i8>, align 32"; echo "  store <$n x i8> %d, ptr %s, align 32"
+      for ((i = 0; i < n; i++)); do
+        echo "  %b$i = extractelement <$n x i8> %by, i32 $i"; echo "  %k$i = and i8 %b$i, 15"; echo "  %n$i = or i8 %k$i, $((i & 16))"
+        echo "  %w$i = zext i8 %n$i to i64"; echo "  %p$i = getelementptr i8, ptr %s, i64 %w$i"; echo "  %v$i = load i8, ptr %p$i"
+        echo "  %z$i = icmp slt i8 %b$i, 0"; echo "  %x$i = select i1 %z$i, i8 0, i8 %v$i"
+        echo "  %r$i = insertelement <$n x i8> $([ $i = 0 ] && echo poison || echo "%r$((i - 1))"), i8 %x$i, i32 $i"
+      done
+      echo "  ret <$n x i8> %r$((n - 1))"; echo '}'
+    } > "$w/pick"
+    for f in $(grep -l "$name" "$w"/ir/*.ll); do
+      sed -i -E "/^declare .*@$name\\(/d; s/@$name\\(/@base_pick$n(/g" "$f"
+      cat "$w/pick" >> "$f"
+    done
+  done
+fi
 mkdir "$w/o"
 ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'clang -c '"$cflags"' -flto=full "$1" -o "$2/$(basename "$1").o"' _ {} "$w/o"
-# Runs first and hands over to the original on a processor without AVX2.
-clang -c -O2 -march=x86-64 -mno-sse -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic -fno-jump-tables "$here/src/start.c" -o "$w/o/start.o"
+# Runs first, and says so on a processor that the rest isn't for.
+clang -c -O2 -march=x86-64 -mno-sse -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic -fno-jump-tables $base "$here/src/start.c" -o "$w/o/start.o"
 # Copying and memory, in place of the C library's, passing files on, and checksums.
-clang -c -O2 -march=x86-64-v3 -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/memory.c" -o "$w/o/memory.o"
-clang -c -O2 -march=x86-64-v3 -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/sum.c" -o "$w/o/sum.o"
-clang -c -O2 -march=x86-64-v3 -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/many.c" -o "$w/o/many.o"
-clang -c -Os -march=x86-64-v3 -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/number.c" -o "$w/o/number.o"
+clang -c -O2 -march=$arch -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/memory.c" -o "$w/o/memory.o"
+clang -c -O2 -march=$arch -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/sum.c" -o "$w/o/sum.o"
+clang -c -O2 -march=$arch -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/many.c" -o "$w/o/many.o"
+clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/number.c" -o "$w/o/number.o"
 # Every page that a call touches costs it a page fault. So what all calls run comes first and each tool's code stays
 # together, as src/order.txt has it. That lists the functions that small calls of every tool run, as
 # `qemu-x86_64 -d in_asm` tells it from a build without `-s`, arranged so that each call needs few stretches of 64 KB. Of the variables, those that
@@ -53,7 +79,7 @@ echo 'unsigned char room[512 << 10] __attribute__((aligned(64)));' | clang -c -O
 # What a crash prints is never needed at the start, so it goes behind the code instead of in front of it.
 echo 'SECTIONS { .blood_blame : { *(.blood_blame) } } INSERT AFTER .text;' > "$w/layout.ld"
 m=${MUSL:-/usr/lib/x86_64-linux-musl}
-clang -O2 -march=x86-64-v3 -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections -Wl,-O2 -Wl,-s -Wl,--build-id=none \
+clang -O2 -march=$arch -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections -Wl,-O2 -Wl,-s -Wl,--build-id=none \
   -Wl,-z,norelro -Wl,-z,noseparate-code -Wl,--no-rosegment -Wl,-e,core_start -Wl,-T,"$w/layout.ld" \
   -Wl,--symbol-ordering-file="$w/order" -Wl,--no-warn-symbol-ordering "$m/crt1.o" "$w"/o/*.o "$m/libc.a" "$(clang --print-libgcc-file-name)" "$w/room.o" -o "$out"
 # The first values of the variables move into start_image in start.c, see there.

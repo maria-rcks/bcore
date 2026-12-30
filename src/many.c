@@ -31,8 +31,13 @@ static long many_call(long number, long a, long b, long c, long d) {
 
 static word many_count(const byte *p, word n, byte c) {
     word all = 0;
+#ifdef __AVX2__
     const __m256i want = _mm256_set1_epi8((char)c);
     for (; n >= 32; n -= 32, p += 32) all += (word)__builtin_popcount((unsigned)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)p), want)));
+#else
+    const __m128i want = _mm_set1_epi8((char)c);
+    for (; n >= 16; n -= 16, p += 16) all += (word)__builtin_popcount((unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)p), want)));
+#endif
     while (n--) all += *p++ == c;
     return all;
 }

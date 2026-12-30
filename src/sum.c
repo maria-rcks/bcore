@@ -8,26 +8,27 @@ typedef unsigned half;
 typedef unsigned char byte;
 typedef half half_at __attribute__((aligned(1), may_alias));
 
-/* POSIX cksum. PCLMUL isn't guaranteed by x86-64-v3. */
+/* POSIX cksum. PCLMUL isn't guaranteed by x86-64-v3, nor SSSE3 by x86-64. */
 int cksum_fast(void) {
     half a = 1, b, c = 0, d;
     __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
-    return (c >> 1) & 1;
+    return (c >> 1 & 1) && (c >> 9 & 1);
 }
 
 /* Each pair of multipliers is x^n and x^(n+64) modulo x^32 + 0x04c11db7.
  * Shift both halves of the old block forward by n bits and add the next block. */
-__attribute__((target("pclmul")))
+__attribute__((target("pclmul,ssse3")))
 static inline __m128i cksum_shift(__m128i v, __m128i powers) {
     return _mm_xor_si128(_mm_clmulepi64_si128(v, powers, 0), _mm_clmulepi64_si128(v, powers, 17));
 }
 
+__attribute__((target("ssse3")))
 static inline __m128i cksum_load(const byte *p) {
     return _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)p), _mm_set_epi8(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15));
 }
 
 /* At least one group of 64 bytes. Leave the tail and the length for the caller. */
-__attribute__((target("pclmul")))
+__attribute__((target("pclmul,ssse3")))
 half cksum_fold(half crc, const byte *p, word n) {
     const __m128i step = _mm_set_epi64x(0x8833794c, 0xe6228b11); /* n = 512 */
     const __m128i join = _mm_set_epi64x(0xc5b9cd4c, 0xe8a45605); /* n = 128 */
@@ -231,7 +232,13 @@ static const word sha_keys[80] __attribute__((aligned(16))) = {
 
 /* Whether the processor and the system have AVX-512 with its short registers. */
 int sum_wide(void) {
-    half a = 7, b, c = 0, d, low, high;
+    half a = 0, b, c = 0, d, low, high;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if (a < 7) return 0;
+    a = 1, c = 0;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if (!(c >> 27 & 1)) return 0; /* The system says which registers it saves. */
+    a = 7, c = 0;
     __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
     __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
     return (b >> 16 & 1) && b >> 31 && (low & 0xe6) == 0xe6;

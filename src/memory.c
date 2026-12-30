@@ -10,20 +10,28 @@ typedef word word_at __attribute__((aligned(1), may_alias));
 typedef unsigned half_at __attribute__((aligned(1), may_alias));
 typedef unsigned short pair_at __attribute__((aligned(1), may_alias));
 
+#ifdef __AVX2__
+typedef __m256i wide;
 #define LOAD(p) _mm256_loadu_si256((const __m256i *)(p))
 #define STORE(p, v) _mm256_storeu_si256((__m256i *)(p), v)
+#else
+/* In a build for every x86-64 processor, two registers do the work of one. */
+typedef struct { __m128i a, b; } wide;
+static inline __attribute__((always_inline)) wide LOAD(const byte *p) { return (wide){_mm_loadu_si128((const __m128i *)p), _mm_loadu_si128((const __m128i *)(p + 16))}; }
+static inline __attribute__((always_inline)) void STORE(byte *p, wide v) { _mm_storeu_si128((__m128i *)p, v.a); _mm_storeu_si128((__m128i *)(p + 16), v.b); }
+#endif
 
 /* Up to 128 bytes. Everything is read before anything is written, so the two may overlap. The first and the last
  * piece meet or overlap in the middle, which leaves only a few cases. */
 static inline __attribute__((always_inline)) void copy_short(byte *to, const byte *from, word n) {
     if (n > 64) {
-        __m256i a = LOAD(from), b = LOAD(from + 32), c = LOAD(from + n - 64), d = LOAD(from + n - 32);
+        wide a = LOAD(from), b = LOAD(from + 32), c = LOAD(from + n - 64), d = LOAD(from + n - 32);
         STORE(to, a);
         STORE(to + 32, b);
         STORE(to + n - 64, c);
         STORE(to + n - 32, d);
     } else if (n > 32) {
-        __m256i a = LOAD(from), b = LOAD(from + n - 32);
+        wide a = LOAD(from), b = LOAD(from + n - 32);
         STORE(to, a);
         STORE(to + n - 32, b);
     } else if (n >= 16) {
@@ -49,10 +57,10 @@ static inline __attribute__((always_inline)) void copy_short(byte *to, const byt
 
 /* More than 128 bytes, to a place that isn't behind `from` within them. */
 static void copy_up(byte *to, const byte *from, word n) {
-    __m256i a = LOAD(from + n - 128), b = LOAD(from + n - 96), c = LOAD(from + n - 64), d = LOAD(from + n - 32);
+    wide a = LOAD(from + n - 128), b = LOAD(from + n - 96), c = LOAD(from + n - 64), d = LOAD(from + n - 32);
     byte *end = to + n;
     for (; n > 128; n -= 128, to += 128, from += 128) {
-        __m256i e = LOAD(from), f = LOAD(from + 32), g = LOAD(from + 64), h = LOAD(from + 96);
+        wide e = LOAD(from), f = LOAD(from + 32), g = LOAD(from + 64), h = LOAD(from + 96);
         STORE(to, e);
         STORE(to + 32, f);
         STORE(to + 64, g);
@@ -66,9 +74,9 @@ static void copy_up(byte *to, const byte *from, word n) {
 
 /* The same from the end, for a place behind `from`. */
 static void copy_down(byte *to, const byte *from, word n) {
-    __m256i a = LOAD(from), b = LOAD(from + 32), c = LOAD(from + 64), d = LOAD(from + 96);
+    wide a = LOAD(from), b = LOAD(from + 32), c = LOAD(from + 64), d = LOAD(from + 96);
     for (; n > 128; n -= 128) {
-        __m256i e = LOAD(from + n - 128), f = LOAD(from + n - 96), g = LOAD(from + n - 64), h = LOAD(from + n - 32);
+        wide e = LOAD(from + n - 128), f = LOAD(from + n - 96), g = LOAD(from + n - 64), h = LOAD(from + n - 32);
         STORE(to + n - 32, h);
         STORE(to + n - 64, g);
         STORE(to + n - 96, f);
