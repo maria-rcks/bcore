@@ -41,6 +41,7 @@ clang -c -O2 -march=x86-64 -mno-sse -ffreestanding -ffunction-sections -fdata-se
 clang -c -O2 -march=x86-64-v3 -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/memory.c" -o "$w/o/memory.o"
 clang -c -O2 -march=x86-64-v3 -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/sum.c" -o "$w/o/sum.o"
 clang -c -O2 -march=x86-64-v3 -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/many.c" -o "$w/o/many.o"
+clang -c -Os -march=x86-64-v3 -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/number.c" -o "$w/o/number.o"
 # Every page that a call touches costs it a page fault. So what all calls run comes first and each tool's code stays
 # together, as src/order.txt has it. That lists the functions that small calls of every tool run, as
 # `qemu-x86_64 -d in_asm` tells it from a build without `-s`, arranged so that each call needs few stretches of 64 KB. Of the variables, those that

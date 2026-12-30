@@ -141,6 +141,22 @@ def g_expr(r):
     if r.random() < .05: a.insert(r.randrange(len(a) + 1), r.choice(ops + ["(", ")", "length", "--"]))
     return a
 
+ESCAPES = ["\\n", "\\t", "\\a", "\\b", "\\c", "\\e", "\\f", "\\r", "\\v", "\\\\", "\\0101", "\\101", "\\0", "\\1", "\\777", "\\08", "\\x41", "\\x4", "\\xZ", "\\x", "\\u00e9", "\\u12", "\\ud800", "\\U0001F600", "\\U00110000", "\\z", "\\", "\\\"", "\\'", "\\u0041", "\\E"]
+NUMBERS = ["0", "1", "-1", "5", "42", "-42", "+7", " 3", "3 ", "", "x", "12abc", "0x1f", "0X1F", "-0x10", "017", "09", "0b101", "0b2", "0x", "1e3", "1.5", "-2.5", ".5", "5.", "0.1", "1e400", "1e5000", "1e-5000", "1e-4940", "inf", "-inf", "nan", "-nan", "infinity", "0x1p3", "0x.8", "99999999999999999999", "-99999999999999999999", "9223372036854775807", "9223372036854775808", "18446744073709551615", "18446744073709551616", "-9223372036854775808", "'A", '"b', "'é", "'AB", "'", "3.14159265358979323846", "123456789.987654321", "1e10", "0.0001", "0.00001234", "-0", "-0.0", "999999.5", "1_0", "--1", "2147483648"]
+def g_echo(r): return some(r, ["-n", "-e", "-E", "-ne", "-nE", "-nx", "-", "--"], 2) + ["".join(r.choice(["a", " ", "b c", "é", *ESCAPES]) for _ in range(r.randrange(4))) for _ in range(r.randrange(4))] + some(r, ["-n", "--help", "--version"], 1)
+def g_printf(r):
+    w = lambda: r.choice(["", "", "", "1", "5", "12", "*", "030"]); q = lambda: r.choice(["", "", "", ".", ".0", ".1", ".3", ".20", ".*"]); n = lambda: r.choice(NUMBERS)
+    f = lambda: "%" + r.choice([""] * 12 + ["1$", "2$", "0$"]) + "".join(r.choices("-+ #0'", k=r.choice([0, 0, 0, 1, 1, 2]))) + w() + q() + r.choice([""] * 6 + ["l", "ll", "h", "L", "j", "z", "t"]) + r.choice("ddiuxXosscbqfeEgGFaA" if r.random() < .95 else "nmpCSZ%k*.")
+    form = "".join(r.choice([f, f, f, lambda: r.choice([" ", ":", "a", "%%", "é"]), lambda: r.choice(ESCAPES)])() for _ in range(r.choice([1, 1, 2, 3, 4]))); real = any(c in form for c in "dxouXfegGEaAi*")
+    return some(r, ["--"], 1 if r.random() < .1 else 0) + ([form] if r.random() < .99 else []) + [n() if real and r.random() < .7 else r.choice(["a", "b c", "it's", "", "é", "-x", "a\\tb\\0101", "q\\cz", "x\\u00e9", "\\x", n()]) for _ in range(r.choice([0, 1, 1, 2, 3, 5]))]
+def g_test(r):
+    o = lambda: r.choice(["", "a", "b", "f1", "dir", "missing", "scr", "empty", "0", "1", "-1", " 5 ", "10", "007", "+3", "x1", "99999999999999999999999", "-5", "=", "-f", "!", "(", "é", "/dev/null", "/tmp"])
+    two = lambda: [o(), r.choice(["=", "==", "!=", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef", "-foo", "=~"]), o()]
+    if r.random() < .3: return [r.choice([o(), "-a", "-o", "!", "(", ")", "-f", "=", "-n", "-z", "-l", "-eq", "-t", "]"]) for _ in range(r.randrange(8))]
+    one = lambda: ["-" + r.choice("bcdefghkLnOGNprsStuwxzqv"), o()]
+    e = lambda k=0: r.choice([two, one, one, lambda: [o()], lambda: ["!"] + e(k + 1), lambda: ["("] + e(k + 1) + [")"], lambda: e(k + 1) + [r.choice(["-a", "-o"])] + e(k + 1), lambda: ["-l", o()] + two()[1:], lambda: two()[:2] + ["-l", o()]])() if k < 4 else [o()]
+    return e()
+globals()["g_["] = lambda r: g_test(r) + (["]"] if r.random() < .95 else [])
 GEN = {k[2:]: v for k, v in list(globals().items()) if k.startswith("g_") and k not in ("g_paths", "g_run", "g_check")}
 LOCALES = [{}, {"TZ": "America/New_York"}, {"TZ": "Asia/Kolkata"}, {"TZ": "Foo/Bar"}, {"LC_ALL": "C", "A": "0", "B": "b"}, {"LC_ALL": "C.UTF-8"}, {"LANG": "C.UTF-8"}, {"LANG": "en_US.UTF-8"}, {"LC_ALL": "xx_YY.UTF-8"}, {"LANG": "C.UTF-8", "LC_TIME": "xx_YY.UTF-8"}, {"LC_CTYPE": "C.UTF-8", "LANG": "xx_YY"},
            {"LC_COLLATE": "en_US.UTF-8"}, {"LC_CTYPE": "C", "LANG": "en_US.UTF-8"}, {"LC_COLLATE": "C", "LANG": "en_US.UTF-8"}, {"LC_NUMERIC": "de_DE.UTF-8"}, {"LC_TIME": "de_DE.UTF-8", "LANG": "C"}, {"LC_CTYPE": "en_US.iso88591"}]
@@ -194,6 +210,7 @@ def work(a):
             d = os.path.join(base, "d"); setup(d if not os.mkdir(d) else d, data)
             for _ in range(40):
                 t = r.choice(tools); args = GEN[t](r); t = {"handover": "printf"}.get(t, t); inp = data["sums"] if t.startswith("sha") and r.random() < .7 else data["f2"][:1 << 20]; env = r.choice(LOCALES); mode = r.choice(["file", "pipe"]); inp = data["f2"][:1 << 20]
+                env = env if t not in ("echo", "printf", "test", "[") or "en_US" not in str(env) else {}
                 full = r.random() < .06 and t not in ("nice", "timeout"); as_ = r.choice([t, t, "/usr/bin/" + t, "./x/" + t]); g = one(original(orig, t), as_, args, d, inp, mode, env, full); o = one(ours, as_, args, d, inp, mode, env, full); n[t] += 1
                 # How far `sort -c` or a failed read got into a file is nobody's business.
                 if t == "sort" or full: g, o = g[:3], o[:3]

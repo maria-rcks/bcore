@@ -1,0 +1,237 @@
+/// `test` and `[`: whether an expression is true.
+namespace bcore
+
+priv const TEST_HELP: str = "Usage: test EXPRESSION\n       [ EXPRESSION ]\nThe status is 0 if EXPRESSION is true, 1 if it is false and 2 if it is wrong.\n\n  ( E )  ! E  E -a E  E -o E  with ! first, then -a, then -o\n  TEXT, -n TEXT  not empty; -z TEXT  empty\n  A = B, A == B, A != B, A < B, A > B  texts\n  M -eq N, -ne, -lt, -le, -gt, -ge  whole numbers; -l TEXT stands for a length\n  A -nt B, A -ot B, A -ef B  newer, older, the same file\n  -e there  -f file  -d folder  -h, -L link  -s not empty  -b, -c, -p, -S kinds\n  -r, -w, -x allowed  -O, -G ours  -u, -g, -k mode bits  -N changed since read\n  -t N  file N is a terminal\n"
+
+/// The words between `from` and `end`, and how far they were read.
+priv struct Test { words: Vec<std.bytes.Bytes>, at: u64, end: u64 }
+
+/// An expression that means nothing, with what is said about it.
+priv struct TestWrong { text: std.bytes.Bytes }
+
+/// `[` ends with `]`, and only it has the usual options.
+pub fn test_run(mut c: Ctx, bracket: bool) -> bool needs { Sys, std.os.Libc } {
+    let end = c.words.len()
+    if bracket {
+        if end == 2 && std.bytes.eq(c.words[1], b"--help") { c.put(TEST_HELP); return true }
+        if end == 2 && std.bytes.eq(c.words[1], b"--version") { c.put(b"test (bcore)\n"); return true }
+        if end < 2 || !std.bytes.eq(c.words[end - 1], b"]") {
+            c.complain(test_text(b"missing ", b"]", b""), 0)
+            c.status = 2
+            return true
+        }
+        end -= 1
+    }
+    if end < 2 { c.status = 1; return true }
+    let t = Test { words: c.words.clone(), at: 1, end }
+    let yes = try {
+        let v = t.few(end - 1)?
+        if t.at < end { fail TestWrong { text: test_text(b"extra argument ", t.words[t.at], b"") } }
+        v
+    } catch { TestWrong { text } => { c.complain(text, 0); c.status = 2; return true } }
+    c.status = if yes { 0 } else { 1 }
+    true
+}
+
+priv fn test_text(before: [u8], word: [u8], after: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let m = own(before)
+    m.push_bytes(said(word))
+    m.push_bytes(after)
+    m
+}
+
+priv fn Test.word(t: Test, k: u64) -> [u8] { if k < t.end { t.words[k].view_of() } else { "" } }
+priv fn Test.is(t: Test, k: u64, text: [u8]) -> bool { k < t.end && std.bytes.eq(t.words[k], text) }
+
+/// Something is missing. The last word gets the blame.
+priv fn Test.short(t: Test) -> TestWrong needs { Sys, std.os.Libc } { TestWrong { text: test_text(b"missing argument after ", t.words[t.end - 1], b"") } }
+
+/// With up to four words, their number says what they can mean. More of them are read from left to right.
+priv fn Test.few(mut t: Test, n: u64) -> bool needs { Sys, std.os.Libc } fails { TestWrong } {
+    let k = t.at
+    if n == 1 { t.at += 1; return t.words[k].len() > 0 }
+    if n == 2 {
+        if t.is(k, b"!") { t.at += 1; return !t.few(1)? }
+        if !test_dash(t.word(k)) { fail t.short() }
+        return t.one()?
+    }
+    if n == 3 {
+        if test_two(t.word(k + 1)) { return t.pair(false)? }
+        if t.is(k, b"!") { t.at += 1; return !t.few(2)? }
+        if t.is(k, b"(") && t.is(k + 2, b")") {
+            t.at += 1
+            let v = t.few(1)?
+            t.at += 1
+            return v
+        }
+        if t.is(k + 1, b"-a") || t.is(k + 1, b"-o") { return t.any()? }
+        fail TestWrong { text: test_text(b"", t.word(k + 1), b": binary operator expected") }
+    }
+    if n == 4 {
+        if t.is(k, b"!") { t.at += 1; return !t.few(3)? }
+        if t.is(k, b"(") && t.is(k + 3, b")") {
+            t.at += 1
+            let v = t.few(2)?
+            t.at += 1
+            return v
+        }
+    }
+    t.any()?
+}
+
+priv fn Test.any(mut t: Test) -> bool needs { Sys, std.os.Libc } fails { TestWrong } {
+    let v = t.all()?
+    while t.is(t.at, b"-o") { t.at += 1; if t.all()? { v = true } }
+    v
+}
+
+priv fn Test.all(mut t: Test) -> bool needs { Sys, std.os.Libc } fails { TestWrong } {
+    let v = t.term()?
+    while t.is(t.at, b"-a") { t.at += 1; if !t.term()? { v = false } }
+    v
+}
+
+priv fn Test.term(mut t: Test) -> bool needs { Sys, std.os.Libc } fails { TestWrong } {
+    let turned = false
+    while t.is(t.at, b"!") { t.at += 1; turned = !turned }
+    if t.at >= t.end { fail t.short() }
+    let k = t.at
+    let left = t.end - k
+    let v = false
+    if t.is(k, b"(") {
+        t.at += 1
+        if t.at >= t.end { fail t.short() }
+        // What is inside counts by its number of words again, up to the first `)`.
+        let n: u64 = 1
+        while t.at + n < t.end && !t.is(t.at + n, b")") {
+            if n == 4 { n = t.end - t.at; break }
+            n += 1
+        }
+        v = t.few(n)?
+        if t.at >= t.end { fail TestWrong { text: test_text(b"", b")", b" expected") } }
+        if !t.is(t.at, b")") {
+            let m = test_text(b"", b")", b" expected, found ")
+            m.push_bytes(said(t.words[t.at]))
+            fail TestWrong { text: m }
+        }
+        t.at += 1
+    } else if left >= 4 && t.is(k, b"-l") && test_two(t.word(k + 2)) { v = t.pair(true)? }
+    else if left >= 3 && test_two(t.word(k + 1)) { v = t.pair(false)? }
+    else if test_dash(t.word(k)) { v = t.one()? }
+    else { t.at += 1; v = t.words[k].len() > 0 }
+    v != turned
+}
+
+/// `-` and one letter.
+priv fn test_dash(w: [u8]) -> bool { w.len() == 2 && w[0] == '-' }
+
+priv fn test_two(w: [u8]) -> bool {
+    for x in ["=", "==", "!=", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef"] { if std.bytes.eq(w, x) { return true } }
+    false
+}
+
+/// `-f NAME` and the like.
+priv fn Test.one(mut t: Test) -> bool needs { Sys, std.os.Libc } fails { TestWrong } {
+    let what = t.words[t.at].byte(1)
+    if std.bytes.find_byte(b"bcdefghkLnOGNprsStuwxz", 0, 22, what) == 22 { fail TestWrong { text: test_text(b"", t.words[t.at], b": unary operator expected") } }
+    if t.at + 1 >= t.end { fail t.short() }
+    let w = t.words[t.at + 1].clone()
+    t.at += 2
+    match what {
+        'n' => return w.len() > 0
+        'z' => return w.len() == 0
+        't' => {
+            let n = test_number(w)?
+            // No file has a number this long.
+            if n.minus || n.digits.len() > 9 { return false }
+            let fd: i32 = 0
+            for b in n.digits.view_of() { fd = fd * 10 + (b - '0').to_i32() }
+            return Sys.sys_isatty(fd) == 1
+        }
+        'r' => return may(w, 4)
+        'w' => return may(w, 2)
+        'x' => return may(w, 1)
+        _ => {}
+    }
+    let l = cp_look(HERE, cpath(w), if what == 'h' || what == 'L' { NO_FOLLOW } else { 0 })
+    if l.code != 0 { return false }
+    match what {
+        'e' => true
+        'f' => l.plain()
+        'd' => l.folder()
+        'h' | 'L' => l.link()
+        's' => l.i.size > 0
+        'b' => l.kind() == 6
+        'c' => l.kind() == 2
+        'p' => l.kind() == 1
+        'S' => l.kind() == 12
+        'u' => l.mode & 0x800 != 0
+        'g' => l.mode & 0x400 != 0
+        'k' => l.mode & 0x200 != 0
+        'O' => l.uid == Sys.sys_identity(107, 0).to_u64()
+        'G' => l.gid == Sys.sys_identity(108, 0).to_u64()
+        _ => l.times[2] > l.times[0] || l.times[2] == l.times[0] && l.times[3] > l.times[1]
+    }
+}
+
+/// `A = B` and the like. With `long`, `-l` is in front of A.
+priv fn Test.pair(mut t: Test, long: bool) -> bool needs { Sys, std.os.Libc } fails { TestWrong } {
+    if long { t.at += 1 }
+    let a = t.words[t.at].clone()
+    let how = t.words[t.at + 1].clone()
+    let far = t.is(t.at + 2, b"-l") && t.at + 3 < t.end
+    if far { t.at += 1 }
+    let b = t.words[t.at + 2].clone()
+    t.at += 3
+    let h = how.view_of()
+    if h[0] != '-' {
+        if h[0] == '<' { return std.bytes.cmp(a, b) is .Less }
+        if h[0] == '>' { return std.bytes.cmp(a, b) is .Greater }
+        return std.bytes.eq(a, b) == (h[0] == '=')
+    }
+    if h[2] == 't' && h[1] != 'l' && h[1] != 'g' || h[2] == 'f' {
+        if long || far { let m = own(h); m.push_str(" does not accept -l"); fail TestWrong { text: m } }
+        let x = cp_look(HERE, cpath(a), 0)
+        let y = cp_look(HERE, cpath(b), 0)
+        if h[2] == 'f' { return x.code == 0 && y.code == 0 && x.id == y.id }
+        return if h[1] == 'n' { test_newer(x, y) } else { test_newer(y, x) }
+    }
+    let x = if long { test_length(a) } else { test_number(a)? }
+    let y = if far { test_length(b) } else { test_number(b)? }
+    let order = test_order(x, y)
+    if std.bytes.eq(h, b"-eq") { order == 0 } else if std.bytes.eq(h, b"-ne") { order != 0 } else if std.bytes.eq(h, b"-lt") { order < 0 }
+    else if std.bytes.eq(h, b"-le") { order <= 0 } else if std.bytes.eq(h, b"-gt") { order > 0 } else { order >= 0 }
+}
+
+priv fn test_newer(p: CpLook, q: CpLook) -> bool { p.code == 0 && (q.code != 0 || p.times[2] > q.times[2] || p.times[2] == q.times[2] && p.times[3] > q.times[3]) }
+
+/// A whole number of any length, without zeros in front.
+priv struct TestNumber { minus: bool, digits: std.bytes.Bytes }
+
+priv fn test_length(w: [u8]) -> TestNumber {
+    let b = std.bytes.Bytes.new()
+    if w.len() > 0 { b.push_u64(w.len()) }
+    TestNumber { minus: false, digits: b }
+}
+
+priv fn test_number(w: [u8]) -> TestNumber needs { Sys, std.os.Libc } fails { TestWrong } {
+    let i: u64 = 0
+    while i < w.len() && (w[i] == ' ' || w[i] == '\t') { i += 1 }
+    let minus = i < w.len() && w[i] == '-'
+    if i < w.len() && (w[i] == '-' || w[i] == '+') { i += 1 }
+    let e = lines_digits(w, i)
+    let rest = e
+    while rest < w.len() && (w[rest] == ' ' || w[rest] == '\t') { rest += 1 }
+    if e == i || rest < w.len() { fail TestWrong { text: test_text(b"invalid integer ", w, b"") } }
+    while i < e && w[i] == '0' { i += 1 }
+    TestNumber { minus: minus && i < e, digits: own(w[i..e]) }
+}
+
+/// Below 0 if `a` is less than `b`, 0 if they are alike.
+priv fn test_order(a: TestNumber, b: TestNumber) -> i64 {
+    if a.minus != b.minus { return if a.minus { -1 } else { 1 } }
+    let size: i64 = if a.digits.len() != b.digits.len() { if a.digits.len() < b.digits.len() { -1 } else { 1 } } else {
+        match std.bytes.cmp(a.digits, b.digits) { .Less => -1, .Equal => 0, .Greater => 1 }
+    }
+    if a.minus { -size } else { size }
+}

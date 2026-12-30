@@ -485,3 +485,18 @@ sha256sum gone
 md5sum gone f1
 shasum gone
 sort dir
+echo a b
+echo -n a
+echo -e 'a\tb\0101\x41'
+printf '%s\n' a b c
+printf '%05d %x %-5s|\n' 42 255 ab
+printf '%.2f %e %g\n' 3.14159 1234.5 0.0001
+printf '%b %q\n' 'a\tb' "it's"
+printf '%d\n' abc
+test -f f1
+test a = b
+test 3 -gt 2
+[ -d dir ]
+[ -n '' -o 5 -le 5 ]
+[ a
+xargs -n1 printf '%s,'

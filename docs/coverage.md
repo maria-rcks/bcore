@@ -21,6 +21,7 @@
 | `pwd` | A working directory that the kernel cannot name, including paths over 4,096 bytes |
 | `uname` | Only the general cases below |
 | `id` | Lookups requiring non-file account services, unsupported account records, security contexts and process group lists over 1,024 entries |
+| [`echo` `printf` `test` `[`](guide.md#printing-and-testing) | Only the general cases below |
 | `nproc` | no usable kernel count or OpenMP setting |
 | `printenv` | only the general cases below |
 | [`which`](guide.md#finding-commands) | Only general restrictions such as an unsupported locale or a closed standard descriptor. Option errors are handled locally as in debianutils |
@@ -30,7 +31,7 @@
 | [`chmod` `chown` `mkdir`](guide.md#modes-and-owners) | Only the general cases below |
 | [`cp` `mv` `rm`](guide.md#copying-moving-and-removing) | Only the general cases below |
 
-Command line errors, `--help` and `--version` generally go to the original. When it is absent, `chmod`, `chown`, `cmp`, `cp`, `date`, `df`, `du`, `id`, `ls`, `mkdir`, `mv`, `nproc`, `printenv`, `pwd`, `rm`, `stat`, `uname` and `xargs` have built-in help. `chmod`, `chown`, `cp`, `date`, `ls`, `mkdir`, `mv`, `rm` and `xargs` always answer those themselves, and `pwd`, `uname`, `id` and `printenv` also diagnose bad options.
+Command line errors, `--help` and `--version` generally go to the original. When it is absent, `chmod`, `chown`, `cmp`, `cp`, `date`, `df`, `du`, `echo`, `id`, `ls`, `mkdir`, `mv`, `nproc`, `printenv`, `printf`, `pwd`, `rm`, `stat`, `test`, `uname` and `xargs` have built-in help. `chmod`, `chown`, `cp`, `date`, `echo`, `ls`, `mkdir`, `mv`, `printf`, `rm`, `test` and `xargs` always answer those themselves, and `pwd`, `uname`, `id` and `printenv` also diagnose bad options.
 
 **The language matters.** In `C` and `C.UTF-8` all of the above holds. If only a part of the locale is another one, such as `LC_COLLATE`, or its characters aren't UTF-8, everything goes to the original. With `en_US.UTF-8`, which many systems set, `sort`, `uniq`, `cmp`, `ls`, `date`, `shasum`, counting words or characters with `wc`, and `tr` with classes such as `[:upper:]` go to the original as well, because only the installed locale can say how they behave. In other languages everything does.
 

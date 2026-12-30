@@ -32,10 +32,10 @@ priv fn truth(mut c: Ctx, status: u8) -> bool {
 }
 
 /// Every name this program answers to, with a space around each.
-priv const MAIN_NAMES: str = " base64 basename b2sum cat chmod chown cksum cmp cp cut date df dirname du env expr false head id ln ls md5sum mkdir mktemp mv nice nl nproc od printenv pwd readlink realpath rm rmdir seq sha1sum sha256sum sha384sum sha512sum shasum sleep sort stat tail tee timeout touch tr true uname uniq wc which xargs "
+priv const MAIN_NAMES: str = " [ base64 basename b2sum cat chmod chown cksum cmp cp cut date df dirname du echo env expr false head id ln ls md5sum mkdir mktemp mv nice nl nproc od printenv printf pwd readlink realpath rm rmdir seq sha1sum sha256sum sha384sum sha512sum shasum sleep sort stat tail tee test timeout touch tr true uname uniq wc which xargs "
 
 /// The tools that know what `POSIXLY_CORRECT` changes.
-priv const MAIN_POSIX: str = " chmod chown cp date ls mkdir mv pwd rm xargs "
+priv const MAIN_POSIX: str = " [ chmod chown cp date echo ls mkdir mv printf pwd rm test xargs "
 
 /// Where the originals are, in the order they are looked for. Never `PATH`, which leads back here.
 priv const MAIN_FOLDERS: [str; 4] = ["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"]
@@ -156,6 +156,7 @@ priv fn main_closed() -> bool needs { Sys, std.os.Libc } {
 priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
     let name = c.tool.to_str() ?? ""
     match name {
+        "[" => test_run(mut c, true)
         "base64" => base64(mut c)
         "basename" => basename(mut c)
         "b2sum" => sums(mut c, .Blake2)
@@ -170,6 +171,7 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "df" => df(mut c)
         "dirname" => dirname(mut c)
         "du" => du(mut c)
+        "echo" => echo(mut c)
         "env" => env(mut c)
         "expr" => expr(mut c)
         "false" => truth(mut c, 1)
@@ -186,6 +188,7 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "nproc" => nproc(mut c)
         "od" => od(mut c)
         "printenv" => printenv(mut c)
+        "printf" => printf(mut c)
         "pwd" => pwd(mut c)
         "readlink" => readlink(mut c)
         "realpath" => realpath(mut c)
@@ -202,6 +205,7 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "stat" => stat_run(mut c)
         "tail" => tail(mut c)
         "tee" => tee(mut c)
+        "test" => test_run(mut c, false)
         "timeout" => timeout(mut c)
         "touch" => touch(mut c)
         "tr" => tr(mut c)

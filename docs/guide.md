@@ -149,6 +149,12 @@ A walk with `-R` goes through open folders. It never follows a link that it wasn
 
 `mkdir -m` never gives a folder more rights than asked for, not even for a moment.
 
+## Printing and testing
+
+`echo`, `printf`, `test` and `[` are here for programs that start them by name, such as `xargs echo` or `find -exec test`. A shell uses its own.
+
+`echo` takes `-n`, `-e` and `-E`. `printf` has all conversions of GNU 9.7, with `%b`, `%q`, `%2$s`, `*` and `'A`, and calculates fractions with 80 bits. `test` has all its operators, whole numbers of any length and `-l TEXT` for a length. `test --help` is just a word that isn't empty, as POSIX has it; `[ --help` explains.
+
 ## Dates
 
 `date` has all options of GNU 9.7. `-d` reads dates in words and digits, alone or together: `2024-02-29 12:30`, `29 feb 2024 1:30pm`, `2024-02-29T12:30:00+02:00`, `@1700000000.5`, `next friday`, `3 days ago`, `tomorrow 9:00 UTC`, `TZ="Asia/Tokyo" 9:00`. `-f` reads one from each line of a file. `-s`, or a plain `MMDDhhmm[[CC]YY][.ss]`, sets the clock, which takes the right to.
@@ -171,6 +177,7 @@ In a few places bcore is more careful than GNU 9.7, and so differs:
 | `cp -r folder ''`, and some other options with an empty target | copies into the current folder | an error |
 | `mv -b --update=none a new` | moves the file, then complains about the options | only complains |
 | `cp -b file link`, where the link leads to the file | renames the file and can't find it any more | says that both are the same file |
+| `mv` to a disk that can't take an extended attribute, for want of room or after an error | leaves it out, says so and removes the source | keeps the source |
 | `mv -b` when the move fails after the backup | can leave the old file under the backup's name | puts it back |
 
 `--context` and `-Z` need a kernel with SELinux and are ignored like in GNU without one.

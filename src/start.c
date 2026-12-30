@@ -87,7 +87,7 @@ static const char *start_last(const char *path) {
 }
 
 /* The same names as in main.blood, with a space around each. */
-static const char start_names[] = " base64 basename b2sum cat chmod chown cmp cp cut date df dirname du env expr false head id ln ls md5sum mkdir mktemp mv nice nl nproc printenv pwd readlink realpath rm seq sha1sum sha256sum sha384sum sha512sum shasum sleep sort stat tail tee timeout touch tr true uname uniq wc which xargs ";
+static const char start_names[] = " [ base64 basename b2sum cat chmod chown cksum cmp cp cut date df dirname du echo env expr false head id ln ls md5sum mkdir mktemp mv nice nl nproc od printenv printf pwd readlink realpath rm rmdir seq sha1sum sha256sum sha384sum sha512sum shasum sleep sort stat tail tee test timeout touch tr true uname uniq wc which xargs ";
 
 static int start_known(const char *name) {
     const char *at = start_names;

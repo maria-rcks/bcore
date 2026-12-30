@@ -1,0 +1,466 @@
+/// `echo` and `printf`: words on the command line, as they are or put into a form.
+namespace bcore
+
+priv const ECHO_HELP: str = "Usage: echo [-neE] [WORD]...\nPrint the words with a space between them.\n\n  -n  no new line at the end\n  -e  read escapes: \\\\ \\a \\b \\c \\e \\f \\n \\r \\t \\v \\0NNN \\xHH\n  -E  leave them as they are (default)\n"
+priv const PRINTF_HELP: str = "Usage: printf FORMAT [WORD]...\nPrint the words as FORMAT says, which is used again until none is left.\n\n  %s %c %b (escapes in the word are read) %q (quoted for a shell)\n  %d %i %u %o %x %X %f %F %e %E %g %G %a %A, with - + space # 0 ', a width and a precision\n  %1$$s  the first word, and so on\n  \\\\ \\\" \\a \\b \\c \\e \\f \\n \\r \\t \\v \\NNN \\xHH \\uHHHH \\UHHHHHHHH %%\n"
+
+pub fn echo(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let strict = env_get("POSIXLY_CORRECT\0") is .Some(_)
+    if !strict && c.words.len() == 2 {
+        if std.bytes.eq(c.words[1], b"--help") { c.put(ECHO_HELP); return true }
+        if std.bytes.eq(c.words[1], b"--version") { c.put(b"echo (bcore)\n"); return true }
+    }
+    let ends = true
+    let reads = strict
+    let at: u64 = 1
+    // Under POSIX only `-n` as the first word makes the others options as well.
+    if !strict || c.words.len() > 1 && std.bytes.eq(c.words[1], b"-n") {
+        while at < c.words.len() {
+            let w = c.words[at].view_of()
+            if w.len() < 2 || w[0] != '-' { break }
+            let all = true
+            for b in w[1..] { if b != 'n' && b != 'e' && b != 'E' { all = false } }
+            if !all { break }
+            for b in w[1..] { if b == 'n' { ends = false } else { reads = b == 'e' || strict } }
+            at += 1
+        }
+    }
+    for k in at..c.words.len() {
+        if k > at { c.out.push_byte(' ') }
+        let w = c.words[k].clone()
+        if !reads { c.put(w); continue }
+        let i: u64 = 0
+        while i < w.len() {
+            let e = std.bytes.find_byte(w, i, w.len(), '\\')
+            c.out.push_bytes(w.view_range(i, e))
+            i = e
+            if e == w.len() { break }
+            match say_escape(w, mut i, mut c.out, .Echo) {
+                .Stop => return true
+                _ => {}
+            }
+        }
+        c.room()
+    }
+    if ends { c.out.push_byte('\n') }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum SayFrom { Echo, Word, Format }
+
+@derive(Copy, Eq)
+priv enum SayCame { Fine, Stop, NoHex, NoLetter }
+
+/// The value of a hex digit, 99 for anything else.
+priv fn say_hex(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() } else if (b | 32) >= 'a' && (b | 32) <= 'f' { ((b | 32) - 'a').to_u32() + 10 } else { 99 }
+}
+
+/// Reads the escape that `i` is at and moves `i` behind it. What means nothing stays as it is.
+priv fn say_escape(w: [u8], mut i: u64, mut out: std.bytes.Bytes, from: SayFrom) -> SayCame needs { Sys, std.os.Libc } {
+    let b: u8 = if i + 1 < w.len() { w[i + 1] } else { 0 }
+    let at = i + 2
+    let plain: u8 = match b {
+        'a' => 7
+        'b' => 8
+        'e' => 27
+        'f' => 12
+        'n' => 10
+        'r' => 13
+        't' => 9
+        'v' => 11
+        '\\' => '\\'
+        '"' if from != .Echo => '"'
+        _ => 0
+    }
+    if plain != 0 { out.push_byte(plain); i = at; return .Fine }
+    if b == 'c' { i = at; return .Stop }
+    if b >= '0' && b <= '7' {
+        // `echo` and `%b` know a `0` in front that doesn't count.
+        if !(b == '0' && from != .Format) { at -= 1 }
+        let v: u32 = 0
+        let end = at + 3
+        while at < end && at < w.len() && w[at] >= '0' && w[at] <= '7' { v = v * 8 + (w[at] - '0').to_u32(); at += 1 }
+        out.push_byte((v & 255).to_u8())
+        i = at
+        return .Fine
+    }
+    if b == 'x' {
+        let v: u32 = 0
+        let end = at + 2
+        while at < end && at < w.len() && say_hex(w[at]) < 16 { v = v * 16 + say_hex(w[at]); at += 1 }
+        if at == i + 2 {
+            if from != .Echo { return .NoHex }
+            out.push_str("\\x")
+        } else { out.push_byte(v.to_u8()) }
+        i = at
+        return .Fine
+    }
+    if (b == 'u' || b == 'U') && from != .Echo {
+        let size: u64 = if b == 'u' { 4 } else { 8 }
+        let v: u32 = 0
+        for _k in 0..size {
+            if at >= w.len() || say_hex(w[at]) > 15 { return .NoHex }
+            v = v * 16 + say_hex(w[at])
+            at += 1
+        }
+        if v >= 0xd800 && v < 0xe000 { return .NoLetter }
+        if v < 128 || v <= 0x10ffff && (utf8_locale() ?? true) {
+            if v < 128 { out.push_byte(v.to_u8()) }
+            else if v < 0x800 { out.push_byte((v >> 6 | 0xc0).to_u8()) }
+            else if v < 0x10000 { out.push_byte((v >> 12 | 0xe0).to_u8()); out.push_byte((v >> 6 & 63 | 128).to_u8()) }
+            else { out.push_byte((v >> 18 | 0xf0).to_u8()); out.push_byte((v >> 12 & 63 | 128).to_u8()); out.push_byte((v >> 6 & 63 | 128).to_u8()) }
+            if v >= 128 { out.push_byte((v & 63 | 128).to_u8()) }
+        } else {
+            // No such letter in this locale.
+            let long = v > 0xffff
+            out.push_str(if long { "\\U" } else { "\\u" })
+            let k: u32 = if long { 8 } else { 4 }
+            while k > 0 { k -= 1; out.push_byte(b"0123456789ABCDEF"[(v >> (k * 4) & 15).to_u64()]) }
+        }
+        i = at
+        return .Fine
+    }
+    out.push_byte('\\')
+    if b != 0 { out.push_byte(b); i = at } else { i += 1 }
+    .Fine
+}
+
+// printf
+
+/// What stands between `%` and its letter. A width or precision below 0 isn't there.
+@derive(Copy)
+priv struct SayHow { left: bool = false, plus: bool = false, space: bool = false, other: bool = false, zero: bool = false, wide: i64 = -1, exact: i64 = -1 }
+
+pub fn printf(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if c.words.len() == 2 {
+        if std.bytes.eq(c.words[1], b"--help") { c.put(PRINTF_HELP); return true }
+        if std.bytes.eq(c.words[1], b"--version") { c.put(b"printf (bcore)\n"); return true }
+    }
+    let first: u64 = if c.words.len() > 1 && std.bytes.eq(c.words[1], b"--") { 2 } else { 1 }
+    if c.words.len() <= first { return usage(mut c, "missing operand", 1) }
+    let form = c.words[first].clone()
+    let at = first + 1
+    loop {
+        let from = at
+        if !printf_once(mut c, form, mut at) { return true }
+        c.room()
+        if at == from || at >= c.words.len() { break }
+        continue()
+    }
+    if at < c.words.len() {
+        let m = own(b"warning: ignoring excess arguments, starting with ")
+        m.push_bytes(said(c.words[at]))
+        c.warn(m)
+    }
+    true
+}
+
+/// Goes through the format once. `at` is the first word it may use, and ends behind the last one it did. False to print nothing more.
+priv fn printf_once(mut c: Ctx, form: [u8], mut at: u64) -> bool needs { Sys, std.os.Libc } {
+    let base = at
+    let next = at
+    let i: u64 = 0
+    while i < form.len() {
+        let b = form[i]
+        if b == '\\' {
+            let had = i
+            match say_escape(form, mut i, mut c.out, .Format) {
+                .Fine => {}
+                // Whatever went wrong before, this counts as a good end.
+                .Stop => { c.status = 0; return false }
+                x => { printf_wrong(mut c, form[had..], x); return false }
+            }
+            continue
+        }
+        if b != '%' {
+            let e = i
+            while e < form.len() && form[e] != '%' && form[e] != '\\' { e += 1 }
+            c.put(form[i..e])
+            i = e
+            continue
+        }
+        let start = i
+        i += 1
+        if i < form.len() && form[i] == '%' { c.out.push_byte('%'); i += 1; continue }
+        // `%2$s` takes the second word of this round.
+        let which = printf_place(form, mut i, base)
+        let h = SayHow {}
+        let marks = std.bytes.Bytes.new()
+        while i < form.len() && std.bytes.find_byte(b"-+ #0'I", 0, 7, form[i]) < 7 {
+            match form[i] { '-' => h.left = true, '+' => h.plus = true, ' ' => h.space = true, '#' => h.other = true, '0' => h.zero = true, _ => marks.push_byte(form[i]) }
+            i += 1
+        }
+        let star = false
+        if i < form.len() && form[i] == '*' {
+            i += 1
+            star = true
+            let w = printf_place(form, mut i, base)
+            let k = if w is .Some(n) { n } else { next += 1; next - 1 }
+            if k + 1 > at { at = k + 1 }
+            if k < c.words.len() {
+                let v = printf_whole(mut c, k, true)
+                if v > 2147483647 || v < -2147483648 { printf_size(mut c, "invalid field width: ", k); return false }
+                h.wide = v
+                if v < 0 { h.left = true; h.wide = -v }
+            }
+        } else { h.wide = printf_digits(form, mut i) }
+        let dot = i < form.len() && form[i] == '.'
+        if dot {
+            i += 1
+            if i < form.len() && form[i] == '*' {
+                i += 1
+                let w = printf_place(form, mut i, base)
+                let k = if w is .Some(n) { n } else { next += 1; next - 1 }
+                if k + 1 > at { at = k + 1 }
+                h.exact = 0
+                if k < c.words.len() {
+                    let v = printf_whole(mut c, k, true)
+                    if v > 2147483647 { printf_size(mut c, "invalid precision: ", k); return false }
+                    h.exact = if v < 0 { -1 } else { v }
+                }
+            } else {
+                h.exact = printf_digits(form, mut i)
+                if h.exact < 0 { h.exact = 0 }
+            }
+        }
+        while i < form.len() && std.bytes.find_byte(b"hlLjtz", 0, 6, form[i]) < 6 { i += 1 }
+        let what: u8 = if i < form.len() { form[i] } else { 0 }
+        let bare = i == start + 1 || which is .Some(_) && !(h.left || h.plus || h.space || h.other || h.zero || h.wide >= 0 || star || dot || marks.len() > 0)
+        let grouped = std.bytes.find_byte(marks, 0, marks.len(), '\'') < marks.len() || marks.len() > 0
+        let fits = match what {
+            'd' | 'i' | 'u' => !h.other
+            'x' | 'X' | 'o' | 'a' | 'A' | 'e' | 'E' => !grouped
+            'f' | 'F' | 'g' | 'G' => true
+            's' => !h.other && !h.zero && !grouped
+            'c' => !h.other && !h.zero && !grouped && !dot
+            'b' | 'q' => bare
+            _ => false
+        }
+        if !fits {
+            let m = own(form[start..(if i < form.len() { i + 1 } else { i })])
+            m.push_str(": invalid conversion specification")
+            c.complain(m, 0)
+            return false
+        }
+        i += 1
+        let k = if which is .Some(n) { n } else { next += 1; next - 1 }
+        if k + 1 > at { at = k + 1 }
+        let there = k < c.words.len()
+        match what {
+            'd' | 'i' => { let v = if there { printf_whole(mut c, k, true) } else { 0 }; printf_number(mut c.out, if v < 0 { 0u64.wrapping_sub(v.to_u64()) } else { v.to_u64() }, v < 0, what, h) }
+            'u' | 'o' | 'x' | 'X' => { let v = if there { printf_whole(mut c, k, false).to_u64() } else { 0 }; printf_number(mut c.out, v, false, what, h) }
+            's' => {
+                let w = if there { c.words[k].clone() } else { std.bytes.Bytes.new() }
+                if h.exact >= 0 && h.exact.to_u64() < w.len() { w.truncate(h.exact.to_u64()) }
+                printf_pad(mut c.out, w, h)
+            }
+            'c' => { let w = own(if there && c.words[k].len() > 0 { c.words[k].view_range(0, 1) } else { "\0" }); printf_pad(mut c.out, w, h) }
+            'q' => if there { c.put(quoted(c.words[k], false)) }
+            'b' => {
+                if !there { continue }
+                let w = c.words[k].clone()
+                let j: u64 = 0
+                while j < w.len() {
+                    let e = std.bytes.find_byte(w, j, w.len(), '\\')
+                    c.out.push_bytes(w.view_range(j, e))
+                    j = e
+                    if e == w.len() { break }
+                    match say_escape(w, mut j, mut c.out, .Word) {
+                        .Fine => {}
+                        .Stop => { c.status = 0; return false }
+                        x => { printf_wrong(mut c, w.view_range(e, w.len()), x); return false }
+                    }
+                }
+            }
+            _ => printf_real(mut c, k, what, h, marks.len() > 0)
+        }
+        c.room()
+    }
+    true
+}
+
+/// `N$` at `i`: the place of the word it means.
+priv fn printf_place(form: [u8], mut i: u64, base: u64) -> Option<u64> {
+    let e = lines_digits(form, i)
+    if e == i || e > i + 9 || e >= form.len() || form[e] != '$' { return .None }
+    let n: u64 = 0
+    for b in form[i..e] { n = n * 10 + (b - '0').to_u64() }
+    if n == 0 { return .None }
+    i = e + 1
+    .Some(base + n - 1)
+}
+
+/// A number in the format, -1 if there is none.
+priv fn printf_digits(form: [u8], mut i: u64) -> i64 {
+    let e = lines_digits(form, i)
+    if e == i { return -1 }
+    let v: i64 = 0
+    for b in form[i..e] { if v < 2147483647 { v = v * 10 + (b - '0').to_i64() } }
+    i = e
+    if v > 2147483647 { 2147483647 } else { v }
+}
+
+priv fn printf_wrong(mut c: Ctx, text: [u8], how: SayCame) needs { Sys, std.os.Libc } {
+    if how == .NoHex { c.complain("missing hexadecimal number in escape", 0); return }
+    let m = own(b"invalid universal character name ")
+    m.push_bytes(text[..(if text[1] == 'u' { 6u64 } else { 10u64 })])
+    c.complain(m, 0)
+}
+
+priv fn printf_size(mut c: Ctx, text: str, k: u64) needs { Sys, std.os.Libc } {
+    let m = own(text)
+    m.push_bytes(said(c.words[k]))
+    c.complain(m, 0)
+}
+
+/// Says what is wrong with a number, of which `used` bytes could be read.
+priv fn printf_judge(mut c: Ctx, k: u64, used: u64, range: bool) needs { Sys, std.os.Libc } {
+    let w = c.words[k].clone()
+    let m = said(w)
+    if range { c.complain(m, 34) } else if used == 0 { m.push_str(": expected a numeric value"); c.complain(m, 0) }
+    else if used < w.len() { m.push_str(": value not completely converted"); c.complain(m, 0) }
+}
+
+/// The value of the letter in `'A`, `None` for other words.
+priv fn printf_letter(mut c: Ctx, k: u64) -> Option<u32> needs { Sys, std.os.Libc } {
+    let w = c.words[k].clone()
+    let d = w.view_of()
+    if d.len() < 2 || d[0] != '\'' && d[0] != '"' { return .None }
+    let code = d[1].to_u32()
+    let end: u64 = 2
+    if code >= 128 && (utf8_locale() ?? true) {
+        let (letter, size) = say_letter(d[1..])
+        code = letter
+        end = 1 + size
+    }
+    if end < d.len() {
+        let m = own(b"warning: ")
+        m.push_bytes(d[end..])
+        m.push_str(": character(s) following character constant have been ignored")
+        c.warn(m)
+    }
+    .Some(code)
+}
+
+/// The first letter of a UTF-8 text and its size; a byte that is none stands for itself.
+priv fn say_letter(d: [u8]) -> (u32, u64) {
+    let b = d[0].to_u32()
+    let size: u64 = if b >= 0xf0 && b < 0xf5 { 4 } else if b >= 0xe0 && b < 0xf0 { 3 } else if b >= 0xc2 && b < 0xe0 { 2 } else { 1 }
+    if size == 1 || d.len() < size { return (b, 1) }
+    let v = b & (if size == 2 { 31 } else if size == 3 { 15 } else { 7 })
+    for x in d[1..size] {
+        if x & 0xc0 != 0x80 { return (b, 1) }
+        v = v << 6 | (x & 63).to_u32()
+    }
+    if size == 3 && (v < 0x800 || v >= 0xd800 && v < 0xe000) || size == 4 && (v < 0x10000 || v > 0x10ffff) { return (b, 1) }
+    (v, size)
+}
+
+/// A whole number: decimal, `0x`, `0b` or, with a `0` in front, octal. Those beyond the range are cut to its end.
+priv fn printf_whole(mut c: Ctx, k: u64, signed: bool) -> i64 needs { Sys, std.os.Libc } {
+    if printf_letter(mut c, k) is .Some(code) { return code.to_i64() }
+    let w = c.words[k].clone()
+    let d = w.view_of()
+    let i: u64 = 0
+    while i < d.len() && std.bytes.is_space(d[i]) { i += 1 }
+    let minus = i < d.len() && d[i] == '-'
+    if i < d.len() && (d[i] == '-' || d[i] == '+') { i += 1 }
+    let base: u64 = 10
+    if i < d.len() && d[i] == '0' {
+        base = 8
+        if i + 2 < d.len() && d[i + 1] | 32 == 'x' && say_hex(d[i + 2]) < 16 { base = 16; i += 2 }
+        else if i + 2 < d.len() && d[i + 1] | 32 == 'b' && say_hex(d[i + 2]) < 2 { base = 2; i += 2 }
+    }
+    let from = i
+    let v: u64 = 0
+    let over = false
+    while i < d.len() && say_hex(d[i]).to_u64() < base {
+        let digit = say_hex(d[i]).to_u64()
+        if v > (std.u64.MAX - digit) / base { over = true } else { v = v * base + digit }
+        i += 1
+    }
+    let top: u64 = 1 << 63
+    if signed && (minus && v > top || !minus && v >= top) { over = true }
+    printf_judge(mut c, k, if i == from { 0 } else { i }, over)
+    if over { return if !signed { -1 } else if minus { std.i64.MIN } else { std.i64.MAX } }
+    if minus { 0u64.wrapping_sub(v).to_i64() } else { v.to_i64() }
+}
+
+priv fn printf_pad(mut out: std.bytes.Bytes, text: [u8], h: SayHow) {
+    let gap = if h.wide > 0 && h.wide.to_u64() > text.len() { h.wide.to_u64() - text.len() } else { 0 }
+    if !h.left { for _k in 0..gap { out.push_byte(' ') } }
+    out.push_bytes(text)
+    if h.left { for _k in 0..gap { out.push_byte(' ') } }
+}
+
+priv fn printf_number(mut out: std.bytes.Bytes, v: u64, minus: bool, what: u8, h: SayHow) {
+    let base: u64 = if what == 'o' { 8 } else if what | 32 == 'x' { 16 } else { 10 }
+    let back = std.bytes.Bytes.new()
+    let n = v
+    while n > 0 { back.push_byte((if what == 'X' { b"0123456789ABCDEF" } else { b"0123456789abcdef" })[n % base]); n = n / base }
+    let least: u64 = if h.exact < 0 { 1 } else { h.exact.to_u64() }
+    if what == 'o' && h.other && back.len() >= least { least = back.len() + 1 }
+    let head = std.bytes.Bytes.new()
+    if what == 'd' || what == 'i' { if minus { head.push_byte('-') } else if h.plus { head.push_byte('+') } else if h.space { head.push_byte(' ') } }
+    if h.other && v != 0 && base == 16 { head.push_byte('0'); head.push_byte(what) }
+    let digits = if back.len() > least { back.len() } else { least }
+    // Zeros fill the width only if nothing else says how many digits there are.
+    if h.zero && !h.left && h.exact < 0 && h.wide > 0 && h.wide.to_u64() > head.len() + digits { digits = h.wide.to_u64() - head.len() }
+    for _k in back.len()..digits { head.push_byte('0') }
+    let k = back.len()
+    while k > 0 { k -= 1; head.push_byte(back.byte(k)) }
+    printf_pad(mut out, head, h)
+}
+
+/// A number with a fraction.
+priv fn printf_real(mut c: Ctx, k: u64, what: u8, h: SayHow, marked: bool) needs { Sys, std.os.Libc } {
+    let _ = marked
+    let word = own(b"0")
+    let there = k < c.words.len()
+    let letter: Option<u32> = if there { printf_letter(mut c, k) } else { .Some(0) }
+    if letter is .Some(code) { word.clear(); word.push_u64(code.to_u64()) } else { word = c.words[k].clone() }
+    let size = word.len()
+    word.push_byte(0)
+    let told: [i64; 5] = [0; 5]
+    let text = std.bytes.Bytes.new()
+    if what | 32 == 'a' {
+        let buf = std.bytes.Bytes.zeroed(64)
+        let n = Sys.sys_number_hex(mut buf.slice_mut(0, 64), word, h.exact, if h.other { 1 } else { 0 }, mut told)
+        if n > 0 {
+            if told[2] != 0 { text.push_byte('-') } else if h.plus { text.push_byte('+') } else if h.space { text.push_byte(' ') }
+            let split = told[4].to_u64()
+            text.push_bytes(buf.view_range(0, 2))
+            let whole = text.len() - 2 + n.to_u64() + told[3].to_u64()
+            if h.zero && !h.left && h.wide > 0 { for _k in whole..h.wide.to_u64() { text.push_byte('0') } }
+            text.push_bytes(buf.view_range(2, split))
+            for _k in 0..told[3] { text.push_byte('0') }
+            text.push_bytes(buf.view_range(split, n.to_u64()))
+            if what == 'A' { for q in 0..text.len() { let b = text.byte(q); if b >= 'a' && b <= 'z' { text.set(q, b - 32) } } }
+        }
+    }
+    if text.len() == 0 {
+        let form = own(b"%")
+        if h.left { form.push_byte('-') }
+        if h.plus { form.push_byte('+') }
+        if h.space { form.push_byte(' ') }
+        if h.other { form.push_byte('#') }
+        if h.zero { form.push_byte('0') }
+        if h.wide > 0 { form.push_i64(h.wide) }
+        if h.exact >= 0 { form.push_byte('.'); form.push_i64(h.exact) }
+        form.push_byte('L')
+        form.push_byte(what)
+        form.push_byte(0)
+        let room: u64 = 128
+        loop {
+            text = std.bytes.Bytes.zeroed(room)
+            let n = Sys.sys_number_show(mut text.slice_mut(0, room), room, form, word, mut told)
+            if n >= room.to_i64() { room = n.to_u64() + 1; continue() }
+            text.truncate(if n > 0 { n.to_u64() } else { 0 })
+            break
+        }
+        c.put(text)
+    } else { printf_pad(mut c.out, text, h) }
+    if there && letter is .None { let _ = size; printf_judge(mut c, k, told[0].to_u64(), told[1] == 34) }
+}
