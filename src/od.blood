@@ -129,12 +129,13 @@ pub fn od(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let starred = false
     let read_buf = std.bytes.Bytes.with_capacity(OD_READ)
 
+    let opened = false
     for name in p.rest {
         let fd = match c.open(name, .Bare) {
             .Open(input) => input
             .Skip => continue()
-            .Original => return false
         }
+        opened = true
 
         // Handle -j skipping.
         let file_done = false
@@ -224,6 +225,7 @@ pub fn od(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         if skip_left == 0 && has_limit && limit_left == 0 { break }
     }
 
+    if !opened { return true }
     if skip_left > 0 {
         c.complain(b"cannot skip past end of combined input", 0)
         return true

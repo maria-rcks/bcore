@@ -68,7 +68,7 @@ pub fn uniq(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let name = p.rest[0].clone()
     // `+N` is an old way to write `-s N`.
     if name.len() > 1 && name.view_of()[0] == '+' { return false }
-    let .Open(fd) = c.open(name, .Bare) else { return false }
+    let .Open(fd) = c.open(name, .Bare) else { return true }
     let r = Reader.new(fd)
     let failed: i32 = try {
         if u.grouped || u.all { uniq_groups(mut c, mut r, u)? } else { uniq_firsts(mut c, mut r, u)? }

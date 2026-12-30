@@ -483,8 +483,8 @@ priv const REASONS_MAC: str = "Operation not permitted|No such file or directory
 @derive(Copy, Eq)
 pub enum OpenSay { Bare, ForReading }
 
-/// What came of opening an operand: a descriptor, a message, or a call that the original should answer.
-pub enum Input { Open { fd: i32 }, Skip, Original }
+/// What came of opening an operand: a descriptor, or a message.
+pub enum Input { Open { fd: i32 }, Skip }
 
 /// Opens an operand for reading. `-` is standard input.
 pub fn Ctx.open(mut c: Ctx, name: [u8], say: OpenSay) -> Input needs { Sys, std.os.Libc } {
@@ -496,7 +496,6 @@ pub fn Ctx.open(mut c: Ctx, name: [u8], say: OpenSay) -> Input needs { Sys, std.
     let fd: i32 = 0
     let code: i32 = try { fd = open_read(name)?; 0 } catch { std.os.Errno { code } => code }
     if code == 0 { return .Open(fd) }
-    if c.untouched() && c.status == 0 { return .Original }
     if say == .Bare { c.complain(quoted(name, false), code) } else {
         let m = own(b"cannot open ")
         m.push_bytes(quoted(name, true))

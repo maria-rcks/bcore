@@ -83,6 +83,7 @@ pub fn sort(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         if names.len() > 16 { return false }
         for n in names { if std.bytes.eq(n, b"-") { return false } }
     }
+    for n in names { if !sort_readable(mut c, n) { return true } }
     let d = std.bytes.Bytes.new()
     let ends: Vec<u64> = []
     let count: Option<u64> = .None
@@ -296,7 +297,8 @@ priv fn sort_read(mut c: Ctx, p: SortPlan, names: Vec<std.bytes.Bytes>, bare: bo
             if began is .Some(at) { if file_info(0) is .Some(i) { if i.regular() && i.size > at { size += i.size - at } } } else if most > SORT_PIPE_MOST { most = SORT_PIPE_MOST }
         } else {
             // What can't be read twice can't be handed over later.
-            let .Some(i) = path_info(n) else { return sort_missing(mut c, n) }
+            let .Some(i) = path_info(n) else { return false }
+            if i.mode >> 12 == 4 { sort_failed(mut c, "read failed: ", n, 21); return true }
             if !i.regular() { return false }
             size += i.size
         }
@@ -545,24 +547,19 @@ priv fn sort_pieces(mut c: Ctx, limit: u64) -> bool needs { Sys, std.os.Libc } {
     false
 }
 
-/// Reports a file that isn't there, which comes before anything is read. `d` stays empty, so nothing
-/// gets printed. A name that may need quotes is left to the original.
-priv fn sort_missing(mut c: Ctx, name: [u8]) -> bool needs { Sys, std.os.Libc } {
-    if name.len() == 0 { return false }
-    for b in name {
-        let up = sort_upper(b)
-        if !(up >= 'A' && up <= 'Z') && !sort_digit(b) && b != '.' && b != '_' && b != '-' && b != '/' { return false }
-    }
-    let code: i32 = try {
-        c.close(open_read(name)?)
-        0
-    } catch { std.os.Errno { code } => code }
-    if code == 0 { return false }
-    let m = own(b"cannot read: ")
-    m.push_bytes(name)
+/// Whether a file can be read. If not it says so, which comes before anything is read.
+priv fn sort_readable(mut c: Ctx, name: [u8]) -> bool needs { Sys, std.os.Libc } {
+    if std.bytes.eq(name, b"-") { return true }
+    let code: i32 = if may(name, 4) { 0 } else { try { c.close(open_read(name)?); 0 } catch { std.os.Errno { code } => code } }
+    if code != 0 { sort_failed(mut c, "cannot read: ", name, code) }
+    code == 0
+}
+
+priv fn sort_failed(mut c: Ctx, text: str, name: [u8], code: i32) needs { Sys, std.os.Libc } {
+    let m = own(text)
+    m.push_bytes(quoted(name, false))
     c.complain(m, code)
     c.status = 2
-    true
 }
 
 // Ordering all lines.
@@ -787,7 +784,8 @@ priv fn sort_next(d: [u8], at: u64, end: u64, eol: u8) -> Line {
 /// `-c` and `-C`: looks at two lines at a time, so the input may be endless.
 priv fn sort_check(mut c: Ctx, p: SortPlan, name: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
     if std.bytes.eq(name, b"-") { sort_stdin() }
-    let .Open { fd } = c.open(name, .Bare) else { return false }
+    let fd: i32 = 0
+    if !std.bytes.eq(name, b"-") { fd = try { open_read(name)? } catch { std.os.Errno { code } => { sort_failed(mut c, "open failed: ", name, code); return true } } }
     let r = Reader.new(fd)
     let count: u64 = 0
     let head = SortHead {}

@@ -468,3 +468,20 @@ date -d 'yesterday 9:00' +%F-%H%M
 date -d nonsense
 date -d @0 -Ins
 date -d @1 +%-N%_5N
+cat gone
+cat gone f1
+cut -c1 gone
+head gone
+tail gone
+nl gone
+wc gone
+sort gone
+sort f1 gone
+sort -c gone
+uniq gone
+od gone
+cksum gone
+sha256sum gone
+md5sum gone f1
+shasum gone
+sort dir

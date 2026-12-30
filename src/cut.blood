@@ -78,7 +78,6 @@ pub fn cut(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let buf = std.bytes.Bytes.with_capacity(CUT_BLOCK)
     for name in p.rest {
         match c.open(name, .Bare) {
-            .Original => return false
             .Skip => {}
             .Open(fd) => {
                 let failed: i32 = try { cut_file(mut c, mut job, fd, by_field, mut buf)?; 0 } catch { std.os.Errno { code } => code }

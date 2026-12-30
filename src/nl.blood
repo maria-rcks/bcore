@@ -54,7 +54,6 @@ pub fn nl(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let out = std.bytes.Bytes.new()
     for name in p.rest {
         match c.open(name, .Bare) {
-            .Original => return false
             // After a message the original starts with nothing waiting.
             .Skip => s.left = .None
             .Open { fd } => {

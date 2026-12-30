@@ -35,7 +35,6 @@ pub fn head(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let first = true
     for name in p.rest {
         match c.open(name, .ForReading) {
-            .Original => return false
             .Skip => {}
             .Open { fd } => {
                 if titled { lines_title(mut c, name, mut first) }

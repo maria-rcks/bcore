@@ -47,7 +47,6 @@ pub fn wc(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let total = WcSum { lines: 0, words: 0, chars: 0, bytes: 0 }
     for name in p.rest {
         match c.open(name, .Bare) {
-            .Original => return false
             .Skip => {}
             .Open(fd) => {
                 let sum = WcSum { lines: 0, words: 0, chars: 0, bytes: 0 }
