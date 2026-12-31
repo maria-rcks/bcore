@@ -78,8 +78,11 @@ pub fn ls(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let shorts: [u8] = b"abcdfghiklmnopqrstuvw:xABCDFGHI:LNQRST:UXZ1"
     let p = demand_part(c, 1, shorts, longs)
     let tty = Sys.sys_isatty(1) == 1
+    // `dir` and `vdir` show the same whatever the output is.
+    let other = !std.bytes.eq(c.tool, b"ls")
     let o = Ls {
-        form: if tty { .Columns } else { .Single }, quote: if tty { .Escape } else { .Literal }, ask: tty
+        form: if other { if std.bytes.eq(c.tool, b"dir") { .Columns } else { .Long } } else if tty { .Columns } else { .Single }
+        quote: if other { .Backslash } else if tty { .Escape } else { .Literal }, ask: tty && !other
         old: own(b"%b %e  %Y"), recent: own(b"%b %e %H:%M"), size: LsSize { unit: 1 }, block: LsSize { unit: if env_get("POSIXLY_CORRECT\0") is .Some(_) { 512 } else { 1024 } }
         colors: LsColors { all: [], rules: [] }, utf8: utf8_locale() ?? true, host: std.bytes.Bytes.new()
     }

@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 78 more everyday utilities, written in [Blood](https://blood-lang.org). One static file answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs`, and Debian 13's own `which`, `rev` and `hostname`.
+`cat`, `sort`, `cp` and 93 more everyday utilities, written in [Blood](https://blood-lang.org). One static file answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs`, and Debian 13's own `which`, `rev` and `hostname`.
 
 ## How much faster
 

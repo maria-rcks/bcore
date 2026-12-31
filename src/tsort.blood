@@ -1,0 +1,113 @@
+/// `tsort`: names in an order that keeps every pair in its order.
+namespace bcore
+
+priv const TSORT_HELP: str = "Usage: tsort [FILE]\nWrite the names in FILE, or in standard input for none or -, so that of each pair the first comes before the second.\nThe names stand between blanks, two by two; a pair of the same name only says that it is there.\n"
+
+/// A name: how many still have to come before it, and what has to come after it, each kept as a place in one list, the newest first.
+priv struct TsortName { from: u64, to: u64, before: u64 = 0, after: u64 = 0, done: bool = false, met: bool = false }
+
+priv struct TsortEdge { to: u64, next: u64 }
+
+pub fn tsort(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let none: [Long; 0] = []
+    let .Some(p) = demand(mut c, 1, b"", none, TSORT_HELP, 1) else { return true }
+    if p.rest.len() > 1 { return extra(mut c, p.rest[1], 1) }
+    let name = if p.rest.len() == 1 { p.rest[0].clone() } else { own(b"-") }
+    let .Open(fd) = c.open(name, .Bare) else { return true }
+    let text = std.bytes.Bytes.new()
+    let code: i32 = try { while fill_more(mut text, fd, if text.len() > 65536 { text.len() } else { 65536 })? > 0 {}; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 { c.complain(ending(quoted(name, false), ": read error"), code); return true }
+    let d = text.view_of()
+    let names: Vec<TsortName> = []
+    let edges: Vec<TsortEdge> = [TsortEdge { to: 0, next: 0 }]
+    let known: Map<Vec<u8>, u64> = Map.new()
+    let first: Option<u64> = .None
+    let at: u64 = 0
+    loop {
+        while at < d.len() && (d[at] == ' ' || d[at] == '\t' || d[at] == '\n') { at += 1 }
+        if at == d.len() { break }
+        let from = at
+        while at < d.len() && d[at] != ' ' && d[at] != '\t' && d[at] != '\n' { at += 1 }
+        let key = std.bytes.Bytes.into_vec(own(d[from..at]))
+        let k = names.len()
+        if known.get_view(key) is .Some(had) { k = had } else { names.push(TsortName { from, to: at }); known.insert(move key, k) }
+        if first is .Some(x) {
+            if x != k {
+                edges.push(TsortEdge { to: k, next: names[x].after })
+                names[x].after = edges.len() - 1
+                names[k].before += 1
+            }
+            first = .None
+        } else { first = .Some(k) }
+        continue()
+    }
+    if first is .Some(_) { c.complain(ending(quoted(name, false), ": input contains an odd number of tokens"), 0); return true }
+    let order: Vec<u64> = []
+    for k in 0..names.len() { order.push(k) }
+    order.sort_by { (a: u64, b: u64) -> Ordering => std.bytes.cmp(d[names[a].from..names[a].to], d[names[b].from..names[b].to]) }
+    let left = names.len()
+    while left > 0 {
+        let ready: Vec<u64> = []
+        for k in order { if names[k].before == 0 && !names[k].done { ready.push(k); names[k].done = true } }
+        let i: u64 = 0
+        while i < ready.len() {
+            let k = ready[i]
+            i += 1
+            left -= 1
+            c.put(d[names[k].from..names[k].to])
+            c.out.push_byte('\n')
+            let e = names[k].after
+            while e > 0 {
+                let to = edges[e].to
+                names[to].before -= 1
+                if names[to].before == 0 && !names[to].done { ready.push(to); names[to].done = true }
+                e = edges[e].next
+            }
+            names[k].after = 0
+        }
+        if left == 0 { break }
+        c.complain(ending(quoted(name, false), ": input contains a loop:"), 0)
+        tsort_loop(mut c, d, mut names, mut edges, order)
+    }
+    true
+}
+
+/// Finds a loop by going from a name to one that has to come before it, until one is met again. Where the walk begins doesn't count as
+/// met. Tells the way back to that name, in the order the pairs have, and cuts the pair that closes it.
+priv fn tsort_loop(mut c: Ctx, d: [u8], mut names: Vec<TsortName>, mut edges: Vec<TsortEdge>, order: Vec<u64>) needs { Sys, std.os.Libc } {
+    let walk: Vec<u64> = []
+    while true {
+        for k in order {
+            if names[k].before == 0 || names[k].done { continue }
+            if walk.len() == 0 { walk.push(k); continue }
+            // Whether this one has to come before the one at hand.
+            if !tsort_leads(names, edges, k, walk[walk.len() - 1]) { continue }
+            if !names[k].met { names[k].met = true; walk.push(k); continue }
+            let x = walk.len()
+            loop {
+                x -= 1
+                c.warn(d[names[walk[x]].from..names[walk[x]].to])
+                if walk[x] == k { break }
+                continue()
+            }
+            tsort_cut(mut names, mut edges, k, walk[walk.len() - 1])
+            for y in walk { names[y].met = false }
+            return
+        }
+    }
+}
+
+priv fn tsort_leads(names: Vec<TsortName>, edges: Vec<TsortEdge>, from: u64, to: u64) -> bool {
+    let e = names[from].after
+    while e > 0 { if edges[e].to == to { return true }; e = edges[e].next }
+    false
+}
+
+priv fn tsort_cut(mut names: Vec<TsortName>, mut edges: Vec<TsortEdge>, from: u64, to: u64) {
+    let e = names[from].after
+    let last: u64 = 0
+    while e > 0 && edges[e].to != to { last = e; e = edges[e].next }
+    if e == 0 { return }
+    if last == 0 { names[from].after = edges[e].next } else { edges[last].next = edges[e].next }
+    names[to].before -= 1
+}

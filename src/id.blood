@@ -202,3 +202,36 @@ pub fn whoami(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     c.complain(m, 0)
     true
 }
+
+priv const GROUPS_HELP: str = "Usage: groups [USER]...\nPrint the groups of each USER, or of this process.\n"
+
+pub fn groups(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let none: [Long; 0] = []
+    let .Some(p) = demand(mut c, 1, b"", none, GROUPS_HELP, 1) else { return true }
+    let users: Vec<IdEntry> = []
+    let groups: Vec<IdEntry> = []
+    local_entries(mut c, mut groups, true)
+    let mode = IdMode { only: 'G', names: true }
+    if p.rest.len() == 0 {
+        let list: Vec<u64> = [Sys.sys_identity(104, 0).to_u64()]
+        let egid = Sys.sys_identity(108, 0).to_u64()
+        if egid != list[0] { list.push(egid) }
+        let gids: Vec<u32> = Vec.filled(65536, 0)
+        let got = Sys.sys_groups(115, 65536, mut gids.items.slice_mut(0, 65536))
+        for i in 0..(if got > 0 { got.to_u64() } else { 0 }) { let g = gids[i].to_u64(); if g != list[0] && g != egid { list.push(g) } }
+        id_print(mut c, mode, users, groups, 0, 0, 0, 0, list)
+        return true
+    }
+    local_entries(mut c, mut users, false)
+    for w in p.rest {
+        let found: Option<u64> = .None
+        for k in 0..users.len() { if found is .None && std.bytes.eq(users[k].name, w) { found = .Some(k) } }
+        let .Some(k) = found else { c.complain(ending(said(w), ": no such user"), 0); continue }
+        c.out.push_bytes(w)
+        c.out.push_str(" : ")
+        let list: Vec<u64> = [users[k].primary]
+        for g in groups { if g.number != users[k].primary && id_member(g.members, w) { list.push(g.number) } }
+        id_print(mut c, mode, users, groups, 0, 0, 0, 0, list)
+    }
+    true
+}

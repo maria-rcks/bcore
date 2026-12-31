@@ -576,3 +576,29 @@ nohup echo a
 nohup missing
 yes -x
 yes --foo
+arch
+arch x
+sum f1 f2
+sum -s lines
+sum missing
+tsort lines
+tsort nums missing
+groups
+groups root nobody
+groups nosuch
+pathchk f1 a/b ''
+pathchk -p 'a b' abcdefghijklmnop
+pathchk -P -- -a
+link f1 new
+link f1
+unlink missing
+mkfifo -m 600 missing/x
+mkfifo
+mknod x p 1 2
+mknod x b
+sync f1
+sync missing
+dir
+dir -l dir
+vdir dir
+chgrp nosuch f1

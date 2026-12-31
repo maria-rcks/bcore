@@ -860,3 +860,18 @@ priv fn cksum_crc(mut c: Ctx, names: Vec<std.bytes.Bytes>, named: bool, o: SumJo
         sum_number(mut c, o, crc ^ 0xffffffff, size, if named { name.clone() } else { std.bytes.Bytes.new() })
     }
 }
+
+pub fn sum_plain(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [Long { name: "sysv", takes: .Nothing, id: 's' }]
+    let .Some(p) = demand(mut c, 1, b"rs", longs, "Usage: sum [OPTION]... [FILE]...\nPrint a small checksum and the number of blocks of each FILE, or of standard input for none or -.\n\n  -r  as BSD does, in blocks of 1 KB (default); -s, --sysv  as System V does, in blocks of 512 bytes\n", 1) else { return true }
+    let o = SumJob { kind: .Bsd }
+    for h in p.hits { o.kind = if h.id == 's' { .Sysv } else { .Bsd } }
+    let named = p.rest.len() > 0
+    if !named { p.rest.push(own(b"-")) }
+    let buf = std.bytes.Bytes.new()
+    for name in p.rest {
+        let .Open { fd } = c.open(name, .Bare) else { continue }
+        sum_old(mut c, o, fd, name, named, mut buf)
+    }
+    true
+}

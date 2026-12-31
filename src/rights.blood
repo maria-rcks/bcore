@@ -378,7 +378,7 @@ priv fn rights_owner(mut c: Ctx, j: RightsJob, dir: i32, name: [u8], path: [u8],
     }
     if code != 0 { rights_wrong(mut c, j, named(if j.uid == CHOWN_KEEP && j.gid != CHOWN_KEEP { "changing group of " } else { "changing ownership of " }, path), code) }
     if !(j.all || j.changes && changed) { return }
-    let what: str = if j.by_group { "group of " } else { "ownership of " }
+    let what: str = if j.by_group && j.gid != CHOWN_KEEP { "group of " } else { "ownership of " }
     let m = std.bytes.Bytes.new()
     if code != 0 || changed {
         m = own(if code != 0 { "failed to change " } else { "changed " })
@@ -469,7 +469,10 @@ priv fn chown_number(text: [u8]) -> Option<u64> {
 priv const CHOWN_KEEP: u64 = 0xffff_ffff
 priv const CHOWN_HELP: str = "Usage: chown [OPTION]... [OWNER][:[GROUP]] FILE...\n       chown [OPTION]... --reference=FILE FILE...\nChange who owns each FILE. OWNER and GROUP are names or numbers; OWNER: takes the login group.\n\n  -R, --recursive  folders and all in them\n  -v, --verbose; -c, --changes  tell of every file, or of those that changed\n  -f, --silent, --quiet  no complaints\n  -h, --no-dereference  change links instead of what they lead to\n      --from=OWNER:GROUP  only files that belong to these\n  -H, -L, -P  with -R, walk through links on the command line, all, or none\n      --preserve-root, --no-preserve-root\n"
 
+priv const CHGRP_HELP: str = "Usage: chgrp [OPTION]... GROUP FILE...\n       chgrp [OPTION]... --reference=FILE FILE...\nChange the group of each FILE to GROUP, a name or a number. The options are those of chown.\n"
+
 pub fn chown(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let only = std.bytes.eq(c.tool, b"chgrp")
     if !std.os.linux() { return false }
     let longs = [
         Long { name: "changes", takes: .Nothing, id: 'c' }, Long { name: "dereference", takes: .Nothing, id: 1 }, Long { name: "from", takes: .Value, id: 5 }, Long { name: "recursive", takes: .Nothing, id: 'R' },
@@ -506,7 +509,7 @@ pub fn chown(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             _ => j.walk = h.id
         }
     }
-    if p.broken { return refuse(mut c, 1, shorts, longs, CHOWN_HELP, 1) }
+    if p.broken { return refuse(mut c, 1, shorts, longs, if only { CHGRP_HELP } else { CHOWN_HELP }, 1) }
     if j.deep && j.walk == 'P' {
         if j.follow { c.complain("-R --dereference requires either -H or -L", 0); return true }
         j.keep = true
@@ -521,8 +524,9 @@ pub fn chown(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if model is .Some(name) {
         let a = cp_look(HERE, cpath(name), 0)
         if a.code != 0 { c.complain(named("failed to get attributes of ", name), a.code); return true }
-        j.uid = a.uid
+        j.uid = if only { CHOWN_KEEP } else { a.uid }
         j.gid = a.gid
+        j.by_group = only
         j.user = ls_owner(j.users, a.uid).0.clone()
         j.group = ls_owner(j.groups, a.gid).0.clone()
     } else {
@@ -530,11 +534,18 @@ pub fn chown(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         let g: u64 = 0
         let a = std.bytes.Bytes.new()
         let b = std.bytes.Bytes.new()
-        if !chown_parse(mut c, j, p.rest[0], mut u, mut g, mut a, mut b) { return true }
+        if only {
+            let w = p.rest[0].clone()
+            let spec = own(b":")
+            spec.push_bytes(w)
+            // No group at all is fine and changes nothing.
+            if w.len() > 0 && (w.byte(0) == ':' || chown_ids(j, spec, 0, mut u, mut g, mut a, mut b) != 0) { return misread(mut c, "invalid group: ", w, 0) }
+            if w.len() == 0 { u = CHOWN_KEEP; g = CHOWN_KEEP }
+        } else if !chown_parse(mut c, j, p.rest[0], mut u, mut g, mut a, mut b) { return true }
         j.uid = u
         j.gid = g
         // All in numbers and no user.
-        j.by_group = u == CHOWN_KEEP && g != CHOWN_KEEP && lines_digits(b, 0) == b.len()
+        j.by_group = only || u == CHOWN_KEEP && g != CHOWN_KEEP && lines_digits(b, 0) == b.len()
         j.user = move a
         j.group = move b
     }

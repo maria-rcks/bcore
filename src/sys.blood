@@ -176,6 +176,8 @@ pub shareable extern service Sys {
     fn sys_pass_small(fd: i32) -> i64 = "pass_small";
     fn sys_ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate";
     fn sys_getenv(@ptr name: [u8]) -> u64 = "getenv";
+    @target(os: "linux") fn sys_chroot(nr: i64, ...@ptr path: [u8]) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os: "linux") fn sys_groups_set(nr: i64, ...size: u64, @ptr groups: [u32]) -> i64 fails { std.os.Errno } = "syscall";
     /// Ours, in `host.c`: names and addresses of a host, and those of this machine.
     @target(os: "linux") fn sys_host_look(@ptr name: [u8], @ptr mut out: [u8], room: u64, numbers: i32) -> i64 = "host_look";
     @target(os: "linux") fn sys_host_asks() -> i32 = "host_asks";

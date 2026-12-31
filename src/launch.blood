@@ -943,3 +943,116 @@ priv fn nohup_say(c: Ctx, text: [u8], failed: u8) needs { Sys, std.os.Libc } {
     let code: i32 = try { write_all(2, m)?; 0 } catch { std.os.Errno { code } => code }
     if code != 0 { Sys.sys_exit(failed.to_i32()) }
 }
+
+// chroot
+
+priv const CHROOT_HELP: str = "Usage: chroot [OPTION]... NEWROOT [COMMAND [WORD]...]\nRun COMMAND, or an interactive shell, with NEWROOT as its root folder.\nThe status is that of COMMAND, 125 if chroot fails, 126 or 127 if COMMAND can't be started.\n\n      --userspec=USER:GROUP  who runs it; --groups=LIST  its other groups, with commas between them\n      --skip-chdir  stay in this folder, which takes / for NEWROOT\n"
+
+pub fn chroot(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    c.werr_status = 125
+    let longs = [Long { name: "groups", takes: .Value, id: 'g' }, Long { name: "userspec", takes: .Value, id: 'u' }, Long { name: "skip-chdir", takes: .Nothing, id: 's' }]
+    let .Some(p) = demand(mut c, 1, b"+", longs, CHROOT_HELP, 125) else { return true }
+    let who: Option<std.bytes.Bytes> = .None
+    let list: Option<std.bytes.Bytes> = .None
+    let stay = false
+    for h in p.hits { match h.id { 'g' => { list = h.value.clone() }, 'u' => { who = h.value.clone() }, _ => stay = true } }
+    if p.rest.len() == 0 { return usage(mut c, "missing operand", 125) }
+    let root = p.rest[0].clone()
+    let same = cp_look(HERE, cpath(root), 0)
+    let old = same.code == 0 && same.id == cp_look(HERE, b"/\0", 0).id
+    if stay && !old {
+        let m = own(b"option --skip-chdir only permitted if NEWROOT is old ")
+        m.push_bytes(quoted(b"/", true))
+        return usage(mut c, m, 125)
+    }
+    let j = RightsJob { own: true, walk: 'P', user: std.bytes.Bytes.new(), group: std.bytes.Bytes.new(), batch: std.bytes.Bytes.new() }
+    // Names are looked up out here first, and again inside: there they may have other numbers, or be there at all.
+    if !old && (who.is_some() || list.is_some()) { local_entries(mut c, mut j.users, false); local_entries(mut c, mut j.groups, true) }
+    let uid = CHOWN_KEEP
+    let gid = CHOWN_KEEP
+    let gids: Vec<u32> = []
+    let quiet = false
+    if !old { if who is .Some(w) { let _ = chroot_who(j, w, mut uid, mut gid) }; if list is .Some(l) { let _ = chroot_groups(mut c, j, l, mut gids, mut quiet, false) } }
+    let code: i32 = try { let _ = Sys.sys_chroot(161, cpath(root))?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 { c.complain(named("cannot change root directory to ", root), code); c.status = 125; return true }
+    if !stay {
+        code = try { Sys.sys_chdir(b"/\0")? } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain("cannot chdir to root directory", code); c.status = 125; return true }
+    }
+    j.users.clear()
+    j.groups.clear()
+    if who.is_some() || list.is_some() { local_entries(mut c, mut j.users, false); local_entries(mut c, mut j.groups, true) }
+    if who is .Some(w) {
+        let u = uid
+        let g = gid
+        let why = chroot_who(j, w, mut u, mut g)
+        if why == 0 { uid = u; gid = g } else if uid == CHOWN_KEEP && gid == CHOWN_KEEP { c.complain(if why == 2 { "invalid group" } else if why == 3 { "invalid spec" } else { "invalid user" }, 0); c.status = 125; return true }
+        // Without a group the user's own one counts.
+        if uid != CHOWN_KEEP && gid == CHOWN_KEEP {
+            for x in j.users { if gid == CHOWN_KEEP && x.number == uid { gid = x.primary } }
+            if gid == CHOWN_KEEP { let m = own(b"no group specified for unknown uid: "); m.push_u64(uid); c.complain(m, 0); c.status = 125; return true }
+        }
+    }
+    let set = false
+    if list is .Some(l) {
+        let inside: Vec<u32> = []
+        if chroot_groups(mut c, j, l, mut inside, mut quiet, gids.len() == 0) { gids = move inside } else if gids.len() == 0 { c.status = 125; return true }
+        set = true
+    } else if uid != CHOWN_KEEP {
+        // As a login would have it: the own group and all that list the user.
+        for x in j.users {
+            if x.number != uid { continue }
+            gids.push(gid.to_u32())
+            for g in j.groups { if g.number != gid && id_member(g.members, x.name) { gids.push(g.number.to_u32()) } }
+            set = true
+            break
+        }
+        set = true
+    }
+    if set {
+        code = try { let _ = Sys.sys_groups_set(116, gids.len(), gids.view_of())?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain(if list.is_some() { "failed to set supplemental groups" } else { "failed to clear supplemental groups" }, code); c.status = 125; return true }
+    }
+    if gid != CHOWN_KEEP {
+        code = try { let _ = Sys.sys_close_call(106, gid.to_i64())?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain("failed to set group-ID", code); c.status = 125; return true }
+    }
+    if uid != CHOWN_KEEP {
+        code = try { let _ = Sys.sys_close_call(105, uid.to_i64())?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain("failed to set user-ID", code); c.status = 125; return true }
+    }
+    let words: Vec<std.bytes.Bytes> = []
+    for k in 1..p.rest.len() { words.push(p.rest[k].clone()) }
+    if words.len() == 0 { words.push(env_get("SHELL\0") ?? own(b"/bin/sh")); words.push(own(b"-i")) }
+    let name = words[0].clone()
+    code = launch_become(name, words, 0, .None, env_get("PATH\0"))
+    launch_failed(mut c, "failed to run command ", said(name), code)
+    true
+}
+
+/// 0, or what is wrong with it, as `chown_ids` tells.
+priv fn chroot_who(j: RightsJob, w: [u8], mut uid: u64, mut gid: u64) -> i32 {
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    chown_ids(j, w, std.bytes.find_byte(w, 0, w.len(), ':'), mut uid, mut gid, mut a, mut b)
+}
+
+priv fn chroot_groups(mut c: Ctx, j: RightsJob, list: [u8], mut gids: Vec<u32>, mut told: bool, loud: bool) -> bool needs { Sys, std.os.Libc } {
+    let good = true
+    let at: u64 = 0
+    while at < list.len() {
+        let end = std.bytes.find_byte(list, at, list.len(), ',')
+        let w = list[at..end]
+        at = end + 1
+        if w.len() == 0 { continue }
+        let found: Option<u64> = .None
+        if w[0] != '+' { for g in j.groups { if found is .None && std.bytes.eq(g.name, w) { found = .Some(g.number) } } }
+        if found is .None { found = chown_number(w) }
+        if found is .Some(n) { gids.push(n.to_u32()) } else {
+            good = false
+            if loud { let _ = misread(mut c, "invalid group ", w, 0) }
+        }
+    }
+    let _ = told
+    good
+}
