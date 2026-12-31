@@ -14,6 +14,8 @@ priv struct JoinLine { text: std.bytes.Bytes, fields: Vec<JoinField> }
 priv struct JoinPlace { file: u64, field: u64 }
 
 priv struct Join {
+    /// The last list for -o, as it was given.
+    listed: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// What ends a field: a byte or, in UTF-8, a letter. Empty for blanks.
     tab: std.bytes.Bytes = std.bytes.Bytes.new(), tab_said: bool = false, whole: bool = false, utf8: bool = false
     keys: [u64; 2] = [0, 0], unpaired: [bool; 2] = [false, false], paired: bool = true
@@ -87,7 +89,10 @@ pub fn join(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if p.broken { return refuse(mut c, 1, shorts, longs, JOIN_HELP, 1) }
     for w in p.rest { if !join_word(mut c, mut j, w, .File, mut names, mut kinds, mut keys, mut open) { return true } }
     if names.len() == 0 { return usage(mut c, "missing operand", 1) }
-    if names.len() == 1 { let m = own(b"missing operand after "); m.push_bytes(said(c.words[c.words.len() - 1])); return usage(mut c, m, 1) }
+    if names.len() == 1 { let m = own(b"missing operand after "); let w = c.words[c.words.len() - 1].clone()
+        // The original has cut a list for -o where its first field ends.
+        if std.bytes.ends_with(w, j.listed) { for k in w.len() - j.listed.len()..w.len() { let b = w.byte(k); if b == ',' || b == ' ' || b == '\t' { w.truncate(k); break } } }
+        m.push_bytes(said(w)); return usage(mut c, m, 1) }
     for k in 0..2 { if open[k] > 0 && (!join_key(mut c, ["1", "2"][k], mut keys[0]) || !join_key(mut c, ["1", "2"][k], mut keys[1])) { return true } }
     for k in 0..2 { j.keys[k] = keys[k] ?? 0 }
     j.names = [names[0].clone(), names[1].clone()]
@@ -98,7 +103,7 @@ pub fn join(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     if readers[0].fd == 0 && readers[1].fd == 0 { c.complain("both files cannot be standard input", 0); return true }
     join_files(mut c, mut j, mut readers)
-    if j.wrong[0] || j.wrong[1] { c.complain("input is not in sorted order", 0) }
+    if j.wrong[0] || j.wrong[1] { if c.given + c.out.len() > 4096 && c.try_flush() != 0 { join_lost(mut c) }; c.complain("input is not in sorted order", 0) }
     true
 }
 
@@ -166,6 +171,7 @@ priv fn join_key(mut c: Ctx, text: [u8], mut key: Option<u64>) -> bool needs { S
 
 /// `0,1.2 2.1`
 priv fn join_places(mut c: Ctx, mut j: Join, list: [u8]) -> bool needs { Sys, std.os.Libc } {
+    j.listed = own(list)
     let at: u64 = 0
     loop {
         let end = at
@@ -273,6 +279,8 @@ priv fn join_next(mut c: Ctx, mut j: Join, mut r: Reader, k: u64, mut group: Vec
     if j.order != .Never {
         if some && !j.wrong[k] && (j.order == .Always || j.alone) && join_order(j, last, key) == .Greater {
             j.wrong[k] = true
+            // More than a piece would have been written before the message, and that would have ended it.
+            if c.given + c.out.len() > 4096 && c.try_flush() != 0 { join_lost(mut c) }
             let m = j.names[k].clone()
             m.push_byte(':')
             m.push_u64(j.numbers[k])
@@ -386,4 +394,8 @@ priv fn join_put(mut c: Ctx, j: Join, a: JoinLine, b: JoinLine, first: bool) nee
     }
     c.out.push_byte(j.eol)
     c.room()
+    if c.lost { join_lost(mut c) }
 }
+
+/// Output that is lost ends the original with the next line it prints.
+priv fn join_lost(mut c: Ctx) needs { Sys, std.os.Libc } { c.out.clear(); c.lost = false; c.die("write error", c.last_code) }

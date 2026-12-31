@@ -185,6 +185,8 @@ priv fn Test.pair(mut t: Test, long: bool) -> bool needs { Sys, std.os.Libc } fa
     t.at += 3
     let h = how.view_of()
     if h[0] != '-' {
+        // With -l on the right, the original compares the sign itself, not what stands in front of it.
+        if far { a = how.clone() }
         if h[0] == '<' { return std.bytes.cmp(a, b) is .Less }
         if h[0] == '>' { return std.bytes.cmp(a, b) is .Greater }
         return std.bytes.eq(a, b) == (h[0] == '=')

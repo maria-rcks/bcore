@@ -667,3 +667,9 @@ less +G nums
 less
 more
 more -s -5
+test 0 '<' -l 007
+test z '<' -l a
+test a '>' -l '='
+test a = -l =
+test a != -l !=
+test 3 -eq -l abc
