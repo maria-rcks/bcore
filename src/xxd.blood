@@ -1,0 +1,433 @@
+/// `xxd`: the bytes of a file as numbers and letters, and back.
+namespace bcore
+
+priv const XXD_HELP: str = "Usage: xxd [OPTION]... [FILE [OUTPUT]]\n       xxd -r [-s OFFSET] [-c N] [-p|-b] [FILE [OUTPUT]]\nPrint the bytes of FILE, or of standard input for none or -, as numbers and letters. -r turns that back into bytes.\n\n  -b  binary digits; -e  little-endian; -p  only the digits; -i  as a list for C, with -n NAME for its name and -C in capitals\n  -c N  bytes in a line (16; -b 6, -i 12, -p 30); -g N  bytes in a group (2; -e 4, -b 1)\n  -s [+][-]N  start at N, from the place at hand with +, or from the end with -; -l N  stop after N bytes; -o N  add N to the numbers in front\n  -a  one * for several lines of zeros; -d  decimal numbers in front; -u  capitals; -E  letters of EBCDIC\n  -R always|auto|never  colors; -v  the version\n\n-r writes at the places that the numbers in front say, plus those of -s, and leaves the rest of OUTPUT as it is.\n"
+
+/// The letters of EBCDIC from 64 on.
+priv const XXD_EBCDIC: str = " ...........<(+|&.........!$*);~-/.........,%_>?.........`:#@'=\".abcdefghi.......jklmnopqr^.......stuvwxyz...[...............]..{ABCDEFGHI......}JKLMNOPQR......\\.STUVWXYZ......0123456789......"
+
+@derive(Copy, Eq)
+priv enum XxdKind { Hex, Bits, Little, Plain, List }
+
+priv struct Xxd {
+    kind: XxdKind = .Hex, bits: bool = false, cols: i64 = -1, group: i64 = -1, length: i64 = -1, offset: i64 = 0
+    from: i64 = 0, behind: bool = false, ahead: bool = false, moves: bool = false
+    skips: bool = false, decimal: bool = false, large: bool = false, ebcdic: bool = false, big_names: bool = false, name: Option<std.bytes.Bytes> = .None, color: bool = false
+    /// For `skips`: how many lines of zeros there were in a row, and the second of them.
+    zeros: i64 = 0, second: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Ends with a message, and the status that says what went wrong.
+priv fn xxd_stop(mut c: Ctx, text: [u8], status: i32) needs { Sys, std.os.Libc } {
+    let _ = c.try_flush()
+    ctx_say(c, text, 0, '\n')
+    Sys.sys_exit(status)
+}
+
+priv fn xxd_flush(mut c: Ctx, least: u64) needs { Sys, std.os.Libc } {
+    if c.out.len() < least { return }
+    let code = c.try_flush()
+    if code != 0 { ctx_say(c, reason(code), 0, '\n'); Sys.sys_exit(3) }
+}
+
+priv fn xxd_usage(mut c: Ctx) needs { Sys, std.os.Libc } {
+    let _ = try write_all(2, XXD_HELP)
+    c.out.clear()
+    Sys.sys_exit(1)
+}
+
+/// A number as C reads it, with what follows left out, and 0 where there is none.
+priv fn xxd_number(d: [u8]) -> i64 {
+    let at: u64 = 0
+    while at < d.len() && std.bytes.is_space(d[at]) { at += 1 }
+    let minus = at < d.len() && d[at] == '-'
+    if at < d.len() && (d[at] == '-' || d[at] == '+') { at += 1 }
+    let base: u64 = 10
+    if at < d.len() && d[at] == '0' {
+        base = 8
+        if at + 2 < d.len() && d[at + 1] | 32 == 'x' && say_hex(d[at + 2]) < 16 { base = 16; at += 2 }
+    }
+    let v: u64 = 0
+    while at < d.len() {
+        let x = say_hex(d[at]).to_u64()
+        if x >= base { break }
+        if v > (std.i64.MAX.to_u64() - x) / base { v = std.i64.MAX.to_u64() } else { v = v * base + x }
+        at += 1
+    }
+    if minus { 0 - v.to_i64() } else { v.to_i64() }
+}
+
+/// Writes a line, or only a star for several of zeros. `how` is 1 for one with other bytes, 0 for one of zeros and -1 at the end.
+priv fn xxd_line(mut c: Ctx, mut x: Xxd, line: [u8], how: i64) needs { Sys, std.os.Libc } {
+    if how == 0 && x.zeros == 1 { x.second = own(line) }
+    let first = x.zeros == 0
+    if how == 0 { x.zeros += 1; if !first { return } }
+    if how != 0 {
+        if how < 0 { x.zeros -= 1 }
+        if x.zeros == 2 { c.out.push_bytes(x.second) } else if x.zeros > 2 { c.out.push_str("*\n") }
+        if how < 0 && x.zeros <= 0 { return }
+    }
+    c.out.push_bytes(line)
+    if how != 0 { x.zeros = 0 }
+    xxd_flush(mut c, 32768)
+}
+
+priv fn xxd_hex(x: Xxd, n: u8) -> u8 { if n < 10 { '0' + n } else if x.large { 'A' + n - 10 } else { 'a' + n - 10 } }
+
+/// Which color a byte gets.
+priv fn xxd_color(x: Xxd, b: u8) -> u8 {
+    if x.ebcdic {
+        if b == 0 { return '7' }
+        if b == 0xff { return '4' }
+        if b == 5 || b == 13 || b == 37 { return '3' }
+        return if b >= 64 && XXD_EBCDIC.byte((b - 64).to_u64()) != '.' || b == 0x4b { '2' } else { '1' }
+    }
+    if b >= 32 && b < 127 { '2' } else if b == 0 { '7' } else if b == 0xff { '4' } else if b == 9 || b == 10 || b == 13 { '3' } else { '1' }
+}
+
+/// Prints the bytes of one line.
+priv fn xxd_show(mut c: Ctx, mut x: Xxd, d: [u8], place: i64, last: bool) needs { Sys, std.os.Libc } {
+    let line = std.bytes.Bytes.new()
+    if x.decimal {
+        let n = std.bytes.Bytes.new()
+        n.push_u64((if place < 0 { 0 - place } else { place }).to_u64())
+        if place < 0 { line.push_byte('-') }
+        for _k in line.len() + n.len()..8 { line.push_byte('0') }
+        line.push_bytes(n)
+    } else { line.push_hex((if place < 0 { std.u64.MAX - (0 - place - 1).to_u64() } else { place.to_u64() }), 8, .Lower) }
+    line.push_byte(':')
+    let base = line.len() + 1
+    let cols = x.cols.to_u64()
+    let group = x.group.to_u64()
+    let unit = (if x.kind == .Bits { 8u64 } else { 2 }) * group + 1
+    let all = if x.kind == .Little { (cols + group - 1) / group * group } else { cols }
+    let words = base + (unit * all - 1) / group + 2
+    let zero = true
+    // One cell for each letter on the screen, and its color.
+    let cells: Vec<u8> = Vec.filled(words + d.len() + 16 * group + 8, ' ')
+    let paint: Vec<u8> = Vec.filled(cells.len(), 0)
+    for k in 0..d.len() {
+        let b = d[k]
+        if b != 0 { zero = false }
+        let spot = if x.kind == .Little { k ^ (group - 1) } else { k }
+        let at = base + unit * spot / group
+        let color = if x.color { xxd_color(x, b) } else { 0 }
+        if x.kind == .Bits { for i in 0..8 { cells[at + i] = '0' + (b >> (7 - i).to_u8() & 1) } } else {
+            cells[at] = xxd_hex(x, b >> 4)
+            cells[at + 1] = xxd_hex(x, b & 15)
+            // A pair is painted as one.
+            paint[at] = color
+            paint[at + 1] = if color > 0 { 1 } else { 0 }
+        }
+        let shown = if x.ebcdic { if b < 64 { '.' } else { XXD_EBCDIC.byte((b - 64).to_u64()) } } else if b >= 32 && b < 127 { b } else { '.' }
+        cells[words + k] = shown
+        paint[words + k] = color
+    }
+    // In color, each byte that is missing leaves one blank that is red.
+    if x.color && x.kind != .Bits && d.len() < cols {
+        let n = d.len()
+        if x.kind == .Little {
+            let full = (n + group - 1) / group * group
+            let begin = base + unit * (full - group) / group
+            for i in 0..full - n { paint[begin + i] = '1' }
+            n = full
+        }
+        if n < cols {
+            // How many blanks are left behind them follows from where line and group end.
+            let r = cols % group
+            let s = n % group
+            let to = words - 1 - (if s > 0 { 1 } else { 0 }) - (if r > 0 && (s == 0 || s > r) { 1 } else { 0 })
+            for i in 0..cols - n { paint[to - 1 - i] = '1' }
+        }
+    }
+    line.push_byte(' ')
+    let k = base
+    while k < words + d.len() {
+        if paint[k] == 0 { line.push_byte(cells[k]); k += 1; continue }
+        line.push_str("\x1b[1;3")
+        line.push_byte(paint[k])
+        line.push_byte('m')
+        line.push_byte(cells[k])
+        k += 1
+        if k < cells.len() && paint[k] == 1 { line.push_byte(cells[k]); k += 1 }
+        line.push_str("\x1b[0m")
+    }
+    line.push_byte('\n')
+    xxd_line(mut c, mut x, line, if !x.skips || last || !zero { 1 } else { 0 })
+}
+
+priv fn xxd_dump(mut c: Ctx, mut x: Xxd, title: Option<std.bytes.Bytes>) needs { Sys, std.os.Libc } {
+    let name = std.bytes.Bytes.new()
+    if x.kind == .List && title is .Some(t) {
+        if t.len() > 0 && t.byte(0) >= '0' && t.byte(0) <= '9' { name.push_str("__") }
+        for b in t.view_of() { name.push_byte(if b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' { if x.big_names { join_capital(b) } else { b } } else { '_' }) }
+        c.out.push_str("unsigned char ")
+        c.out.push_bytes(name)
+        c.out.push_str("[] = {\n")
+    }
+    let cols = x.cols.to_u64()
+    let buf = std.bytes.Bytes.new()
+    let done: u64 = 0
+    let most = if x.length < 0 { std.u64.MAX } else { x.length.to_u64() }
+    // Of plain digits, how many bytes are in the line.
+    let along: u64 = 0
+    let part = false
+    let over = most == 0
+    let shown: u64 = 0
+    while !over {
+        let want = if most - done - buf.len() < 65536 { most - done - buf.len() } else { 65536 }
+        if want == 0 { over = true } else {
+            let n: u64 = try { fill_more(mut buf, 0, want)? } catch { std.os.Errno { code } => { xxd_stop(mut c, reason(code), 2); 0 } }
+            if n == 0 { over = true }
+        }
+        let at: u64 = 0
+        if x.kind == .Plain {
+            for b in buf.view_of() {
+                c.out.push_byte(xxd_hex(x, b >> 4))
+                c.out.push_byte(xxd_hex(x, b & 15))
+                along += 1
+                if cols > 0 && along == cols { c.out.push_byte('\n'); along = 0 }
+            }
+            at = buf.len()
+        } else if x.kind == .List {
+            for b in buf.view_of() {
+                c.out.push_str(if shown == 0 { "  " } else if shown % cols == 0 { ",\n  " } else { ", " })
+                shown += 1
+                if x.bits { c.out.push_str("0b"); for i in 0..8 { c.out.push_byte('0' + (b >> (7 - i).to_u8() & 1)) } }
+                else { c.out.push_str(if x.large { "0X" } else { "0x" }); c.out.push_byte(xxd_hex(x, b >> 4)); c.out.push_byte(xxd_hex(x, b & 15)) }
+            }
+            at = buf.len()
+        } else {
+            while buf.len() - at >= cols || over && at < buf.len() {
+                let n = if buf.len() - at < cols { buf.len() - at } else { cols }
+                let place = (x.from + x.offset).wrapping_add((done + at).to_i64())
+                if n < cols { part = true }
+                xxd_show(mut c, mut x, buf.view_range(at, at + n), place, n < cols)
+                if x.skips && n == cols { x.name = .Some(own(buf.view_range(at, at + n))); shown = done + at }
+                at += n
+            }
+        }
+        done += at
+        buf.consume(at)
+        xxd_flush(mut c, 32768)
+    }
+    if x.kind == .Plain && (along > 0 || cols == 0) { c.out.push_byte('\n') }
+    if x.kind == .List {
+        if shown > 0 { c.out.push_byte('\n') }
+        if title.is_some() {
+            c.out.push_str("};\nunsigned int ")
+            c.out.push_bytes(name)
+            c.out.push_str(if x.big_names { "_LEN = " } else { "_len = " })
+            c.out.push_u64(done)
+            c.out.push_str(";\n")
+        }
+    }
+    // The last line shows where the zeros end.
+    if x.skips && !part && x.zeros > 0 {
+        let line = std.mem.take(mut c.out)
+        let kept = x.zeros
+        x.zeros = 0
+        let bytes = x.name.clone() ?? own(b"")
+        let place = (x.from + x.offset).wrapping_add(shown.to_i64())
+        xxd_show(mut c, mut x, bytes, place, true)
+        let text = std.mem.take(mut c.out)
+        c.out = move line
+        x.zeros = kept
+        xxd_line(mut c, mut x, text, -1)
+    }
+    xxd_flush(mut c, 1)
+}
+
+/// The other way round: digits become bytes.
+priv fn xxd_back(mut c: Ctx, x: Xxd) needs { Sys, std.os.Libc } {
+    let cols = x.cols
+    let buf = std.bytes.Bytes.new()
+    let ended = false
+    // How many bytes this line gave, where the output is and where the line wants it.
+    let p = cols
+    let have: i64 = 0
+    let want: i64 = 0
+    let n1: i64 = -1
+    let n2: i64 = 0
+    let n3: i64 = 0
+    // Bits gathered so far.
+    let bits: u8 = 0
+    let count: u64 = 0
+    let fresh = true
+    let garbage = false
+    while !ended {
+        buf.clear()
+        // An error counts as the end here.
+        let n: u64 = try { fill_more(mut buf, 0, 65536)? } catch { std.os.Errno { .. } => 0 }
+        if n == 0 { break }
+        for b in buf.view_of() {
+            // The rest of a line is left out.
+            if garbage { if b != '\n' { continue }; garbage = false } else {
+                if b == '\r' { continue }
+                if x.kind == .Plain && (b == ' ' || b == '\n' || b == '\t') { continue }
+                let digit = say_hex(b).to_i64()
+                if digit > 15 { digit = -1 }
+                if x.kind == .Bits && p < cols && digit > 1 { digit = -1 }
+                n3 = n2
+                n2 = n1
+                n1 = digit
+                if n1 == -1 && fresh { continue }
+                fresh = false
+                if x.kind != .Plain && p >= cols {
+                    if n1 < 0 { p = 0; count = 0; continue }
+                    want = want.wrapping_mul(16).wrapping_add(n1)
+                    continue
+                }
+                let to = x.from.wrapping_add(want)
+                if to != have {
+                    xxd_flush(mut c, 1)
+                    if seek(1, to - have, std.os.SEEK_CUR) is .Some(_) { have = to }
+                    if to < have { xxd_stop(mut c, "Sorry, cannot seek backwards.", 5) }
+                    while have < to { c.out.push_byte(0); have += 1; xxd_flush(mut c, 32768) }
+                }
+                if x.kind == .Bits {
+                    if n1 >= 0 {
+                        bits = (bits & 127) << 1 | n1.to_u8()
+                        count += 1
+                        if count == 8 {
+                            c.out.push_byte(bits)
+                            have += 1
+                            want += 1
+                            count = 0
+                            p += 1
+                            if p >= cols { garbage = true }
+                        }
+                    }
+                } else if n2 >= 0 && n1 >= 0 {
+                    c.out.push_byte((n2 << 4 | n1).to_u8())
+                    have += 1
+                    want += 1
+                    n1 = -1
+                    if x.kind != .Plain { p += 1; if p >= cols { garbage = true } }
+                } else if n1 < 0 && n2 < 0 && n3 < 0 { garbage = true }
+                if garbage && b != '\n' { continue }
+                garbage = false
+            }
+            if b == '\n' {
+                if x.kind != .Plain { want = 0; p = cols; count = 0 }
+                fresh = true
+            }
+        }
+        xxd_flush(mut c, 32768)
+    }
+    xxd_flush(mut c, 1)
+}
+
+pub fn xxd(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let x = Xxd {}
+    let back = false
+    let plain = false
+    let little = false
+    let list = false
+    let when: u8 = 'a'
+    let k: u64 = 1
+    let count = c.words.len()
+    while k < count {
+        let w = c.words[k].clone()
+        if w.len() < 2 || w.byte(0) != '-' { break }
+        if std.bytes.eq(w, b"--") { k += 1; break }
+        if w.byte(1) == '-' { w = own(w.view_range(1, w.len())) }
+        k += 1
+        // The value is in the word itself, or in the next one behind the long name.
+        let rest = own(w.view_range(2, w.len()))
+        let id = w.byte(1)
+        let long = match id {
+            'c' => if std.bytes.starts_with(rest, b"apitalize") { id = 'C'; "" } else { "ols" }
+            'g' => "roup"
+            'o' => "ffset"
+            's' => if std.bytes.starts_with(rest, b"eek") { "eek" } else { "kip" }
+            'l' => "en"
+            'n' => "ame"
+            'R' => "\x01"
+            _ => ""
+        }
+        let v = std.bytes.Bytes.new()
+        if long.len() > 0 {
+            if rest.len() > 0 && !std.bytes.starts_with(rest, long) { v = move rest } else {
+                if k >= count { xxd_usage(mut c) }
+                v = c.words[k].clone()
+                k += 1
+            }
+        }
+        match id {
+            'a' => { x.skips = !x.skips }
+            'b' => { x.bits = true }
+            'e' => { little = true }
+            'u' => { x.large = true }
+            'p' => { plain = true }
+            'i' => { list = true }
+            'C' => { x.big_names = true }
+            'E' => { x.ebcdic = true }
+            'd' => { x.decimal = true }
+            'r' => { back = true }
+            'v' => { let _ = try write_all(2, "xxd 2024-12-07 (bcore)\n"); return true }
+            'c' => { x.cols = xxd_number(v); if x.cols < 0 { x.cols = -2 } }
+            'g' => { x.group = xxd_number(v) }
+            'o' => { x.offset = xxd_number(v) }
+            'l' => { x.length = xxd_number(v) }
+            'n' => { x.name = .Some(move v) }
+            's' => {
+                let from: u64 = 0
+                x.ahead = false
+                x.behind = false
+                if from < v.len() && v.byte(from) == '+' { x.ahead = true; from += 1 }
+                if from < v.len() && v.byte(from) == '-' { x.behind = true; from += 1 }
+                x.from = xxd_number(v.view_range(from, v.len()))
+                x.moves = true
+            }
+            'R' => { if std.bytes.eq(v, b"always") { when = 'y' } else if std.bytes.eq(v, b"never") { when = 'n' } else if std.bytes.eq(v, b"auto") { when = 'a' } else { xxd_usage(mut c) } }
+            _ => xxd_usage(mut c)
+        }
+        continue()
+    }
+    if plain && (x.bits || little || list) || little && (x.bits || list) { xxd_stop(mut c, "only one of -b, -e, -u, -p, -i can be used", 1) }
+    x.kind = if plain { .Plain } else if list { .List } else if little { .Little } else if x.bits { .Bits } else { .Hex }
+    let wide = x.kind == .Plain || x.kind == .List
+    if x.cols == -2 || !wide && x.cols > 256 { xxd_stop(mut c, "invalid number of columns (max. 256).", 1) }
+    if x.cols == -1 || x.cols == 0 && x.kind != .Plain { x.cols = match x.kind { .Plain => 30, .List => if x.bits { 6 } else { 12 }, .Bits => 6, _ => 16 } }
+    if x.group < 0 { x.group = match x.kind { .Little => 4, .Bits => 1, _ => 2 } }
+    if x.group < 1 || x.group > x.cols { x.group = x.cols }
+    else if x.kind == .Little && x.group & (x.group - 1) != 0 { xxd_stop(mut c, "number of octets per group must be a power of 2 with -e.", 1) }
+    if count - k > 2 { xxd_usage(mut c) }
+    if x.behind && back { x.from = 0 - x.from }
+    if k < count && !std.bytes.eq(c.words[k], b"-") {
+        let name = c.words[k].clone()
+        let fd = files_open(HERE, name, O_RDONLY, 0)
+        if fd < 0 { name.push_str(": "); name.push_str(reason(-fd)); xxd_stop(mut c, name, 2) }
+        let _ = try { Sys.sys_dup2(fd, 0)? } catch { std.os.Errno { code } => code }
+        if fd != 0 { let _ = Sys.sys_close(fd) }
+        if x.name is .None { x.name = .Some(move name) }
+    }
+    if k + 1 < count && !std.bytes.eq(c.words[k + 1], b"-") {
+        let name = c.words[k + 1].clone()
+        let fd = files_open(HERE, name, O_WRONLY | O_CREAT | (if back { 0 } else { O_TRUNC }), 0x1b6)
+        if fd < 0 { name.push_str(": "); name.push_str(reason(-fd)); xxd_stop(mut c, name, 3) }
+        let _ = try { Sys.sys_dup2(fd, 1)? } catch { std.os.Errno { code } => code }
+        if fd != 1 { let _ = Sys.sys_close(fd) }
+        c.shut = c.shut & ~2
+    }
+    if back { if list || little { xxd_stop(mut c, "Sorry, cannot revert this type of hexdump", 255) }; xxd_back(mut c, x); return true }
+    if x.moves && (x.from != 0 || x.ahead || x.behind) {
+        let to = if x.behind { 0 - x.from } else { x.from }
+        if seek(0, to, if x.ahead { std.os.SEEK_CUR } else if x.behind { std.os.SEEK_END } else { std.os.SEEK_SET }) is .Some(at) { x.from = at.to_i64() } else {
+            if x.behind { xxd_stop(mut c, "Sorry, cannot seek.", 4) }
+            let left = x.from.to_u64()
+            let scrap = std.bytes.Bytes.new()
+            while left > 0 {
+                scrap.clear()
+                let n: u64 = try { fill_more(mut scrap, 0, if left < 65536 { left } else { 65536 })? } catch { std.os.Errno { code } => { xxd_stop(mut c, reason(code), 2); 0 } }
+                if n == 0 { xxd_stop(mut c, "Sorry, cannot seek.", 4) }
+                left -= n
+            }
+        }
+    }
+    x.color = !wide && (when == 'y' || when == 'a' && Sys.sys_isatty(1) == 1 && (env_get("NO_COLOR\0") ?? own(b"")).len() == 0)
+    let title = x.name.clone()
+    xxd_dump(mut c, mut x, title)
+    true
+}
