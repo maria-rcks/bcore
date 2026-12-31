@@ -31,6 +31,8 @@ priv fn more_rows(mut m: More, n: u64) needs { Sys, std.os.Libc } {
     m.screen.send()
 }
 
+priv fn more_title(mut m: More, name: [u8]) { for w in [own(b"::::::::::::::"), own(name), own(b"::::::::::::::")] { m.screen.out.push_bytes(w); m.screen.out.push_str("\r\n") } }
+
 /// Opens the file at hand, with its name above it if there are several. False after a complaint.
 priv fn more_open(mut c: Ctx, mut m: More, title: bool) -> bool needs { Sys, std.os.Libc } {
     let name = m.names[m.which].clone()
@@ -49,9 +51,7 @@ priv fn more_open(mut c: Ctx, mut m: More, title: bool) -> bool needs { Sys, std
     m.seen = 0
     m.top = 0
     m.was = 0
-    if title && m.names.len() > 1 {
-        for w in [own(b"::::::::::::::"), name.clone(), own(b"::::::::::::::")] { m.screen.out.push_bytes(w); m.screen.out.push_str("\r\n") }
-    }
+    if title && m.names.len() > 1 { more_title(mut m, name) }
     true
 }
 

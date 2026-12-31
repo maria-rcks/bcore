@@ -40,7 +40,7 @@ pub struct Less {
     files: Vec<LessFile> = [], which: u64 = 0, before_which: u64 = 0, text: PagerText, screen: PagerScreen, shape: PagerShape
     /// The first row, and how many empty ones are above it. The rows as they stand, and where the text goes on below them.
     top: u64 = 0, lead: u64 = 0, frame: Vec<LessRow> = [], below: u64 = 0, at_end: bool = false, later: bool = false, low: bool = true, force: bool = true, drawn: bool = false
-    asked: bool = false, fresh: bool = true, message: std.bytes.Bytes = std.bytes.Bytes.new(), over: bool = false, hold: bool = false, status: i32 = 0
+    asked: bool = false, fresh: bool = true, message: std.bytes.Bytes = std.bytes.Bytes.new(), over: bool = false, hold: bool = false, changed: bool = false, status: i32 = 0
     letters: Vec<u8> = [], count: Option<u64> = .None, window: Option<u64> = .None, half: Option<u64> = .None, side: Option<u64> = .None
     marks: Vec<(u8, u64, u64)> = [], last_place: (u64, u64), new_line: Option<u64> = .None
     search: Option<PagerSearch> = .None, back: bool = false, filter: Option<PagerSearch> = .None, marked: bool = true, hit: Option<u64> = .None, past: Vec<std.bytes.Bytes> = []
@@ -157,6 +157,19 @@ priv fn less_print(mut l: Less, r: LessRow) needs { Sys, std.os.Libc } {
 /// Brings the screen from `old` rows to those of now: by scrolling where that is enough.
 priv fn less_draw(mut l: Less, old: Vec<LessRow>) needs { Sys, std.os.Libc } {
     let h = l.frame.len()
+    if l.drawn && l.low && !l.force && old.len() == h {
+        // More of a short text comes in below.
+        let had: u64 = 0
+        let now: u64 = 0
+        for k in 0..h { if old[k].kind == 0 { had += 1 }; if l.frame[k].kind == 0 { now += 1 } }
+        let same = had <= now
+        for k in 0..had { if old[k] != l.frame[k] { same = false } }
+        if same {
+            if now > had { l.screen.out.push_str("\r\x1b[K"); for k in had..now { let r = l.frame[k]; less_print(mut l, r) } }
+            l.low = now < h
+            return
+        }
+    }
     if !l.force && old.len() == h {
         // How far the rows moved up.
         for n in 0..h {
@@ -348,8 +361,9 @@ priv fn less_ask(mut l: Less) needs { Sys, std.os.Libc } {
 /// Looks, draws and asks.
 priv fn less_show(mut l: Less) needs { Sys, std.os.Libc } {
     // What an option changes is seen once its message is gone.
-    if (l.hold || !l.drawn) && (l.message.len() > 0 || l.letters.len() > 0 || l.count.is_some()) { if !l.drawn { l.drawn = true; l.low = false }; l.hold = true; less_ask(mut l); return }
+    if (l.hold || !l.drawn) && (l.message.len() > 0 || l.letters.len() > 0 || l.count.is_some()) { if !l.drawn { l.drawn = true; l.low = false; if l.keep { l.screen.out.push_str("\x1b["); l.screen.out.push_u64(l.screen.rows); l.screen.out.push_str(";1H") } }; l.hold = true; less_ask(mut l); return }
     l.hold = false
+    l.changed = false
     let old = std.mem.take(mut l.frame)
     less_look(mut l)
     less_draw(mut l, old)
@@ -377,8 +391,12 @@ priv fn less_signals(mut l: Less) needs { Sys, std.os.Libc } {
     if bits & 1 != 0 { l.text.broke = true; l.letters.clear(); l.count = .None }
 }
 
+/// What an option changed is shown before anything else is typed.
+priv fn less_now(mut l: Less) needs { Sys, std.os.Libc } { if l.changed && l.drawn { l.changed = false; l.hold = false; let old = std.mem.take(mut l.frame); less_look(mut l); less_draw(mut l, old) } }
+
 /// Reads a line at the bottom, after `ask`. `None` if it was given up.
 priv fn less_line(mut l: Less, ask: str) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    less_now(mut l)
     let d = std.bytes.Bytes.new()
     let back = l.past.len()
     loop {
@@ -389,6 +407,7 @@ priv fn less_line(mut l: Less, ask: str) -> Option<std.bytes.Bytes> needs { Sys,
         let from: u64 = 0
         while text_width(shown.view_range(from, shown.len()), true) + ask.len() + 1 > l.screen.cols && from < shown.len() { from += 1; while from < shown.len() && shown.byte(from) & 0xc0 == 0x80 { from += 1 } }
         l.screen.out.push_bytes(shown.view_range(from, shown.len()))
+        if l.quiet { l.screen.out.clear() }
         l.screen.send()
         let b: u8 = 0
         if less_key(mut l, false, -1) is .Some(x) { b = x } else {
@@ -515,9 +534,8 @@ priv fn less_line_to(mut l: Less, n: u64) needs { Sys, std.os.Libc } {
 /// Looks for the `n`th line that matches. `again` leaves out the one where the last search came to.
 priv fn less_find(mut l: Less, back: bool, n: u64, again: bool) needs { Sys, std.os.Libc } {
     let .Some(s) = l.search.clone() else { less_say(mut l, "No previous regular expression"); return }
-    let some = false
-    for r in l.frame { if r.kind == 0 { some = true } }
-    if !some && again { less_say(mut l, "Nothing to search"); return }
+    let row = less_target(l)
+    if again && row < l.frame.len() && l.frame[row].kind != 0 { less_say(mut l, "Nothing to search"); return }
     l.marked = true
     let left = n
     let colors = l.shape.colors
@@ -525,7 +543,7 @@ priv fn less_find(mut l: Less, back: bool, n: u64, again: bool) needs { Sys, std
     let p = less_place(l, if again && !l.skips { 'j' } else if back != l.skips { 'b' } else { 't' })
     let line = l.text.line_start(p + 1)
     if !back { if (again || l.skips || line < p) && l.text.get(p) >= 0 { let e = l.text.line_end(p); p = if e < 0 { p } else { e.to_u64() } } else { p = line } }
-    else { p = if again || l.skips { line } else { let e = l.text.line_end(p); if e < 0 { line } else { e.to_u64() } } }
+    else { p = if (again || l.skips) && line == p { line } else { let e = l.text.line_end(p); if e < 0 { line } else { e.to_u64() } } }
     let count: u64 = 0
     if l.skips && !back && l.text.get(p) < 0 { l.text.waits = false; less_say(mut l, "Nothing to search"); return }
     let found: Option<u64> = .None
@@ -537,6 +555,8 @@ priv fn less_find(mut l: Less, back: bool, n: u64, again: bool) needs { Sys, std
         if !back { let e = l.text.line_end(p); if e < 0 || e.to_u64() == p { break }; p = e.to_u64() }
     }
     l.text.waits = false
+    // Now the size is known if everything is there.
+    if l.text.fd == 0 { let e = l.text.end; let _ = l.text.get(e) }
     if found is .Some(x) {
         let m = l.text.matches(x, s, colors, true, std.u64.MAX)
         l.hit = .Some(x)
@@ -603,6 +623,7 @@ priv fn less_open(mut l: Less) -> bool needs { Sys, std.os.Libc } {
     old.close()
     l.text = move t
     l.top = l.files[l.which].top
+    if l.shape.shift > 0 { l.shape.shift = 0; less_reshape(mut l) }
     l.lead = 0
     l.ends = 0
     l.fresh = true
@@ -616,7 +637,7 @@ priv fn less_open(mut l: Less) -> bool needs { Sys, std.os.Libc } {
 
 /// Whether a file looks as if it had no text: more than a few bytes at its start are none.
 priv fn less_binary(mut l: Less) -> bool needs { Sys, std.os.Libc } {
-    if l.any || l.text.pipe { return false }
+    if l.any || l.text.pipe || l.text.fd == 0 { return false }
     let odd: u64 = 0
     let met = l.text.met
     let whole = std.bytes.Bytes.new()
@@ -644,12 +665,18 @@ priv fn less_switch(mut l: Less, to: u64) needs { Sys, std.os.Libc } {
         l.which = if from > to { from - 1 } else { from }
         return
     }
+    if less_binary(mut l) && !less_sure(mut l) {
+        l.files = less_without(l.files, to)
+        l.which = if from > to { from - 1 } else { from }
+        let _ = less_open(mut l)
+        less_say(mut l, if to > from { "No next file" } else { "No previous file" })
+        return
+    }
     less_ready(mut l)
 }
 
 /// What is done for every file once it is open.
 priv fn less_ready(mut l: Less) needs { Sys, std.os.Libc } {
-    if less_binary(mut l) && !less_sure(mut l) { l.over = l.files.len() == 1; l.status = 1 }
     for k in l.always.clone() { for b in k.view_of() { l.screen.keys.push(b); l.quiet = true } }
 }
 
@@ -820,7 +847,9 @@ priv fn less_none(mut l: Less, id: u8) { let m = own(b"bcore's less has no -"); 
 
 /// `-` and `_`: changes an option or tells what it is.
 priv fn less_change(mut l: Less, ask: bool) needs { Sys, std.os.Libc } {
+    less_now(mut l)
     l.hold = true
+    l.changed = true
     l.screen.out.push_str(if ask { "\r\x1b[K_" } else { "\r\x1b[K-" })
     l.screen.send()
     let id: u8 = 0
@@ -987,7 +1016,7 @@ priv fn less_keys(mut l: Less) -> u8 needs { Sys, std.os.Libc } {
             if action == 'R' && !l.text.pipe && !l.helped { l.text.blocks.clear(); l.text.ended = false; l.text.end = 0; l.text.marks = [(0, 0)]; l.text.long_rows = [] }
         }
         'F' => less_follow(mut l)
-        'g' => { if told is .Some(x) && x > 0 { less_line_to(mut l, x) } else { less_remember(mut l); l.top = l.text.start; l.lead = 0; l.ends = 0 } }
+        'g' => { if told is .Some(x) && x > 0 { less_line_to(mut l, x) } else { less_remember(mut l); l.top = l.text.start; l.lead = 0; l.ends = 0; if l.unread > 0 { l.new_line = .Some(l.top); l.force = true } } }
         'G' => { if told is .Some(x) && x > 0 { less_line_to(mut l, x) } else { l.screen.out.push_str("\r\x1b[K"); l.screen.send(); less_remember(mut l); let _ = less_to_end(mut l); less_last(mut l); l.ends = 0 } }
         '%' => {
             if l.text.size() is .None { let _ = less_to_end(mut l) }
@@ -1013,8 +1042,7 @@ priv fn less_keys(mut l: Less) -> u8 needs { Sys, std.os.Libc } {
         '&' => {
             let .Some(d) = less_line(mut l, "&/") else { return 2 }
             if d.len() == 0 { l.filter = .None } else { let again = false; let .Some(s) = less_pattern(mut l, d, mut again) else { return 2 }; l.filter = .Some(move s) }
-            l.top = l.text.line_start(l.top + 1)
-            l.lead = 0
+            if d.len() > 0 { l.top = l.text.line_start(l.top + 1); l.lead = 0 }
             l.force = true
         }
         'U' => { if l.search is .None { less_say(mut l, "No previous regular expression"); return 2 }; l.marked = !l.marked; l.force = true }
@@ -1131,6 +1159,10 @@ pub fn less(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         if l.message.len() > 0 && wrong.len() == 0 { wrong = l.message.clone() }
     }
     l.message.clear()
+    // A name that comes again counts once.
+    let once: Vec<LessFile> = []
+    for f in l.files { let had = false; for g in once { if std.bytes.eq(f.name, g.name) { had = true } }; if !had { once.push(f.clone()) } }
+    l.files = move once
     if l.files.len() == 0 {
         if Sys.sys_isatty(0) == 1 { c.complain("missing file name (\"less --help\" for help)", 0); return true }
         l.files.push(LessFile { name: own(b"-") })
@@ -1161,7 +1193,10 @@ pub fn less(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         l.text.waits = true
         less_look(mut l)
         l.text.waits = false
-        if l.at_end && l.lead == 0 {
+        // Not if a line is cut: then there is more to see at the side.
+        let cut = false
+        if l.chop { let shape = l.shape; for r in l.frame.clone() { if r.kind == 0 && l.text.row(r.at, shape, false).cut { cut = true } } }
+        if l.at_end && l.lead == 0 && !cut {
             for r in l.frame.clone() { if r.kind == 0 { less_print(mut l, r) } }
             l.screen.send()
             return true
@@ -1172,29 +1207,46 @@ pub fn less(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let bottom = std.bytes.Bytes.new()
     // Another screen beside the usual one, where the terminal has that, and to its last line.
     if !l.keep { bottom.push_str("\x1b[?1049h\x1b["); bottom.push_u64(l.screen.rows); bottom.push_str(";1H") }
-    if told.len() > 0 {
+    let binary = less_binary(mut l)
+    if told.len() > 0 || binary {
         if !l.screen.take("", "", if l.quits { 2 } else { 0 }) { less_pour(mut c, l.files); return true }
-        l.screen.out.push_str("Press RETURN to continue ")
-        l.screen.send()
-        while !l.over { if less_key(mut l, false, -1) is .Some(_) { break }; if l.text.broke { l.text.broke = false; break } }
-        l.screen.out.push_str("\r\n")
+        if told.len() > 0 {
+            l.screen.out.push_str("Press RETURN to continue ")
+            l.screen.send()
+            while !l.over { if less_key(mut l, false, -1) is .Some(_) { break }; if l.text.broke { l.text.broke = false; break } }
+            l.screen.out.push_str("\r\n")
+            l.screen.send()
+        }
+        let sure = !binary || less_sure(mut l)
+        // The next one that is text, or that is wanted all the same.
+        while !sure && !l.over && l.files.len() > 1 {
+            l.files = less_without(l.files, 0)
+            sure = less_open(mut l) && (!less_binary(mut l) || less_sure(mut l))
+            l.message.clear()
+        }
         l.screen.send()
         Sys.sys_pager_leave()
+        if !sure { c.status = 1; return true }
         if l.over { return true }
     }
     let shown = std.bytes.to_str(bottom) ?? ""
     if !l.screen.take(shown, if l.keep { "\r\x1b[K" } else { "\r\x1b[K\x1b[?1049l" }, if l.quits { 2 } else { 0 }) { less_pour(mut c, l.files); return true }
-    if less_binary(mut l) && !less_sure(mut l) { Sys.sys_pager_leave(); c.status = 1; return true }
     for k2 in l.always.clone() { for b in k2.view_of() { l.screen.keys.push(b) } }
     for k2 in l.starts.clone() { for b in k2.view_of() { l.screen.keys.push(b) } }
     // Keys to begin with are done before anything is seen.
-    l.quiet = l.screen.keys.len() > 0
+    l.quiet = l.starts.len() + l.always.len() > 0
     if l.quiet { less_look(mut l) }
     while !l.over {
         if !l.quiet {
             less_show(mut l)
             if l.leave == 2 && l.at_end && l.which + 1 >= l.files.len() { break }
-        } else if l.screen.keys.len() == 0 { l.quiet = false; l.frame = []; l.force = true; continue }
+        } else if l.screen.keys.len() == 0 {
+            l.quiet = false
+            l.force = true
+            // After those keys the text begins at the top. All of it at once is enough for -F.
+            if l.message.len() == 0 && !l.drawn { l.drawn = true; l.low = false; less_look(mut l); if l.one && l.at_end && l.top == l.text.start && l.files.len() == 1 { l.over = true; less_show(mut l); l.screen.out.push_str("\r\x1b[K") } }
+            continue
+        }
         let .Some(b) = less_key(mut l, l.later && !l.text.ended, -1) else { l.text.broke = false; if l.force { l.fresh = false }; continue }
         if l.message.len() > 0 {
             l.message.clear()

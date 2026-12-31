@@ -41,7 +41,12 @@ A blank behind a number that `numfmt` may not scale makes GNU's read on past the
 - `less` starts no other program: no `!`, `|`, `v` or `s`, no tags, no `LESSOPEN`, no log file and no lesskey file. Asked for one, it says so. `-r` does the same as `-R`: colors go through, everything else that could steer the terminal is shown as text or left out.
 - Of a pipe the last 64 MB are kept, and of a file 4 MB at a time, so neither a long file nor an endless pipe fills the memory. In a line of more than 1 MB a match over the edge of two pieces of 1 MB isn't found.
 - Options also count behind the names of files. A file that can't be opened makes `less` end with 1 if its output isn't a terminal, and the message goes to standard error.
-- `more` clears the screen for `b`, goes to the places that `'`, `:n` and `:p` name, and shows the lines around a match, where Debian's shows others. Without a terminal it prints only the files, not standard input before them.
+- After `-S`, `-N`, an arrow to the side, the rows are cut anew, and where lines are cut the first row begins with a line. less 668 keeps the old rows until they leave the screen, so letters are missing or stand there twice.
+- With `-s`, `G` goes to the very end. less 668 stops a line before it if the text ends with an empty one.
+- Some messages differ where nothing can be found: after a search without a match, `Esc u` switches the marks where less 668 says there was no search, and on a short text with `-a` it is "Nothing to search". `N` after `&` alone needs a search of its own. Keys behind `+` aren't printed on the screen while they are done.
+- `more` goes to the places that `'`, `:n` and `:p` name, and shows the lines around a match, where Debian's shows others. `b` goes back by rows of the screen, not by lines, and stays in the file, where Debian's goes too far if lines are long and leaves a short file for the next one.
+- `more` counts only what can be seen towards the width of a row. Debian's counts the letters of color sequences too and leaves empty rows behind colored lines. It also leaves pieces of a long prompt with `-d` on the screen, and here they are wiped off.
+- Without a terminal `more` prints only the files, not standard input before them.
 
 `dircolors -p` prints the same entries as GNU's with other remarks.
 
