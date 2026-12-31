@@ -1056,3 +1056,58 @@ priv fn chroot_groups(mut c: Ctx, j: RightsJob, list: [u8], mut gids: Vec<u32>, 
     let _ = told
     good
 }
+
+// stdbuf
+
+priv const STDBUF_HELP: str = "Usage: stdbuf OPTION... COMMAND [WORD]...\nRun COMMAND so that the C library buffers its input, output or messages in another way.\n\n  -i, --input=MODE; -o, --output=MODE; -e, --error=MODE  0 for none, L for lines (not for input), or a size such as 64K\n\nThat takes a COMMAND which loads its libraries when it starts, and coreutils' libstdbuf.so. Static programs, such as bcore, go on as they are.\n"
+
+/// Where Debian and others keep the library that does the work.
+priv const STDBUF_PLACES: [str; 4] = ["/usr/libexec/coreutils/libstdbuf.so", "/usr/lib/coreutils/libstdbuf.so", "/usr/lib/x86_64-linux-gnu/coreutils/libstdbuf.so", "/usr/local/libexec/coreutils/libstdbuf.so"]
+
+pub fn stdbuf(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    c.werr_status = 125
+    let longs = [Long { name: "input", takes: .Value, id: 'i' }, Long { name: "output", takes: .Value, id: 'o' }, Long { name: "error", takes: .Value, id: 'e' }]
+    let p = demand_part(c, 1, b"+i:o:e:", longs)
+    let modes: [Option<std.bytes.Bytes>; 3] = [.None, .None, .None]
+    for h in p.hits {
+        let v = h.value.clone() ?? own(b"")
+        let from: u64 = 0
+        while from < v.len() && std.bytes.is_space(v.byte(from)) { from += 1 }
+        let text = own(v.view_range(from, v.len()))
+        let k: u64 = if h.id == 'i' { 0 } else if h.id == 'o' { 1 } else { 2 }
+        if std.bytes.eq(text, b"L") {
+            if k == 0 { return usage(mut c, "line buffering stdin is meaningless", 125) }
+            modes[k] = .Some(move text)
+            continue
+        }
+        let a = amount_of(text, "EGkKMPQRTYZ")
+        if !a.good || a.minus || a.far { let _ = misread(mut c, "invalid mode ", text, if a.good && a.far { 75 } else { 0 }); c.status = 125; return true }
+        let size = std.bytes.Bytes.new()
+        size.push_u64(a.n)
+        modes[k] = .Some(move size)
+    }
+    if p.broken { return refuse(mut c, 1, b"+i:o:e:", longs, STDBUF_HELP, 125) }
+    if p.rest.len() == 0 { return usage(mut c, "missing operand", 125) }
+    if modes[0] is .None && modes[1] is .None && modes[2] is .None { return usage(mut c, "you must specify a buffering mode option", 125) }
+    let library: Option<str> = .None
+    for x in STDBUF_PLACES { if library is .None && may(x, 4) { library = .Some(x.clone()) } }
+    let vars: Vec<std.bytes.Bytes> = []
+    let loaded = own(b"")
+    for e in env_entries() ?? [] {
+        if env_sets(e, b"LD_PRELOAD=") && library.is_some() { loaded = own(e.view_range(11, e.len())); continue }
+        let ours = false
+        for k in 0..3 { if modes[k].is_some() && env_sets(e, ["_STDBUF_I=", "_STDBUF_O=", "_STDBUF_E="][k]) { ours = true } }
+        if !ours { vars.push(e.clone()) }
+    }
+    for k in 0..3 { if modes[k] is .Some(m) { let e = own(["_STDBUF_I=", "_STDBUF_O=", "_STDBUF_E="][k]); e.push_bytes(m); vars.push(move e) } }
+    if library is .Some(x) {
+        let e = own(b"LD_PRELOAD=")
+        if loaded.len() > 0 { e.push_bytes(loaded); e.push_byte(':') }
+        e.push_str(x)
+        vars.push(move e)
+    } else { c.warn("warning: there is no libstdbuf.so here, so the command keeps its own buffering") }
+    let name = p.rest[0].clone()
+    let code = launch_become(name, p.rest, 0, .Some(CWords.new(vars, 0)), env_get("PATH\0"))
+    launch_failed(mut c, "failed to run command ", said(name), code)
+    true
+}

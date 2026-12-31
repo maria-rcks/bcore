@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 101 more everyday utilities, written in [Blood](https://blood-lang.org). One static file answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs`, and Debian 13's own `which`, `rev` and `hostname`.
+`cat`, `sort`, `cp` and 107 more everyday utilities, written in [Blood](https://blood-lang.org). One static file answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs`, and Debian 13's own `which`, `rev` and `hostname`.
 
 ## How much faster
 
@@ -202,6 +202,10 @@ A copy is readable for its owner alone until it has its mode. If it can't be fin
 ## The machine's name
 
 `hostname` prints or sets the name, and `-f`, `-d`, `-a`, `-i`, `-I` and `-A` tell the full name, the domain, other names and addresses. It answers to `domainname`, `nisdomainname`, `ypdomainname` and `dnsdomainname` as well. Names are looked up in `/etc/hosts` and then by DNS. Where no name server can be reached at all, it says so at once.
+
+## Blocks, terminals and colors
+
+`dd` has all operands of GNU 9.7, `status=progress` and the report on USR1 among them. `stty` shows and sets how a terminal behaves, and `dircolors` prints the command that sets `LS_COLORS`. `chcon` and `runcon` need a kernel with SELinux and say so without one. `stdbuf` changes how a command buffers its output, but only for programs that aren't static: see [what bcore answers](coverage.md).
 
 ## Known differences
 

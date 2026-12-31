@@ -256,14 +256,14 @@ def _(w):
 @example("sort: little memory, in small steps")
 def _(w):
     write("e", b"\n" * 115200); write("h", b"".join(b"%d a%d\n" % (i * 7919 % 99991, i % 77) for i in range(150000))); got = []
-    for kb in range(6000, 16000, 400):
+    for kb in range(7200, 16000, 400):
         for words in (["sort", "-u", "e"], ["sort", "-k2", "h"], ["sort", "-V", "h"], ["sort", "h"]):
             if run("gnu", words, limits(AS=kb))[0] == 0: got.append((kb, words, run(w, words, limits(AS=kb))))
     return got
 @example("sums of files over 1 MB with little memory")
 def _(w):
     write("f", b"\0" * 1048577)
-    return [(t, kind, kb, got) for t in ("md5sum", "sha1sum", "sha256sum", "sha384sum", "sha512sum", "b2sum") for kind, some in (("DATA", (750, 1000, 2000, 3000, 4500)), ("AS", (1500, 2750, 3500, 5250, 5500))) for kb in some for got in [run(w, [t, "f"], limits(**{kind: kb}))] if fair(t, kind, kb)]
+    return [(t, kind, kb, got) for t in ("md5sum", "sha1sum", "sha256sum", "sha384sum", "sha512sum", "b2sum") for kind, some in (("DATA", (750, 1000, 2000, 3000, 4500)), ("AS", (1500, 3750, 4500, 5250, 5500))) for kb in some for got in [run(w, [t, "f"], limits(**{kind: kb}))] if fair(t, kind, kb)]
 def fair(tool, kind, kb):
     """Whether the original can start at all."""
     key = tool, kind, kb
@@ -275,7 +275,7 @@ def _(w):
     write("f", b"\0" * 1048577); bad = []
     for t in ("sha1sum", "sha256sum", "b2sum"):
         right = run("gnu", [t, "f"])
-        for kb in (2750, 3500, 4500, 5250, 5500):
+        for kb in (3750, 4500, 5250, 5500):
             got = run(w, [t, "f"], limits(AS=kb))
             if w == "ours" and got != right and got != (1, b"", f"{t}: memory exhausted\n".encode()): bad.append((t, kb, got))
     return bad

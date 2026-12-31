@@ -1,0 +1,530 @@
+/// `dd`: blocks from one file into another, counted, cut and changed on the way.
+namespace bcore
+
+priv const DD_HELP: str = "Usage: dd [OPERAND]...\nCopy a file in blocks and change it on the way.\n\n  if=FILE, of=FILE  instead of standard input and output\n  bs=N, ibs=N, obs=N  the size of blocks, of those read, of those written (512)\n  count=N  at most N blocks; skip=N, iseek=N  leave out N at the start; seek=N, oseek=N  begin N later in the output\n           with a B behind it, N counts bytes\n  conv=LIST  ascii ebcdic ibm, block unblock (with cbs=N), lcase ucase, swab, sync, noerror, sparse,\n             notrunc excl nocreat, fdatasync fsync\n  iflag=LIST, oflag=LIST  append direct directory dsync sync fullblock nonblock noatime nocache noctty nofollow\n  status=none|noxfer|progress\n\nN can have a unit: c 1, w 2, b 512, K 1024, kB 1000, M, MB and so on, and AxB multiplies. USR1 makes it tell how far it is.\n"
+
+/// Bits of `conv=`. Those of `flag=` are the numbers of open(2), and three of its own above them.
+priv const DD_CONV: [(str, u32); 17] = [("ascii", 1 | 0x40), ("ebcdic", 2 | 0x20), ("ibm", 4 | 0x20), ("block", 0x20), ("unblock", 0x40), ("lcase", 0x80), ("ucase", 0x100), ("sparse", 0x200), ("swab", 0x400), ("sync", 0x800), ("noerror", 0x1000), ("notrunc", 0x2000), ("excl", 0x4000), ("nocreat", 0x8000), ("fdatasync", 0x10000), ("fsync", 0x20000), ("", 0)]
+priv const DD_FULL: u64 = 1 << 40
+priv const DD_NOCACHE: u64 = 1 << 41
+priv const DD_COUNT: u64 = 1 << 42
+priv const DD_SKIP: u64 = 1 << 43
+priv const DD_SEEK: u64 = 1 << 44
+priv const DD_FLAGS: [(str, u64); 15] = [("append", 0x400), ("direct", 0x4000), ("directory", 0x10000), ("dsync", 0x1000), ("sync", 0x101000), ("fullblock", DD_FULL), ("nonblock", 0x800), ("noatime", 0x40000), ("nocache", DD_NOCACHE), ("noctty", 0x100), ("nofollow", 0x20000), ("count_bytes", DD_COUNT), ("skip_bytes", DD_SKIP), ("seek_bytes", DD_SEEK), ("", 0)]
+
+priv struct Dd {
+    ibs: u64 = 0, obs: u64 = 0, bs: u64 = 0, cbs: u64 = 0, conv: u32 = 0, iflag: u64 = 0, oflag: u64 = 0
+    /// 0 for all, 1 without the last line, 2 for nothing, 3 while it runs.
+    status: u8 = 0
+    /// Blocks read and written, whole ones and parts, lines cut, bytes written, and when it began and last told.
+    in_full: u64 = 0, in_part: u64 = 0, out_full: u64 = 0, out_part: u64 = 0, cut: u64 = 0, bytes: u64 = 0, began: u64 = 0, told: u64 = 0, line: bool = false
+    from: std.bytes.Bytes, to: std.bytes.Bytes
+    /// The output that waits for a whole block, where a line is for `block` and `unblock`, blanks not yet written, and holes.
+    out: std.bytes.Bytes = std.bytes.Bytes.new(), col: u64 = 0, blanks: u64 = 0, hole: u64 = 0, failed: bool = false, early: bool = false, unsynced: bool = false
+    map: Vec<u8> = []
+}
+
+/// A number with units, and several of them with an x between. `None` for what is none.
+priv fn dd_number(given: [u8], mut far: bool, mut bytes: bool) -> Option<u64> {
+    // 1xM is an old way to write 1M.
+    let text = std.bytes.Bytes.new()
+    for k in 0..given.len() { if !(given[k] == 'x' && k > 0 && k + 1 < given.len() && given[k + 1] == 'M') { text.push_byte(given[k]) } }
+    let v: u64 = 1
+    let at: u64 = 0
+    loop {
+        // The x of 0x10 multiplies as well.
+        let end = std.bytes.find_byte(text, at, text.len(), 'x')
+        let part = text.view_range(at, end)
+        // Without a digit it is no number, though a unit alone would count once elsewhere.
+        let digit = false
+        for b in part { if b >= '0' && b <= '9' { digit = true } }
+        if !digit { return .None }
+        let a = amount_of(part, "bcEGkKMPQRTwYZ")
+        // A B anywhere makes it count bytes, also that of kB; behind a number, or behind a unit that isn't one of thousands, it may stand alone.
+        if std.bytes.find_byte(part, 0, part.len(), 'B') < part.len() { bytes = true }
+        if !a.good && part.len() > 1 && part[part.len() - 1] == 'B' {
+            let last = part[part.len() - 2]
+            if last >= '0' && last <= '9' || last == 'b' || last == 'c' || last == 'w' { a = amount_of(part[..part.len() - 1], "bcw") }
+        }
+        if !a.good || a.minus { return .None }
+        if a.far || a.n > 0 && v > std.i64.MAX.to_u64() / a.n { far = true }
+        v = v.wrapping_mul(a.n)
+        if end == text.len() { return .Some(v) }
+        at = end + 1
+        continue()
+    }
+}
+
+/// The names of a list, as bits. `None` after a complaint.
+priv fn dd_list(mut c: Ctx, text: [u8], flags: bool, what: str) -> Option<u64> needs { Sys, std.os.Libc } {
+    let all: u64 = 0
+    let at: u64 = 0
+    while at <= text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), ',')
+        let one = text[at..end]
+        let found: u64 = 0
+        if one.len() > 0 { if flags { for x in DD_FLAGS { if std.bytes.eq(x.0, one) { found = x.1 } } } else { for x in DD_CONV { if std.bytes.eq(x.0, one) { found = x.1.to_u64() } } } }
+        if found == 0 { let m = own(what); m.push_bytes(said(one)); let _ = usage(mut c, m, 1); return .None }
+        all |= found
+        at = end + 1
+    }
+    .Some(all)
+}
+
+pub fn dd(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let none: [Long; 0] = []
+    let .Some(p) = demand(mut c, 1, b"", none, DD_HELP, 1) else { return true }
+    let s = Dd { from: own(b"standard input"), to: own(b"standard output") }
+    let input: Option<std.bytes.Bytes> = .None
+    let output: Option<std.bytes.Bytes> = .None
+    let count = std.u64.MAX
+    let skip: u64 = 0
+    let seek_: u64 = 0
+    let count_bytes = false
+    let skip_bytes = false
+    let seek_bytes = false
+    for w in p.rest {
+        let eq = std.bytes.find_byte(w, 0, w.len(), '=')
+        if eq == w.len() { return usage(mut c, named("unrecognized operand ", w), 1) }
+        let key = w.view_range(0, eq).to_vec()
+        let v = own(w.view_range(eq + 1, w.len()))
+        if std.bytes.eq(key, b"if") { input = .Some(move v); continue }
+        if std.bytes.eq(key, b"of") { output = .Some(move v); continue }
+        if std.bytes.eq(key, b"conv") { let .Some(x) = dd_list(mut c, v, false, "invalid conversion: ") else { return true }; s.conv |= x.to_u32(); continue }
+        if std.bytes.eq(key, b"iflag") { let .Some(x) = dd_list(mut c, v, true, "invalid input flag: ") else { return true }; s.iflag |= x; continue }
+        if std.bytes.eq(key, b"oflag") {
+            let .Some(x) = dd_list(mut c, v, true, "invalid output flag: ") else { return true }
+            s.oflag |= x
+            continue
+        }
+        if std.bytes.eq(key, b"status") {
+            if std.bytes.eq(v, b"none") { s.status = 2 } else if std.bytes.eq(v, b"noxfer") { s.status = 1 } else if std.bytes.eq(v, b"progress") { s.status = 3 } else { let m = own(b"invalid status level: "); m.push_bytes(said(v)); return usage(mut c, m, 1) }
+            continue
+        }
+        let far = false
+        let bytes = false
+        let n = dd_number(v, mut far, mut bytes)
+        let known = false
+        for k in ["bs", "ibs", "obs", "cbs", "count", "skip", "iseek", "seek", "oseek"] { if std.bytes.eq(key, k) { known = true } }
+        if !known { return usage(mut c, named("unrecognized operand ", w), 1) }
+        let size = std.bytes.eq(key, b"bs") || std.bytes.eq(key, b"ibs") || std.bytes.eq(key, b"obs") || std.bytes.eq(key, b"cbs")
+        // Read as hexadecimal it would be something else.
+        let zero: u64 = 0
+        while zero < v.len() && std.bytes.is_space(v.byte(zero)) { zero += 1 }
+        if v.len() > zero + 1 && v.byte(zero) == '0' && v.byte(zero + 1) == 'x' && n.is_some() {
+            let m = own(b"warning: ")
+            m.push_bytes(quoted(b"0x", true))
+            m.push_str(" is a zero multiplier; use ")
+            m.push_bytes(quoted(b"00x", true))
+            m.push_str(" if that is intended")
+            c.warn(m)
+        }
+        if n is .None || far || size && ((n ?? 0) == 0 || (n ?? 0) > 1 << 62) {
+            c.complain(named("invalid number: ", v), if n.is_some() && (far || (n ?? 0) > 1 << 62) { 75 } else { 0 })
+            return true
+        }
+        let x = n ?? 0
+        if std.bytes.eq(key, b"bs") { s.bs = x } else if std.bytes.eq(key, b"ibs") { s.ibs = x } else if std.bytes.eq(key, b"obs") { s.obs = x } else if std.bytes.eq(key, b"cbs") { s.cbs = x }
+        else if std.bytes.eq(key, b"count") { count = x; count_bytes = bytes }
+        else if std.bytes.eq(key, b"skip") || std.bytes.eq(key, b"iseek") { skip = x; skip_bytes = bytes }
+        else { seek_ = x; seek_bytes = bytes }
+    }
+    if s.oflag & DD_FULL != 0 { return usage(mut c, ending(own(b"invalid output flag: "), std.bytes.to_str(said("fullblock")) ?? ""), 1) }
+    if count_bytes { s.iflag |= DD_COUNT }
+    if skip_bytes { s.iflag |= DD_SKIP }
+    if seek_bytes { s.oflag |= DD_SEEK }
+    let conv = s.conv
+    let alphabets = conv & 7
+    if alphabets != 0 && alphabets & (alphabets - 1) != 0 { c.complain("cannot combine any two of {ascii,ebcdic,ibm}", 0); return true }
+    // Without a size for lines they stay as they are.
+    if s.cbs == 0 { s.conv = s.conv & ~0x60 }
+    if s.conv & 0x60 == 0x60 { c.complain("cannot combine block and unblock", 0); return true }
+    if conv & 0x180 == 0x180 { c.complain("cannot combine lcase and ucase", 0); return true }
+    if conv & 0xc000 == 0xc000 { c.complain("cannot combine excl and nocreat", 0); return true }
+    if s.iflag & 0x4000 != 0 && s.iflag & DD_NOCACHE != 0 || s.oflag & 0x4000 != 0 && s.oflag & DD_NOCACHE != 0 { c.complain("cannot combine direct and nocache", 0); return true }
+    if s.bs > 0 { s.ibs = s.bs; s.obs = s.bs } else { if s.ibs == 0 { s.ibs = 512 }; if s.obs == 0 { s.obs = 512 }; s.bs = 0 }
+    if s.conv & 0x187 != 0 {
+        for k in 0..256 {
+            let b = k.to_u8()
+            if conv & 1 != 0 { b = DD_ASCII[k] }
+            if conv & 0x80 != 0 && b >= 'A' && b <= 'Z' { b += 32 }
+            if conv & 0x100 != 0 { b = join_capital(b) }
+            if conv & 2 != 0 { b = DD_EBCDIC[b.to_u64()] }
+            if conv & 4 != 0 { b = DD_IBM[b.to_u64()] }
+            s.map.push(b)
+        }
+    }
+    if input is .Some(name) {
+        let fd: i32 = try { Sys.sys_openat(HERE, cpath(name), O_RDONLY | (s.iflag & 0xffff_ffff).to_i32(), 0)? } catch { std.os.Errno { code } => -code }
+        if fd < 0 { c.complain(named("failed to open ", name), -fd); return true }
+        let _ = try { Sys.sys_dup2(fd, 0)? } catch { std.os.Errno { code } => code }
+        if fd != 0 { let _ = Sys.sys_close(fd) }
+        c.shut = c.shut & ~1
+        s.from = name.clone()
+    } else if s.iflag & 0xffff_ffff != 0 { if !dd_flags(mut c, 0, s.iflag, s.from) { return true } }
+    let unit = if s.oflag & DD_SEEK != 0 { 1 } else { s.obs }
+    let begin = seek_ * unit
+    if output is .Some(name) {
+        let how = (s.oflag & 0xffff_ffff).to_i32() | (if s.conv & 0x8000 != 0 { 0 } else { O_CREAT }) | (if s.conv & 0x4000 != 0 { O_EXCL } else { 0 }) | (if seek_ > 0 || s.conv & 0x2000 != 0 { 0 } else { O_TRUNC })
+        // Where some of what is there stays, it may be needed to be read as well.
+        let fd: i32 = -1
+        if seek_ > 0 { fd = try { Sys.sys_openat(HERE, cpath(name), O_RDWR | how, 0x1b6)? } catch { std.os.Errno { .. } => -1 } }
+        if fd < 0 { fd = try { Sys.sys_openat(HERE, cpath(name), O_WRONLY | how, 0x1b6)? } catch { std.os.Errno { code } => -code } }
+        if fd < 0 { c.complain(named("failed to open ", name), -fd); return true }
+        if seek_ > 0 && s.conv & 0x2000 == 0 {
+            let code: i32 = try { let _ = Sys.sys_ftruncate(fd, begin.to_i64())?; 0 } catch { std.os.Errno { code } => code }
+            if code != 0 && file_info(fd) is .Some(i) && (i.regular() || i.mode & 0xf000 == 0x4000) {
+                let m = own(b"failed to truncate to ")
+                m.push_u64(begin)
+                m.push_str(" bytes in output file ")
+                m.push_bytes(quoted(name, true))
+                c.complain(m, code)
+                return true
+            }
+        }
+        let _ = try { Sys.sys_dup2(fd, 1)? } catch { std.os.Errno { code } => code }
+        if fd != 1 { let _ = Sys.sys_close(fd) }
+        c.shut = c.shut & ~2
+        s.to = name.clone()
+    } else if s.oflag & 0xffff_ffff != 0 { if !dd_flags(mut c, 1, s.oflag, s.to) { return true } }
+    Sys.sys_dd_signals()
+    s.began = time_now()
+    s.told = s.began
+    dd_copy(mut c, mut s, count, skip, begin)
+    dd_settle(mut c, mut s, count)
+    if !(s.early && s.unsynced) { dd_stats(s) }
+    if s.failed { c.status = 1 }
+    Sys.sys_dd_end()
+    true
+}
+
+/// Gives an input or output that was open already the flags it is to have.
+priv fn dd_flags(mut c: Ctx, fd: i32, flags: u64, name: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let had = Sys.sys_fd_flags(fd, 3)
+    if flags & 0x10000 != 0 && !(file_info(fd) is .Some(i) && i.mode & 0xf000 == 0x4000) { c.complain(named("setting flags for ", name), ENOTDIR); return false }
+    let want = had | (flags & 0xffff_ffff & ~0x130100).to_i32()
+    if had >= 0 && want != had && Sys.sys_fd_copy(fd, 4, want) == -1 { c.complain(named("setting flags for ", name), date_errno()); return false }
+    true
+}
+
+/// `3.1 MB`: rounded, with one place behind the point below ten.
+priv fn dd_scaled(mut b: std.bytes.Bytes, n: u64, base: u64) {
+    let power: u64 = 0
+    let whole = n
+    let unit: u64 = 1
+    while whole >= base { whole /= base; if power < 6 { unit *= base }; power += 1 }
+    let letters = if base == 1000 { " kMGTPE" } else { " KMGTPE" }
+    let wide = n % unit
+    if power == 0 { b.push_u64(n); b.push_str(" B"); return }
+    let tenths = whole * 10 + wide / (unit / 10)
+    let rest = n - (whole * unit + (tenths - whole * 10) * (unit / 10))
+    if whole < 10 {
+        if rest * 2 > unit / 10 || rest * 2 == unit / 10 && tenths % 2 == 1 { tenths += 1 }
+        if tenths < 100 { b.push_u64(tenths / 10); b.push_byte('.'); b.push_u64(tenths % 10); whole = std.u64.MAX } else { whole = 10 }
+    } else if wide * 2 > unit || wide * 2 == unit && whole % 2 == 1 { whole += 1 }
+    if whole != std.u64.MAX { if whole == base { b.push_str("1.0"); power += 1 } else { b.push_u64(whole) } }
+    b.push_byte(' ')
+    b.push_str(letters[power..power + 1])
+    if base == 1024 { b.push_byte('i') }
+    b.push_byte('B')
+}
+
+/// How much was copied, how long it took and how fast that was.
+priv fn dd_transfer(s: Dd) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(s.bytes)
+    b.push_str(if s.bytes == 1 { " byte" } else { " bytes" })
+    if s.bytes >= 1000 {
+        b.push_str(" (")
+        dd_scaled(mut b, s.bytes, 1000)
+        if s.bytes >= 1024 { b.push_str(", "); dd_scaled(mut b, s.bytes, 1024) }
+        b.push_byte(')')
+    }
+    b.push_str(" copied, ")
+    let took = time_now() - s.began
+    let seconds = std.bytes.Bytes.new()
+    seconds.push_u64(took / SECOND)
+    seconds.push_byte('.')
+    let part = std.bytes.Bytes.new()
+    part.push_u64(took % SECOND + SECOND)
+    seconds.push_bytes(part.view_range(1, 10))
+    seconds.push_byte(0)
+    let room = std.bytes.Bytes.zeroed(64)
+    let told: [i64; 8] = [0; 8]
+    let n = Sys.sys_number_show(mut room.slice_mut(0, 64), 64, b"%Lg\0", seconds, mut told)
+    b.push_bytes(room.view_range(0, n.to_u64()))
+    b.push_str(" s, ")
+    if s.bytes == 0 || took == 0 { b.push_str("0.0 kB") } else {
+        // Without more than 64 bits, long runs are counted in larger pieces.
+        let rate = if s.bytes < 1 << 33 { s.bytes * SECOND / took } else { s.bytes / (took / 1000000 + 1) * 1000 }
+        dd_scaled(mut b, rate, 1000)
+    }
+    b.push_str("/s")
+    b
+}
+
+priv fn dd_stats(s: Dd) needs { Sys, std.os.Libc } {
+    if s.status == 2 { return }
+    let b = std.bytes.Bytes.new()
+    if s.line { b.push_byte('\n') }
+    for x in [(s.in_full, s.in_part, " records in\n"), (s.out_full, s.out_part, " records out\n")] { b.push_u64(x.0); b.push_byte('+'); b.push_u64(x.1); b.push_str(x.2) }
+    if s.cut > 0 { b.push_u64(s.cut); b.push_str(if s.cut == 1 { " truncated record\n" } else { " truncated records\n" }) }
+    if s.status != 1 { b.push_bytes(dd_transfer(s)); b.push_byte('\n') }
+    let _ = try write_all(2, b)
+}
+
+/// Looks for signals, and tells how far it is once a second if asked.
+priv fn dd_look(mut c: Ctx, mut s: Dd) needs { Sys, std.os.Libc } {
+    let sig = Sys.sys_dd_signal()
+    if sig != 0 {
+        dd_stats(s)
+        s.line = false
+        if sig != 10 { let _ = Sys.sys_signal(sig, 0); let _ = Sys.sys_raise(sig) }
+    }
+    if s.status == 3 {
+        let now = time_now()
+        if now - s.told >= SECOND {
+            let b = own(b"\r")
+            b.push_bytes(dd_transfer(s))
+            let _ = try write_all(2, b)
+            s.line = true
+            s.told = now
+        }
+    }
+}
+
+/// Reads one block, or as much of one as comes at once. Below 0 is an error.
+priv fn dd_read(mut c: Ctx, mut s: Dd, mut buf: std.bytes.Bytes, want: u64) -> i64 needs { Sys, std.os.Libc } {
+    let got: u64 = 0
+    while got < want {
+        let n: i64 = try { Sys.sys_read(0, mut buf.slice_mut(got, want))? } catch { std.os.Errno { code } => -code.to_i64() }
+        if n == -4 { dd_look(mut c, mut s); continue }
+        if n < 0 { return n }
+        got += n.to_u64()
+        if n == 0 || s.iflag & DD_FULL == 0 { break }
+    }
+    got.to_i64()
+}
+
+/// Leaves out what `skip` says: by moving, or where that can't be, by reading.
+priv fn dd_skip(mut c: Ctx, mut s: Dd, size: u64, mut buf: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    if size == 0 { return true }
+    if seek(0, 0, std.os.SEEK_CUR) is .Some(at) {
+        let info = file_info(0)
+        let end = if info is .Some(i) && i.regular() { i.size } else { std.u64.MAX }
+        let to = at + size
+        if to > end && end > 0 {
+            let _ = seek(0, end.to_i64(), std.os.SEEK_SET)
+            if s.status != 2 { c.warn(ending(quoted(s.from, false), ": cannot skip to specified offset")) }
+            return true
+        }
+        if seek(0, size.to_i64(), std.os.SEEK_CUR) is .Some(_) { return true }
+    }
+    let left = size
+    while left > 0 {
+        let n = dd_read(mut c, mut s, mut buf, if left < s.ibs { left } else { s.ibs })
+        if n < 0 { c.complain(named("error reading ", s.from), (0 - n).to_i32()); s.failed = true; return false }
+        if n == 0 { if s.status != 2 { c.warn(ending(quoted(s.from, false), ": cannot skip to specified offset")) }; return true }
+        left -= n.to_u64()
+    }
+    true
+}
+
+priv fn dd_copy(mut c: Ctx, mut s: Dd, count: u64, skip: u64, begin: u64) needs { Sys, std.os.Libc } {
+    if s.ibs > 1 << 40 || Sys.sys_memory_there(s.ibs) == 0 { c.complain(dd_no_room(s.ibs), 0); s.status = 2; s.failed = true; return }
+    let buf = std.bytes.Bytes.zeroed(s.ibs + 1)
+    let from = if s.iflag & DD_SKIP != 0 { skip } else { skip * s.ibs }
+    if !dd_skip(mut c, mut s, from, mut buf) { return }
+    if begin > 0 {
+        let code: i32 = try { let _ = Sys.sys_lseek(1, begin.to_i64(), std.os.SEEK_CUR)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain(ending(quoted(s.to, true), ": cannot seek"), code); s.failed = true; s.early = true; return }
+    }
+    let blocks: u64 = 0
+    let taken: u64 = 0
+    let odd: Option<u8> = .None
+    // With one size for both, and nothing to put together, blocks go out as they come in.
+    let through = s.bs > 0 && s.conv & 0x5e7 == 0
+    loop {
+        dd_look(mut c, mut s)
+        let want = s.ibs
+        if s.iflag & DD_COUNT != 0 { if taken >= count { break }; if count - taken < want { want = count - taken } } else if blocks >= count { break }
+        let n = dd_read(mut c, mut s, mut buf, want)
+        let size: u64 = if n > 0 { n.to_u64() } else { 0 }
+        if n < 0 {
+            c.complain(named("error reading ", s.from), (0 - n).to_i32())
+            s.failed = true
+            if s.conv & 0x1000 == 0 { break }
+            dd_stats(s)
+            let _ = seek(0, want.to_i64(), std.os.SEEK_CUR)
+            // Without `sync` what can't be read is left out.
+            blocks += 1
+            if s.conv & 0x800 == 0 { continue() }
+        } else if n == 0 { break }
+        blocks += 1
+        taken += size
+        if n >= 0 { if size == s.ibs { s.in_full += 1 } else { s.in_part += 1 } }
+        if size < s.ibs && s.conv & 0x800 != 0 { dd_fill(mut buf, size, s.ibs, if s.conv & 0x60 != 0 { ' ' } else { 0 }); size = s.ibs }
+        if through { if !dd_put(mut c, mut s, buf.view_range(0, size)) { return }; continue() }
+        let d = own(buf.view_range(0, size))
+        if s.map.len() > 0 && s.conv & 1 != 0 { dd_map(mut d, s.map) }
+        if s.conv & 0x400 != 0 { dd_swab(mut d, mut odd) }
+        if s.conv & 0x20 != 0 { if !dd_block(mut c, mut s, d) { return } }
+        else if s.conv & 0x40 != 0 { if !dd_unblock(mut c, mut s, d) { return } }
+        else { if s.map.len() > 0 && s.conv & 1 == 0 { dd_map(mut d, s.map) }; if !dd_give(mut c, mut s, d) { return } }
+        continue()
+    }
+    if odd is .Some(b) { if s.conv & 0x20 != 0 { let _ = dd_block(mut c, mut s, [b]) } else if s.conv & 0x40 != 0 { let _ = dd_unblock(mut c, mut s, [b]) } else { let _ = dd_give(mut c, mut s, [if s.map.len() > 0 && s.conv & 1 == 0 { s.map[b.to_u64()] } else { b }]) } }
+    if s.conv & 0x20 != 0 && s.col > 0 { let rest = std.bytes.Bytes.new(); for _k in s.col..(if s.col < s.cbs { s.cbs } else { s.col }) { rest.push_byte(' ') }; if s.map.len() > 0 && s.conv & 1 == 0 { dd_map(mut rest, s.map) }; if !dd_give(mut c, mut s, rest) { return } }
+    if s.conv & 0x40 != 0 && s.col > 0 { if !dd_give(mut c, mut s, [if s.map.len() > 0 && s.conv & 1 == 0 { s.map[10] } else { '\n' }]) { return } }
+    if s.out.len() > 0 { let rest = std.mem.take(mut s.out); if !dd_put(mut c, mut s, rest) { return } }
+    if s.hole > 0 {
+        // Moving alone doesn't make a file longer.
+        let at = seek(1, 0, std.os.SEEK_CUR) ?? 0
+        let code: i32 = try { let _ = Sys.sys_ftruncate(1, at.to_i64())?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain(named("failed to extend ", s.to), code); s.failed = true }
+    }
+}
+
+/// Waits until the disk has everything, and frees the system's memory of it, if that was asked.
+priv fn dd_settle(mut c: Ctx, mut s: Dd, count: u64) needs { Sys, std.os.Libc } {
+    if s.conv & 0x10000 != 0 {
+        let code: i32 = try { let _ = Sys.sys_close_call(75, 1)?; 0 } catch { std.os.Errno { code } => code }
+        // What has no content of its own may still take the other call.
+        if code == 22 || code == 38 { s.conv |= 0x20000 } else if code != 0 { c.complain(named("fdatasync failed for ", s.to), code); s.failed = true; s.unsynced = true }
+    }
+    if s.conv & 0x20000 != 0 {
+        let code: i32 = try { let _ = Sys.sys_close_call(74, 1)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain(named("fsync failed for ", s.to), code); s.failed = true; s.unsynced = true }
+    }
+    for side in [0i64, 1] {
+        if (if side == 0 { s.iflag } else { s.oflag }) & DD_NOCACHE == 0 { continue }
+        // 221 is posix_fadvise, 4 that nothing of it is needed any more.
+        let code: i32 = try { let _ = Sys.sys_advise(221, side, 0, 0, 4)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 && count == 0 { c.complain(named("failed to discard cache for: ", if side == 0 { s.from } else { s.to }), code); s.failed = true }
+    }
+}
+
+priv fn dd_no_room(size: u64) -> std.bytes.Bytes {
+    let m = own(b"memory exhausted by input buffer of size ")
+    m.push_u64(size)
+    m.push_str(" bytes (")
+    dd_scaled(mut m, size, 1024)
+    m.push_byte(')')
+    m
+}
+
+priv fn dd_fill(mut d: std.bytes.Bytes, from: u64, to: u64, b: u8) { dd_paint(mut d.slice_mut(from, to), b) }
+priv fn dd_paint(mut d: [u8], b: u8) { for k in 0..d.len() { d[k] = b } }
+
+priv fn dd_map(mut d: std.bytes.Bytes, map: Vec<u8>) { let n = d.len(); dd_letters(mut d.slice_mut(0, n), map) }
+priv fn dd_letters(mut d: [u8], map: Vec<u8>) { for k in 0..d.len() { d[k] = map[d[k].to_u64()] } }
+
+/// Changes the places of each two bytes. One that is left over waits for the next block.
+priv fn dd_swab(mut d: std.bytes.Bytes, mut odd: Option<u8>) {
+    let all = std.bytes.Bytes.with_capacity(d.len() + 1)
+    if odd is .Some(b) { all.push_byte(b) }
+    all.push_bytes(d)
+    odd = .None
+    if all.len() % 2 == 1 { odd = .Some(all.byte(all.len() - 1)); all.truncate(all.len() - 1) }
+    d.clear()
+    let k: u64 = 0
+    while k < all.len() { d.push_byte(all.byte(k + 1)); d.push_byte(all.byte(k)); k += 2 }
+}
+
+/// Lines become records of one size, with blanks behind them or cut.
+priv fn dd_block(mut c: Ctx, mut s: Dd, d: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let o = std.bytes.Bytes.new()
+    for b in d {
+        if b == '\n' { while s.col < s.cbs { o.push_byte(' '); s.col += 1 }; s.col = 0; continue }
+        if s.col == s.cbs { s.cut += 1 } else if s.col < s.cbs { o.push_byte(b) }
+        s.col += 1
+    }
+    if s.map.len() > 0 && s.conv & 1 == 0 { dd_map(mut o, s.map) }
+    dd_give(mut c, mut s, o)
+}
+
+/// The other way round: records lose the blanks at their end and get a line end.
+priv fn dd_unblock(mut c: Ctx, mut s: Dd, d: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let o = std.bytes.Bytes.new()
+    for b in d {
+        if s.col >= s.cbs { s.col = 0; s.blanks = 0; o.push_byte('\n') }
+        s.col += 1
+        if b == ' ' { s.blanks += 1; continue }
+        while s.blanks > 0 { o.push_byte(' '); s.blanks -= 1 }
+        o.push_byte(b)
+    }
+    if s.map.len() > 0 && s.conv & 1 == 0 { dd_map(mut o, s.map) }
+    dd_give(mut c, mut s, o)
+}
+
+/// Puts output together into whole blocks.
+priv fn dd_give(mut c: Ctx, mut s: Dd, d: [u8]) -> bool needs { Sys, std.os.Libc } {
+    s.out.push_bytes(d)
+    while s.out.len() >= s.obs {
+        let one = own(s.out.view_range(0, s.obs))
+        s.out.consume(s.obs)
+        if !dd_put(mut c, mut s, one) { return false }
+    }
+    true
+}
+
+priv fn dd_put(mut c: Ctx, mut s: Dd, d: [u8]) -> bool needs { Sys, std.os.Libc } {
+    if s.conv & 0x200 != 0 && d.len() > 0 {
+        let empty = true
+        for b in d { if b != 0 { empty = false; break } }
+        if empty && seek(1, d.len().to_i64(), std.os.SEEK_CUR) is .Some(_) {
+            s.hole = d.len()
+            s.bytes += d.len()
+            if d.len() == s.obs { s.out_full += 1 } else { s.out_part += 1 }
+            return true
+        }
+    }
+    s.hole = 0
+    // The last block may be too short for writing past the system's memory. The disk is waited for then.
+    if s.oflag & 0x4000 != 0 && d.len() < s.obs { let _ = Sys.sys_fd_copy(1, 4, Sys.sys_fd_flags(1, 3) & ~0x4000); s.conv |= 0x20000 }
+    let at: u64 = 0
+    let code: i32 = 0
+    while at < d.len() && code == 0 {
+        let n: i64 = try { Sys.sys_write(1, d[at..])? } catch { std.os.Errno { code: e } => { if e == 4 { dd_look(mut c, mut s) } else { code = e }; 0 } }
+        if n == 0 && code == 0 && date_errno() != 4 { code = 28 }
+        at += n.to_u64()
+    }
+    s.bytes += at
+    if at == s.obs { s.out_full += 1 } else if at > 0 { s.out_part += 1 }
+    if code == 0 { return true }
+    c.complain(named("writing to ", s.to), code)
+    s.failed = true
+    false
+}
+
+// The letters of three alphabets, as the original's answers to every byte have them.
+priv const DD_ASCII: [u8; 256] = [
+    0x00, 0x01, 0x02, 0x03, 0x9c, 0x09, 0x86, 0x7f, 0x97, 0x8d, 0x8e, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x9d, 0x85, 0x08, 0x87, 0x18, 0x19, 0x92, 0x8f, 0x1c, 0x1d, 0x1e, 0x1f,
+    0x80, 0x81, 0x82, 0x83, 0x84, 0x0a, 0x17, 0x1b, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x05, 0x06, 0x07, 0x90, 0x91, 0x16, 0x93, 0x94, 0x95, 0x96, 0x04, 0x98, 0x99, 0x9a, 0x9b, 0x14, 0x15, 0x9e, 0x1a,
+    0x20, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xd5, 0x2e, 0x3c, 0x28, 0x2b, 0x7c, 0x26, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0x21, 0x24, 0x2a, 0x29, 0x3b, 0x7e,
+    0x2d, 0x2f, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xcb, 0x2c, 0x25, 0x5f, 0x3e, 0x3f, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xc1, 0xc2, 0x60, 0x3a, 0x23, 0x40, 0x27, 0x3d, 0x22,
+    0xc3, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x5e, 0xcc, 0xcd, 0xce, 0xcf, 0xd0,
+    0xd1, 0xe5, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0xd2, 0xd3, 0xd4, 0x5b, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0x5d, 0xe6, 0xe7,
+    0x7b, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0x7d, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0xee, 0xef, 0xf0, 0xf1, 0xf2, 0xf3,
+    0x5c, 0x9f, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
+]
+priv const DD_EBCDIC: [u8; 256] = [
+    0x00, 0x01, 0x02, 0x03, 0x37, 0x2d, 0x2e, 0x2f, 0x16, 0x05, 0x25, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x3c, 0x3d, 0x32, 0x26, 0x18, 0x19, 0x3f, 0x27, 0x1c, 0x1d, 0x1e, 0x1f,
+    0x40, 0x5a, 0x7f, 0x7b, 0x5b, 0x6c, 0x50, 0x7d, 0x4d, 0x5d, 0x5c, 0x4e, 0x6b, 0x60, 0x4b, 0x61, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0x7a, 0x5e, 0x4c, 0x7e, 0x6e, 0x6f,
+    0x7c, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xad, 0xe0, 0xbd, 0x9a, 0x6d,
+    0x79, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xc0, 0x4f, 0xd0, 0x5f, 0x07,
+    0x20, 0x21, 0x22, 0x23, 0x24, 0x15, 0x06, 0x17, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x09, 0x0a, 0x1b, 0x30, 0x31, 0x1a, 0x33, 0x34, 0x35, 0x36, 0x08, 0x38, 0x39, 0x3a, 0x3b, 0x04, 0x14, 0x3e, 0xe1,
+    0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75,
+    0x76, 0x77, 0x78, 0x80, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x6a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa0, 0xaa, 0xab, 0xac, 0x4a, 0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+    0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xa1, 0xbe, 0xbf, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
+]
+priv const DD_IBM: [u8; 256] = [
+    0x00, 0x01, 0x02, 0x03, 0x37, 0x2d, 0x2e, 0x2f, 0x16, 0x05, 0x25, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x3c, 0x3d, 0x32, 0x26, 0x18, 0x19, 0x3f, 0x27, 0x1c, 0x1d, 0x1e, 0x1f,
+    0x40, 0x5a, 0x7f, 0x7b, 0x5b, 0x6c, 0x50, 0x7d, 0x4d, 0x5d, 0x5c, 0x4e, 0x6b, 0x60, 0x4b, 0x61, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0x7a, 0x5e, 0x4c, 0x7e, 0x6e, 0x6f,
+    0x7c, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xad, 0xe0, 0xbd, 0x5f, 0x6d,
+    0x79, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xc0, 0x4f, 0xd0, 0xa1, 0x07,
+    0x20, 0x21, 0x22, 0x23, 0x24, 0x15, 0x06, 0x17, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x09, 0x0a, 0x1b, 0x30, 0x31, 0x1a, 0x33, 0x34, 0x35, 0x36, 0x08, 0x38, 0x39, 0x3a, 0x3b, 0x04, 0x14, 0x3e, 0xe1,
+    0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75,
+    0x76, 0x77, 0x78, 0x80, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa0, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+    0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
+]

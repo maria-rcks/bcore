@@ -1,0 +1,16 @@
+/* Signals that `dd` answers between two blocks: USR1 asks how far it is, INT ends it with a word about that. */
+typedef unsigned long word;
+long syscall(long, ...);
+static volatile int dd_came;
+struct dd_action { void (*call)(int); word flags; void (*back)(void); word mask; };
+__asm__(".text\n.type dd_return,@function\ndd_return: mov $15, %eax\n syscall\n");
+void dd_return(void);
+static void dd_note(int sig) { if (dd_came != 2) dd_came = sig; }
+void dd_signals(void) {
+    /* Without SA_RESTART, so that a read which waits comes back. */
+    struct dd_action act = { dd_note, 0x04000000, dd_return, 0 }, had;
+    syscall(13, 10, &act, 0L, 8L);
+    if (!syscall(13, 2, 0L, &had, 8L) && had.call != (void (*)(int))1) syscall(13, 2, &act, 0L, 8L);
+}
+int dd_signal(void) { const int sig = dd_came; dd_came = 0; return sig; }
+void dd_end(void) { struct dd_action act = { 0, 0, 0, 0 }; syscall(13, 2, &act, 0L, 8L); }

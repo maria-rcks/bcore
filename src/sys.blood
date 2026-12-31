@@ -176,6 +176,12 @@ pub shareable extern service Sys {
     fn sys_pass_small(fd: i32) -> i64 = "pass_small";
     fn sys_ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate";
     fn sys_getenv(@ptr name: [u8]) -> u64 = "getenv";
+    @target(os: "linux") fn sys_advise(nr: i64, ...fd: i64, from: u64, size: u64, what: i64) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os: "linux") fn sys_termios(fd: i32, op: u64, ...@ptr mut t: [u32]) -> i32 fails { std.os.Errno } = "ioctl";
+    /// Ours, in `signals.c`: which signal came since the last call, for `dd`.
+    @target(os: "linux") fn sys_dd_signals() = "dd_signals";
+    @target(os: "linux") fn sys_dd_signal() -> i32 = "dd_signal";
+    @target(os: "linux") fn sys_dd_end() = "dd_end";
     /// Ours, in `scale.c`: a number for `numfmt`.
     @target(os: "linux") fn sys_scale_number(@ptr mut how: [i64], @ptr text: [u8], @ptr mut out: [u8], room: u64) -> i64 = "scale_number";
     /// Ours, in `factor.c`: the primes of a number of 128 bits, in two words each.

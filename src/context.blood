@@ -1,0 +1,171 @@
+/// `chcon` and `runcon`: the names SELinux has for files and programs. A name is USER:ROLE:TYPE and perhaps :RANGE.
+namespace bcore
+
+priv const CHCON_HELP: str = "Usage: chcon [OPTION]... CONTEXT FILE...\n       chcon [OPTION]... [-u USER] [-r ROLE] [-l RANGE] [-t TYPE] FILE...\n       chcon [OPTION]... --reference=FILE FILE...\nChange the SELinux context of each FILE, whole or in parts.\n\n  -u, --user=USER; -r, --role=ROLE; -t, --type=TYPE; -l, --range=RANGE\n  -R, --recursive  folders and all in them; -v, --verbose  tell of every file\n  -h, --no-dereference  change links instead of what they lead to; --dereference  not so (default)\n  -H, -L, -P  with -R, walk through links on the command line, all, or none\n      --preserve-root, --no-preserve-root\n"
+priv const RUNCON_HELP: str = "Usage: runcon CONTEXT COMMAND [WORD]...\n       runcon [-c] [-u USER] [-r ROLE] [-t TYPE] [-l RANGE] COMMAND [WORD]...\nRun COMMAND in another SELinux context, or print the one at hand.\nThe status is that of COMMAND, 125 if runcon fails, 126 or 127 if COMMAND can't be started.\n\n  -c, --compute  begin with what the system would give COMMAND\n  -u, --user=USER; -r, --role=ROLE; -t, --type=TYPE; -l, --range=RANGE\n"
+priv const CONTEXT_NAME: str = "security.selinux\0"
+
+/// Puts the parts that are said into a context. `None` if it isn't one.
+priv fn context_with(old: [u8], parts: [Option<std.bytes.Bytes>; 4]) -> Option<std.bytes.Bytes> {
+    let all: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    while at <= old.len() {
+        // Only the range may have more colons.
+        let end = if all.len() == 3 { old.len() } else { std.bytes.find_byte(old, at, old.len(), ':') }
+        all.push(own(old[at..end]))
+        at = end + 1
+    }
+    if all.len() < 3 { return .None }
+    let out = std.bytes.Bytes.new()
+    for k in 0..4 {
+        if parts[k] is .Some(p) { if k > 0 { out.push_byte(':') }; out.push_bytes(p) } else if k < all.len() { if k > 0 { out.push_byte(':') }; out.push_bytes(all[k]) }
+    }
+    .Some(move out)
+}
+
+priv struct Chcon { rights: RightsJob, whole: Option<std.bytes.Bytes> = .None, parts: [Option<std.bytes.Bytes>; 4] = [.None, .None, .None, .None], loud: bool = false }
+
+pub fn chcon(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "recursive", takes: .Nothing, id: 'R' }, Long { name: "dereference", takes: .Nothing, id: 1 }, Long { name: "no-dereference", takes: .Nothing, id: 'h' }, Long { name: "no-preserve-root", takes: .Nothing, id: 2 },
+        Long { name: "preserve-root", takes: .Nothing, id: 3 }, Long { name: "reference", takes: .Value, id: 4 }, Long { name: "user", takes: .Value, id: 'u' }, Long { name: "role", takes: .Value, id: 'r' },
+        Long { name: "type", takes: .Value, id: 't' }, Long { name: "range", takes: .Value, id: 'l' }, Long { name: "verbose", takes: .Nothing, id: 'v' },
+    ]
+    let .Some(p) = demand(mut c, 1, b"HLPRhvu:r:t:l:", longs, CHCON_HELP, 1) else { return true }
+    let j = Chcon { rights: RightsJob { own: true, walk: 'P', user: std.bytes.Bytes.new(), group: std.bytes.Bytes.new(), batch: std.bytes.Bytes.new() } }
+    let follow: Option<bool> = .None
+    let model: Option<std.bytes.Bytes> = .None
+    let some = false
+    for h in p.hits {
+        match h.id {
+            'H' | 'L' | 'P' => j.rights.walk = h.id
+            'R' => j.rights.deep = true
+            'h' => follow = .Some(false)
+            1 => follow = .Some(true)
+            2 => j.rights.keep_root = false
+            3 => j.rights.keep_root = true
+            4 => { model = h.value.clone() }
+            'v' => j.loud = true
+            _ => { some = true; j.parts[match h.id { 'u' => 0, 'r' => 1, 't' => 2, _ => 3 }] = h.value.clone() }
+        }
+    }
+    if j.rights.deep && j.rights.walk == 'P' {
+        if follow is .Some(true) { c.complain("-R --dereference requires either -H or -L", 0); return true }
+        follow = .Some(false)
+    }
+    let from: u64 = if model.is_some() || some { 0 } else { 1 }
+    if p.rest.len() <= from {
+        if p.rest.len() == 0 { return usage(mut c, "missing operand", 1) }
+        nodes_missing(mut c, p.rest[p.rest.len() - 1], "")
+        return true
+    }
+    if model is .Some(name) {
+        if some { return usage(mut c, "conflicting security context specifiers given", 1) }
+        let had = std.bytes.Bytes.new()
+        let code = context_get(HERE, name, true, mut had)
+        if code != 0 { c.complain(named("failed to get security context of ", name), code); return true }
+        j.whole = .Some(move had)
+    } else if !some {
+        j.whole = .Some(p.rest[0].clone())
+        if id_security() && context_with(p.rest[0], [.None, .None, .None, .None]) is .None { c.complain(named_text("invalid context: ", p.rest[0]), 22); return true }
+    }
+    j.rights.follow = follow ?? true
+    for i in from..p.rest.len() { let path = files_slashed(p.rest[i]); chcon_item(mut c, mut j, HERE, cpath(path), mut path, true) }
+    true
+}
+
+priv fn context_get(dir: i32, name: [u8], follow: bool, mut out: std.bytes.Bytes) -> i32 needs { Sys, std.os.Libc } {
+    let path = if dir == HERE { own(name) } else { let b = cp_proc(dir, cpath(name)); if b.len() > 0 && b.byte(b.len() - 1) == 0 { b.truncate(b.len() - 1) }; b }
+    out = std.bytes.Bytes.zeroed(4096)
+    // 191 is getxattr, 192 the one that doesn't follow links.
+    let n: i64 = try { Sys.sys_xattr_get_at(if follow { 191 } else { 192 }, cpath(path), CONTEXT_NAME, mut out.slice_mut(0, 4096), 4096)? } catch { std.os.Errno { code } => { return code } }
+    out.truncate(n.to_u64())
+    while out.len() > 0 && out.byte(out.len() - 1) == 0 { out.truncate(out.len() - 1) }
+    0
+}
+
+priv fn chcon_item(mut c: Ctx, mut j: Chcon, dir: i32, name: [u8], mut path: std.bytes.Bytes, top: bool) needs { Sys, std.os.Libc } {
+    let here = cp_look(dir, name, NO_FOLLOW)
+    let into = here.link() && j.rights.deep && (j.rights.walk == 'L' || top && j.rights.walk == 'H')
+    let follow = here.link() && (into || j.rights.follow)
+    let a = if follow { cp_look(dir, name, 0) } else { here }
+    if a.code != 0 { c.complain(named(if here.code == 0 { "cannot dereference " } else { "cannot access " }, path), a.code); return }
+    if j.rights.deep && a.folder() && (into || !here.link()) {
+        if j.rights.keep_root && cp_look(HERE, b"/\0", 0).id == a.id {
+            c.complain(ending(named("it is dangerous to operate recursively on ", path), if std.bytes.eq(path, b"/") { "" } else { " (same as '/')" }), 0)
+            c.complain("use --no-preserve-root to override this failsafe", 0)
+            return
+        }
+        let round = false
+        for id in j.rights.above { if id == a.id { round = true } }
+        let fd: i32 = if round { -ELOOP } else { try { Sys.sys_openat(dir, name, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC | (if into { 0 } else { O_NOFOLLOW }), 0)? } catch { std.os.Errno { code } => -code } }
+        if fd < 0 && !round { c.complain(named("cannot read directory ", path), -fd); return }
+        if fd >= 0 {
+            let names = files_names(fd, mut j.rights.batch)
+            let cut = path.len()
+            j.rights.above.push(a.id)
+            if files_deep(j.rights.above.len()) {
+                for n in names.all {
+                    files_join(mut path, names.text.view_range(n.at, n.end - 1))
+                    chcon_item(mut c, mut j, fd, names.text.view_range(n.at, n.end), mut path, false)
+                    path.truncate(cut)
+                }
+            } else { c.complain(named("cannot read directory ", path), ENAMETOOLONG) }
+            j.rights.above.truncate(j.rights.above.len() - 1)
+            let _ = Sys.sys_close(fd)
+        }
+    }
+    if j.loud { c.out.push_bytes(named("changing security context of ", path)); c.out.push_byte('\n'); c.room() }
+    let new = std.bytes.Bytes.new()
+    if j.whole is .Some(w) { new = w.clone() } else {
+        let had = std.bytes.Bytes.new()
+        let code = context_get(dir, name[..name.len() - 1], follow, mut had)
+        if code == 61 || code == 95 { c.complain(named("can't apply partial context to unlabeled file ", path), 0); return }
+        if code != 0 { c.complain(named("failed to get security context of ", path), code); return }
+        let .Some(made) = context_with(had, j.parts) else { c.complain(named_text("failed to create security context: ", had), 22); return }
+        new = move made
+    }
+    let at = if dir == HERE { own(name) } else { cp_proc(dir, name) }
+    let value = cpath(new)
+    let code: i32 = try { let _ = Sys.sys_xattr_set_at(if follow { 188 } else { 189 }, at, CONTEXT_NAME, value, value.len(), 0)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 { let m = named("failed to change context of ", path); m.push_str(" to "); m.push_bytes(said(new)); c.complain(m, code) }
+}
+
+pub fn runcon(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    c.werr_status = 125
+    let longs = [Long { name: "role", takes: .Value, id: 'r' }, Long { name: "type", takes: .Value, id: 't' }, Long { name: "user", takes: .Value, id: 'u' }, Long { name: "range", takes: .Value, id: 'l' }, Long { name: "compute", takes: .Nothing, id: 'c' }]
+    let .Some(p) = demand(mut c, 1, b"+r:t:u:l:c", longs, RUNCON_HELP, 125) else { return true }
+    let parts: [Option<std.bytes.Bytes>; 4] = [.None, .None, .None, .None]
+    let some = false
+    let compute = false
+    for h in p.hits { if h.id == 'c' { compute = true } else { some = true; let k: u64 = match h.id { 'u' => 0, 'r' => 1, 't' => 2, _ => 3 }; if parts[k].is_some() { c.complain(["multiple users", "multiple roles", "multiple types", "multiple levelranges"][k], 0); c.status = 125; return true }; parts[k] = h.value.clone() } }
+    let now = std.bytes.Bytes.new()
+    let fd = files_open(HERE, "/proc/self/attr/current", O_RDONLY, 0)
+    let code: i32 = if fd < 0 { -fd } else { try { let _ = fill(mut now, fd, 4096)?; 0 } catch { std.os.Errno { code } => code } }
+    if fd >= 0 { let _ = Sys.sys_close(fd) }
+    while now.len() > 0 && (now.byte(now.len() - 1) == 0 || now.byte(now.len() - 1) == '\n') { now.truncate(now.len() - 1) }
+    let there = id_security()
+    if p.rest.len() == 0 && !some && !compute {
+        if code != 0 || !there { c.complain("failed to get current context", if code != 0 { code } else { 22 }); c.status = 125; return true }
+        c.put(now)
+        c.out.push_byte('\n')
+        return true
+    }
+    if p.rest.len() == 0 { return usage(mut c, "you must specify -c, -t, -u, -l, -r, or context", 125) }
+    let from: u64 = if some || compute { 0 } else { 1 }
+    if p.rest.len() <= from { return usage(mut c, "no command specified", 125) }
+    if !there { c.complain("runcon may be used only on a SELinux kernel", 0); c.status = 125; return true }
+    if compute { c.complain("failed to compute a new context", 95); c.status = 125; return true }
+    let want: Option<std.bytes.Bytes> = if from == 1 { .Some(p.rest[0].clone()) } else { context_with(now, parts) }
+    let .Some(new) = want else { c.complain(named_text("failed to create security context: ", now), 22); c.status = 125; return true }
+    let out = files_open(HERE, "/proc/self/attr/exec", O_WRONLY, 0)
+    let failed: i32 = if out < 0 { -out } else { try { write_all(out, cpath(new))?; 0 } catch { std.os.Errno { code } => code } }
+    if out >= 0 { let _ = Sys.sys_close(out) }
+    if failed != 0 { c.complain(named_text("invalid context: ", new), failed); c.status = 125; return true }
+    let words: Vec<std.bytes.Bytes> = []
+    for k in from..p.rest.len() { words.push(p.rest[k].clone()) }
+    let name = words[0].clone()
+    let why = launch_become(name, words, 0, .None, env_get("PATH\0"))
+    launch_failed(mut c, "", quoted(name, true), why)
+    true
+}

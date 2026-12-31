@@ -1,0 +1,131 @@
+/// `dircolors`: which colors `ls` is to use, as a command for the shell.
+namespace bcore
+
+priv const DIRCOLORS_HELP: str = "Usage: dircolors [OPTION]... [FILE]\nPrint a command that sets LS_COLORS, from FILE or from what is built in.\n\n  -b, --sh, --bourne-shell; -c, --csh, --c-shell  for which shell, instead of the one in $$SHELL\n  -p, --print-database  what is built in; --print-ls-colors  every entry in its color\n"
+
+priv const DIRCOLORS_NOTE: str = "# What bcore's dircolors has built in. A FILE for it looks the same: one entry in a line.\n# TERM and COLORTERM say for which terminals the entries count. The colors are those of ECMA-48:\n# 01 bold, 04 underlined, 05 blinking, 07 reversed, 30 to 37 for the letters, 40 to 47 behind them, 90 and up brighter.\n"
+
+/// The terminals and kinds of files that Debian's program names, and their colors.
+priv const DIRCOLORS_ALL: str = "COLORTERM ?*\nTERM Eterm\nTERM ansi\nTERM *color*\nTERM con[0-9]*x[0-9]*\nTERM cons25\nTERM console\nTERM cygwin\nTERM *direct*\nTERM dtterm\nTERM gnome\nTERM hurd\nTERM jfbterm\nTERM konsole\nTERM kterm\nTERM linux\nTERM linux-c\nTERM mlterm\nTERM putty\nTERM rxvt*\nTERM screen*\nTERM st\nTERM terminator\nTERM tmux*\nTERM vt100\nTERM vt220\nTERM xterm*\nRESET 0\nDIR 01;34\nLINK 01;36\nMULTIHARDLINK 00\nFIFO 40;33\nSOCK 01;35\nDOOR 01;35\nBLK 40;33;01\nCHR 40;33;01\nORPHAN 40;31;01\nMISSING 00\nSETUID 37;41\nSETGID 30;43\nCAPABILITY 00\nSTICKY_OTHER_WRITABLE 30;42\nOTHER_WRITABLE 34;42\nSTICKY 37;44\nEXEC 01;32\n.7z 01;31\n.ace 01;31\n.alz 01;31\n.apk 01;31\n.arc 01;31\n.arj 01;31\n.bz 01;31\n.bz2 01;31\n.cab 01;31\n.cpio 01;31\n.crate 01;31\n.deb 01;31\n.drpm 01;31\n.dwm 01;31\n.dz 01;31\n.ear 01;31\n.egg 01;31\n.esd 01;31\n.gz 01;31\n.jar 01;31\n.lha 01;31\n.lrz 01;31\n.lz 01;31\n.lz4 01;31\n.lzh 01;31\n.lzma 01;31\n.lzo 01;31\n.pyz 01;31\n.rar 01;31\n.rpm 01;31\n.rz 01;31\n.sar 01;31\n.swm 01;31\n.t7z 01;31\n.tar 01;31\n.taz 01;31\n.tbz 01;31\n.tbz2 01;31\n.tgz 01;31\n.tlz 01;31\n.txz 01;31\n.tz 01;31\n.tzo 01;31\n.tzst 01;31\n.udeb 01;31\n.war 01;31\n.whl 01;31\n.wim 01;31\n.xz 01;31\n.z 01;31\n.zip 01;31\n.zoo 01;31\n.zst 01;31\n.avif 01;35\n.jpg 01;35\n.jpeg 01;35\n.jxl 01;35\n.mjpg 01;35\n.mjpeg 01;35\n.gif 01;35\n.bmp 01;35\n.pbm 01;35\n.pgm 01;35\n.ppm 01;35\n.tga 01;35\n.xbm 01;35\n.xpm 01;35\n.tif 01;35\n.tiff 01;35\n.png 01;35\n.svg 01;35\n.svgz 01;35\n.mng 01;35\n.pcx 01;35\n.mov 01;35\n.mpg 01;35\n.mpeg 01;35\n.m2v 01;35\n.mkv 01;35\n.webm 01;35\n.webp 01;35\n.ogm 01;35\n.mp4 01;35\n.m4v 01;35\n.mp4v 01;35\n.vob 01;35\n.qt 01;35\n.nuv 01;35\n.wmv 01;35\n.asf 01;35\n.rm 01;35\n.rmvb 01;35\n.flc 01;35\n.avi 01;35\n.fli 01;35\n.flv 01;35\n.gl 01;35\n.dl 01;35\n.xcf 01;35\n.xwd 01;35\n.yuv 01;35\n.cgm 01;35\n.emf 01;35\n.ogv 01;35\n.ogx 01;35\n.aac 00;36\n.au 00;36\n.flac 00;36\n.m4a 00;36\n.mid 00;36\n.midi 00;36\n.mka 00;36\n.mp3 00;36\n.mpc 00;36\n.ogg 00;36\n.ra 00;36\n.wav 00;36\n.oga 00;36\n.opus 00;36\n.spx 00;36\n.xspf 00;36\n*~ 00;90\n*# 00;90\n.bak 00;90\n.crdownload 00;90\n.dpkg-dist 00;90\n.dpkg-new 00;90\n.dpkg-old 00;90\n.dpkg-tmp 00;90\n.old 00;90\n.orig 00;90\n.part 00;90\n.rej 00;90\n.rpmnew 00;90\n.rpmorig 00;90\n.rpmsave 00;90\n.swp 00;90\n.tmp 00;90\n.ucf-dist 00;90\n.ucf-new 00;90\n.ucf-old 00;90\n"
+
+priv const DIRCOLORS_KEYS: [(str, str); 40] = [
+    ("NORMAL", "no"), ("NORM", "no"), ("FILE", "fi"), ("RESET", "rs"), ("DIR", "di"), ("LNK", "ln"), ("LINK", "ln"), ("SYMLINK", "ln"), ("ORPHAN", "or"), ("MISSING", "mi"),
+    ("FIFO", "pi"), ("PIPE", "pi"), ("SOCK", "so"), ("BLK", "bd"), ("BLOCK", "bd"), ("CHR", "cd"), ("CHAR", "cd"), ("DOOR", "do"), ("EXEC", "ex"), ("LEFT", "lc"),
+    ("LEFTCODE", "lc"), ("RIGHT", "rc"), ("RIGHTCODE", "rc"), ("END", "ec"), ("ENDCODE", "ec"), ("SUID", "su"), ("SETUID", "su"), ("SGID", "sg"), ("SETGID", "sg"), ("STICKY", "st"),
+    ("OTHER_WRITABLE", "ow"), ("OWR", "ow"), ("STICKY_OTHER_WRITABLE", "tw"), ("OWT", "tw"), ("CAPABILITY", "ca"), ("MULTIHARDLINK", "mh"), ("CLRTOEOL", "cl"), ("OPTIONS", ""), ("COLOR", ""), ("EIGHTBIT", ""),
+]
+
+pub fn dircolors(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "bourne-shell", takes: .Nothing, id: 'b' }, Long { name: "sh", takes: .Nothing, id: 'b' }, Long { name: "csh", takes: .Nothing, id: 'c' }, Long { name: "c-shell", takes: .Nothing, id: 'c' },
+        Long { name: "print-database", takes: .Nothing, id: 'p' }, Long { name: "print-ls-colors", takes: .Nothing, id: 1 },
+    ]
+    let .Some(p) = demand(mut c, 1, b"bcp", longs, DIRCOLORS_HELP, 1) else { return true }
+    let shell: u8 = 0
+    let data = false
+    let shown = false
+    for h in p.hits { if h.id == 'p' { data = true } else if h.id == 1 { shown = true } else { shell = h.id } }
+    if (data || shown) && shell != 0 { return usage(mut c, "the options to output non shell syntax,\nand to select a shell syntax are mutually exclusive", 1) }
+    if data && shown { return usage(mut c, "options --print-database and --print-ls-colors are mutually exclusive", 1) }
+    if p.rest.len() > (if data { 0 } else { 1 }) {
+        let m = own(b"extra operand ")
+        m.push_bytes(said(p.rest[if data { 0 } else { 1 }]))
+        if data { m.push_str("\nfile operands cannot be combined with --print-database (-p)") }
+        return usage(mut c, m, 1)
+    }
+    if data { c.put(DIRCOLORS_NOTE); c.put(DIRCOLORS_ALL); return true }
+    if shell == 0 && !shown {
+        let name = env_get("SHELL\0") ?? own(b"")
+        if name.len() == 0 { c.complain("no SHELL environment variable, and no shell type option given", 0); return true }
+        let last = name.view_range(if std.bytes.rfind_byte(name, '/') is .Some(k) { k + 1 } else { 0 }, name.len())
+        shell = if std.bytes.eq(last, b"csh") || std.bytes.eq(last, b"tcsh") { 'c' } else { 'b' }
+    }
+    let text = own(DIRCOLORS_ALL)
+    let name = own(b"<internal>")
+    if p.rest.len() == 1 {
+        name = p.rest[0].clone()
+        let .Open(fd) = c.open(name, .Bare) else { return true }
+        text = std.bytes.Bytes.new()
+        let code: i32 = try { while fill_more(mut text, fd, 65536)? > 0 {}; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain(quoted(name, false), code); return true }
+    }
+    let out = std.bytes.Bytes.new()
+    if !dircolors_read(mut c, text, name, shown, mut out) { return true }
+    if shown { c.put(out); return true }
+    c.put(if shell == 'c' { "setenv LS_COLORS '" } else { "LS_COLORS='" })
+    c.put(out)
+    c.put(if shell == 'c' { "'\n" } else { "';\nexport LS_COLORS\n" })
+    true
+}
+
+/// Turns the entries that count for this terminal into LS_COLORS. False after a complaint.
+priv fn dircolors_read(mut c: Ctx, d: [u8], name: [u8], shown: bool, mut out: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    let term = env_get("TERM\0") ?? own(b"")
+    if term.len() == 0 { term = own(b"none") }
+    let color = env_get("COLORTERM\0") ?? own(b"")
+    let good = true
+    // 0 before any line with a terminal, 1 behind lines of which none fits, 2 if one does, 3 for one that did, with entries since.
+    let state: u8 = 0
+    let number: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = d[at..end]
+        at = end + 1
+        number += 1
+        let i: u64 = 0
+        while i < line.len() && std.bytes.is_space(line[i]) { i += 1 }
+        if i == line.len() || line[i] == '#' { continue }
+        let from = i
+        while i < line.len() && !std.bytes.is_space(line[i]) { i += 1 }
+        let key = line[from..i]
+        while i < line.len() && std.bytes.is_space(line[i]) { i += 1 }
+        // A # behind a blank begins a remark.
+        let to = i
+        while to < line.len() && !(line[to] == '#' && std.bytes.is_space(line[to - 1])) { to += 1 }
+        while to > i && std.bytes.is_space(line[to - 1]) { to -= 1 }
+        let value = line[i..to]
+        let where_ = quoted(name, false)
+        where_.push_byte(':')
+        where_.push_u64(number)
+        if value.len() == 0 { where_.push_str(": invalid line;  missing second token"); c.complain(where_, 0); good = false; continue }
+        let is_term = host_same(key, b"TERM")
+        if is_term || host_same(key, b"COLORTERM") {
+            if state != 2 { state = if ls_left_out([own(value)], if is_term { term } else { color }, true) { 2 } else { 1 } }
+            continue
+        }
+        if state == 2 { state = 3 }
+        if state == 1 { continue }
+        let what = std.bytes.Bytes.new()
+        if key[0] == '.' { what.push_byte('*'); what.push_bytes(key) } else if key[0] == '*' { what.push_bytes(key) } else {
+            let known = false
+            for x in DIRCOLORS_KEYS { if host_same(x.0, key) { known = true; what.push_str(x.1) } }
+            if !known {
+                where_.push_str(": unrecognized keyword ")
+                where_.push_bytes(key)
+                c.complain(where_, 0)
+                good = false
+                continue
+            }
+            if what.len() == 0 { continue }
+        }
+        if shown { out.push_str("\x1b["); out.push_bytes(value); out.push_byte('m') }
+        dircolors_put(mut out, what, shown)
+        out.push_byte(if shown { '\t' } else { '=' })
+        dircolors_put(mut out, value, shown)
+        if shown { out.push_str("\x1b[0m\n") } else { out.push_byte(':') }
+    }
+    good
+}
+
+/// A text as it has to stand between single quotes in LS_COLORS.
+priv fn dircolors_put(mut out: std.bytes.Bytes, d: [u8], plain: bool) {
+    let held = true
+    for b in d {
+        if !plain && b == '\'' { out.push_str("'\\'"); held = true }
+        else if !plain && (b == '\\' || b == '^') { held = !held }
+        else if !plain && (b == ':' || b == '=') { if held { out.push_byte('\\') }; held = true }
+        else { held = true }
+        out.push_byte(b)
+    }
+}

@@ -619,3 +619,19 @@ who -H empty
 users empty
 pinky -l root nobody
 logname
+dd if=f1 bs=7 count=3 skip=1 status=none
+dd if=f1 ibs=3 obs=5 conv=ucase,swab status=noxfer
+dd if=f1 cbs=8 conv=block,ebcdic status=none
+dd if=f1 count=5B iflag=fullblock status=none
+dd bs=x
+dd if=missing
+stty size
+stty nosuch
+stdbuf -oL echo hi
+stdbuf -iL cat
+stdbuf -o0 nosuch
+dircolors -b f1
+dircolors -p x
+chcon x f1
+chcon
+runcon
