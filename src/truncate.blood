@@ -1,0 +1,136 @@
+/// `truncate`: files of a size that is given, or worked out from the one they or another file have.
+namespace bcore
+
+priv const TRUNCATE_HELP: str = "Usage: truncate OPTION... FILE...\nMake each FILE as large as asked: cut its end off, or add a hole.\n\n  -s, --size=N  N bytes, with K, M, G and so on for powers of 1024, and KB, MB for those of 1000\n                +N or -N  more or less than there are; <N at most; >N at least\n                /N or %N  down or up to a multiple of N\n  -r, --reference=FILE  as large as FILE, or reckoned from it\n  -o, --io-blocks  N counts blocks; -c, --no-create  make no new files\n"
+
+/// What the size is to become. `how` is 0 for a size by itself, `+` for a change, or one of `<`, `>`, `/` and `%`.
+priv struct Truncate { how: u8 = 0, by: i64 = 0, blocks: bool = false, from: Option<i64> = .None }
+
+pub fn truncate(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "no-create", takes: .Nothing, id: 'c' }, Long { name: "io-blocks", takes: .Nothing, id: 'o' },
+        Long { name: "reference", takes: .Value, id: 'r' }, Long { name: "size", takes: .Value, id: 's' },
+    ]
+    let p = demand_part(c, 1, b"cor:s:", longs)
+    let t = Truncate {}
+    let make = true
+    let sized = false
+    let model: Option<std.bytes.Bytes> = .None
+    for h in p.hits {
+        match h.id {
+            'c' => make = false
+            'o' => t.blocks = true
+            'r' => { model = h.value.clone() }
+            _ => { sized = true; if !truncate_size(mut c, mut t, h.value ?? own(b"")) { return true } }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, b"cor:s:", longs, TRUNCATE_HELP, 1) }
+    if model is .None && !sized { return usage(mut c, truncate_named("you must specify either ", "--size", " or ", "--reference", ""), 1) }
+    if model.is_some() && sized && t.how == 0 { return usage(mut c, truncate_named("you must specify a relative ", "--size", " with ", "--reference", ""), 1) }
+    if t.blocks && !sized { return usage(mut c, truncate_named("", "--io-blocks", " was specified but ", "--size", " was not"), 1) }
+    if p.rest.len() == 0 { return usage(mut c, "missing file operand", 1) }
+    if model is .Some(name) {
+        let a = cp_look(HERE, cpath(name), 0)
+        if a.code != 0 { c.complain(named("cannot stat ", name), a.code); return true }
+        let size = a.i.size.to_i64()
+        if !a.plain() {
+            let fd = files_open(HERE, name, O_RDONLY, 0)
+            size = if fd < 0 { fd.to_i64() } else { truncate_end(fd) }
+            if fd >= 0 { let _ = Sys.sys_close(fd) }
+            if size < 0 { c.complain(named("cannot get the size of ", name), (0 - size).to_i32()); return true }
+        }
+        t.from = .Some(size)
+    }
+    for name in p.rest {
+        let fd = files_open(HERE, name, O_WRONLY | O_NONBLOCK | (if make { O_CREAT } else { 0 }), 0x1b6)
+        if fd < 0 {
+            if make || fd != -ENOENT { c.complain(ending(named("cannot open ", name), " for writing"), -fd) }
+            continue
+        }
+        truncate_file(mut c, t, fd, name)
+        let code = files_close(fd)
+        if code != 0 { c.complain(named("failed to close ", name), code) }
+    }
+    true
+}
+
+priv fn truncate_named(a: str, one: str, b: str, two: str, end: str) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let m = own(a)
+    m.push_bytes(said(one))
+    m.push_str(b)
+    m.push_bytes(said(two))
+    m.push_str(end)
+    m
+}
+
+/// Reads a value of `-s`. False after a complaint. What an earlier one said about how to reckon stays.
+priv fn truncate_size(mut c: Ctx, mut t: Truncate, text: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    while at < text.len() && std.bytes.is_space(text[at]) { at += 1 }
+    if at < text.len() && (text[at] == '<' || text[at] == '>' || text[at] == '/' || text[at] == '%') { t.how = text[at]; at += 1 }
+    while at < text.len() && std.bytes.is_space(text[at]) { at += 1 }
+    let rest = text[at..]
+    if rest.len() > 0 && (rest[0] == '+' || rest[0] == '-') {
+        if t.how != 0 { return !usage(mut c, "multiple relative modifiers specified", 1) }
+        t.how = '+'
+    }
+    let a = amount_of(rest, "EgGkKmMPQRtTYZ")
+    let top: u64 = if a.minus { 1 << 63 } else { std.i64.MAX.to_u64() }
+    if !a.good || a.far || a.n > top { return !misread(mut c, "Invalid number: ", rest, if a.good { 75 } else { 0 }) }
+    t.by = if !a.minus { a.n.to_i64() } else if a.n == top { std.i64.MIN } else { 0 - a.n.to_i64() }
+    if (t.how == '/' || t.how == '%') && t.by == 0 { c.complain("division by zero", 0); return false }
+    true
+}
+
+/// Where the end of something is that isn't a regular file, or the error below 0.
+priv fn truncate_end(fd: i32) -> i64 needs { Sys, std.os.Libc } {
+    try { Sys.sys_lseek(fd, 0, std.os.SEEK_END)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+}
+
+priv fn truncate_file(mut c: Ctx, t: Truncate, fd: i32, name: [u8]) needs { Sys, std.os.Libc } {
+    let by = t.by
+    let info: Option<Info> = if t.blocks || t.how != 0 && t.from is .None { file_info(fd) } else { .None }
+    if t.blocks {
+        let block: i64 = if info is .Some(i) { i.block.to_i64() } else { 512 }
+        if by > std.i64.MAX / block || by < std.i64.MIN / block {
+            let m = own(b"overflow in ")
+            m.push_i64(by)
+            m.push_str(" * ")
+            m.push_i64(block)
+            m.push_bytes(named(" byte blocks for file ", name))
+            c.complain(m, 0)
+            return
+        }
+        by *= block
+    }
+    let size: i64 = by
+    if t.how != 0 || t.from.is_some() {
+        let had: i64 = 0
+        if t.from is .Some(n) { had = n } else if info is .Some(i) && i.regular() { had = i.size.to_i64() } else {
+            had = truncate_end(fd)
+            if had < 0 { c.complain(named("cannot get the size of ", name), (0 - had).to_i32()); return }
+        }
+        match t.how {
+            '<' => size = if had < by { had } else { by }
+            '>' => size = if had > by { had } else { by }
+            '/' => size = had / by * by
+            '%' => {
+                let more = if had % by == 0 { 0 } else { by - had % by }
+                if had > std.i64.MAX - more { c.complain(named("overflow rounding up size of file ", name), 0); return }
+                size = had + more
+            }
+            _ => {
+                if by > 0 && had > std.i64.MAX - by { c.complain(named("overflow extending size of file ", name), 0); return }
+                size = had + by
+            }
+        }
+    }
+    if size < 0 { size = 0 }
+    let code: i32 = try { let _ = Sys.sys_ftruncate(fd, size)?; 0 } catch { std.os.Errno { code } => code }
+    if code == 0 { return }
+    let m = named("failed to truncate ", name)
+    m.push_str(" at ")
+    m.push_i64(size)
+    m.push_str(" bytes")
+    c.complain(m, code)
+}

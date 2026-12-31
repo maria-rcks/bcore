@@ -1,6 +1,6 @@
 # What bcore answers
 
-Every call of its 60 tools: `basename` `base64` `b2sum` `cat` `chmod` `chown` `cksum` `cmp` `cp` `cut` `date` `df` `dirname` `du` `echo` `env` `expr` `false` `head` `id` `ln` `ls` `md5sum` `mkdir` `mktemp` `mv` `nice` `nl` `nproc` `od` `printenv` `printf` `pwd` `readlink` `realpath` `rm` `rmdir` `seq` `sha1sum` `sha224sum` `sha256sum` `sha384sum` `sha512sum` `shasum` `sleep` `sort` `stat` `tail` `tee` `test` `timeout` `touch` `tr` `true` `uname` `uniq` `wc` `which` `xargs` and `[`. It never starts another program in their place, whatever is or isn't in `/usr/bin`. What a tool is there to start, such as the command of `xargs` or the program of `sort --compress-program`, it does start.
+Every call of its 81 names: `b2sum` `base64` `basename` `cat` `chmod` `chown` `cksum` `cmp` `comm` `cp` `cut` `date` `df` `dirname` `dnsdomainname` `domainname` `du` `echo` `env` `expand` `expr` `false` `fold` `head` `hostname` `id` `install` `join` `ln` `ls` `md5sum` `mkdir` `mktemp` `mv` `nice` `nisdomainname` `nl` `nohup` `nproc` `od` `paste` `printenv` `printf` `pwd` `readlink` `realpath` `rev` `rm` `rmdir` `seq` `sha1sum` `sha224sum` `sha256sum` `sha384sum` `sha512sum` `shasum` `shuf` `sleep` `sort` `split` `stat` `tac` `tail` `tee` `test` `timeout` `touch` `tr` `true` `truncate` `tty` `uname` `unexpand` `uniq` `wc` `which` `whoami` `xargs` `yes` `ypdomainname` and `[`. It never starts another program in their place, whatever is or isn't in `/usr/bin`. What a tool is there to start, such as the command of `xargs`, the program of `sort --compress-program`, `strip` for `install -s` or the filter of `split`, it does start.
 
 **Texts.** Messages are in English, in the words of GNU 9.7, and `--help` is a short text of bcore's own. Texts are in the order of their bytes in every locale, as in `C` and `C.UTF-8`. Of the locale only its character set counts: whether its name ends in `UTF-8`.
 
@@ -15,6 +15,14 @@ Every call of its 60 tools: `basename` `base64` `b2sum` `cat` `chmod` `chown` `c
 `date --debug` and `cksum --debug` are taken, but add no notes.
 
 `tail -F` tells a file with a link in its path apart from the one before as soon as it changes, and prints from the start of a file that turns up. GNU's looks at some of these cases only once a second, or not at all.
+
+`split -n l/N` makes N pieces. With N larger than the file, GNU's goes on making empty ones until it runs out of names, or with `-e` never ends. `split --hex-suffixes=FROM` counts on from a letter in FROM, where GNU's leaves the hexadecimal digits.
+
+`tac` takes lines of any length. GNU's stops with `memory exhausted` at a line of about 64 KB. `tac -r` looks at the whole text at once, GNU's at blocks of 8 KB, so a pattern that depends on what is next to it can end a line elsewhere there.
+
+`rev` keeps the end of every line. The one in Debian joins a line of exactly 8191 letters with the next one.
+
+`install link link`, where the link leads to a file, says that both are the same file. GNU's removes the link and then can't find it.
 
 `cp`, `mv`, `rm`, `chmod` and `chown` go about 17,000 folders deep and report what lies below that as an error.
 

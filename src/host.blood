@@ -1,0 +1,210 @@
+/// `hostname`: the names of this machine, and setting them. Also as `domainname`, `nisdomainname`, `ypdomainname` and `dnsdomainname`.
+namespace bcore
+
+priv const HOST_HELP: str = "Usage: hostname [-b] [NAME | -F FILE]\n       hostname [-a | -A | -d | -f | -i | -I | -s | -y]\n       domainname, nisdomainname, ypdomainname [NAME | -F FILE]\n       dnsdomainname\nPrint the name of this machine, or make it NAME or what FILE says.\n\n  -s, --short  up to the first dot; -f, --fqdn, --long  the full name; -d, --domain  what follows its first dot\n  -a, --alias  its other names; -A, --all-fqdns  the full names of all its addresses\n  -i, --ip-address  the addresses of its name; -I, --all-ip-addresses  all it has\n  -y, --yp, --nis  the NIS domain\n  -b, --boot  only set it if it has none, to localhost without NAME\n"
+
+pub fn hostname(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "domain", takes: .Nothing, id: 'd' }, Long { name: "boot", takes: .Nothing, id: 'b' }, Long { name: "file", takes: .Value, id: 'F' },
+        Long { name: "fqdn", takes: .Nothing, id: 'f' }, Long { name: "all-fqdns", takes: .Nothing, id: 'A' }, Long { name: "help", takes: .Nothing, id: 'h' },
+        Long { name: "long", takes: .Nothing, id: 'f' }, Long { name: "short", takes: .Nothing, id: 's' }, Long { name: "version", takes: .Nothing, id: 'V' },
+        Long { name: "alias", takes: .Nothing, id: 'a' }, Long { name: "ip-address", takes: .Nothing, id: 'i' }, Long { name: "all-ip-addresses", takes: .Nothing, id: 'I' },
+        Long { name: "nis", takes: .Nothing, id: 'y' }, Long { name: "yp", takes: .Nothing, id: 'y' },
+    ]
+    let shorts: [u8] = b"aAdfbF:h?iIsVy"
+    let p = demand_part(c, 1, shorts, longs)
+    let other = !std.bytes.eq(c.tool, b"hostname")
+    let what: u8 = if std.bytes.eq(c.tool, b"dnsdomainname") { 'd' } else if other { 'y' } else { 0 }
+    let file: Option<std.bytes.Bytes> = .None
+    let boot = false
+    for h in p.hits {
+        match h.id {
+            'b' => { boot = true }
+            'F' => { file = h.value.clone() }
+            'V' => { c.put(b"hostname (bcore)\n"); return true }
+            'h' | '?' => { c.put(HOST_HELP); c.status = 255; return true }
+            _ => what = h.id
+        }
+    }
+    if p.broken {
+        let _ = refuse(mut c, 1, shorts, longs, HOST_HELP, 255)
+        return true
+    }
+    let nis = what == 'y'
+    if p.rest.len() > 0 && file.is_some() { let _ = try write_all(2, HOST_HELP); c.status = 255; return true }
+    if file is .Some(name) {
+        let .Some(text) = host_file(mut c, name, nis, boot) else { return true }
+        // With `-b` a file may be missing, but one that is there has to say something.
+        return host_set(mut c, text, nis, boot && path_info(name) is .None)
+    }
+    if p.rest.len() == 1 && (what == 0 || nis) { return host_set(mut c, p.rest[0], nis, false) }
+    if p.rest.len() > 0 { let _ = try write_all(2, HOST_HELP); c.status = 255; return true }
+    let mine = host_field(1)
+    if what == 0 { c.put(mine); c.out.push_byte('\n'); return host_done(mut c) }
+    if nis {
+        let domain = host_field(5)
+        if std.bytes.eq(domain, b"(none)") && !std.bytes.eq(c.tool, b"domainname") {
+            // This one goes where the name would.
+            c.put(own(c.words[0].view_of()[(if std.bytes.rfind_byte(c.words[0], '/') is .Some(k) { k + 1 } else { 0 })..]))
+            c.put(b": Local domain name not set\n")
+            c.status = 1
+            return host_done(mut c)
+        }
+        c.put(domain)
+        c.out.push_byte('\n')
+        return host_done(mut c)
+    }
+    if what == 's' {
+        c.put(mine.view_range(0, std.bytes.find_byte(mine, 0, mine.len(), '.')))
+        c.out.push_byte('\n')
+        return host_done(mut c)
+    }
+    let buf = std.bytes.Bytes.zeroed(65536)
+    if what == 'I' || what == 'A' {
+        let n = Sys.sys_host_here(mut buf.slice_mut(0, 65536), 65536, if what == 'A' { 1 } else { 0 })
+        if n > 0 { c.put(buf.view_range(0, n.to_u64())) }
+        c.out.push_byte('\n')
+        return host_done(mut c)
+    }
+    // The library would wait long for a name server that can't be there.
+    let n: i64 = if !host_known(mut c, mine) && Sys.sys_host_asks() == 0 { -3 } else { 0 }
+    if n == 0 { n = Sys.sys_host_look(cpath(mine), mut buf.slice_mut(0, 65536), 65536, if what == 'i' { 1 } else { 0 }) }
+    if n < 0 { c.complain(host_reason(n), 0); return true }
+    let full = buf.view_range(0, n.to_u64())
+    if what == 'a' { host_aliases(mut c, mine) } else if what == 'd' {
+        let dot = std.bytes.find_byte(full, 0, full.len(), '.')
+        if dot < full.len() { c.put(full[dot + 1..]); c.out.push_byte('\n') }
+    } else { c.put(full); c.out.push_byte('\n') }
+    host_done(mut c)
+}
+
+/// This tool doesn't look whether its output was taken.
+priv fn host_done(mut c: Ctx) -> bool needs { Sys, std.os.Libc } { let _ = c.try_flush(); c.lost = false; true }
+
+/// One of the six texts of `uname`: 1 is the name of the machine and 5 its NIS domain.
+priv fn host_field(k: u64) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let all: [u8; 390] = [0; 390]
+    let _ = try { Sys.sys_uname(63, mut all)? } catch { std.os.Errno { .. } => 0 }
+    own(all[k * 65..std.bytes.find_byte(all, k * 65, k * 65 + 65, 0)])
+}
+
+/// The C library words these in its own way.
+priv fn host_reason(code: i64) -> str {
+    match code {
+        -2 => "Name or service not known"
+        -3 => "Temporary failure in name resolution"
+        -4 => "Non-recoverable failure in name resolution"
+        -5 => "No address associated with hostname"
+        -10 => "Memory allocation failure"
+        -11 => "System error"
+        _ => "Unknown error"
+    }
+}
+
+/// The first line that says something. Blanks around a name don't count, those around a NIS domain do. `None` after a complaint.
+priv fn host_file(mut c: Ctx, name: [u8], nis: bool, boot: bool) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let fd = files_open(HERE, name, O_RDONLY, 0)
+    if fd < 0 {
+        if boot { return .Some(std.bytes.Bytes.new()) }
+        ctx_say(c, reason(-fd), 0, '\n')
+        c.status = 1
+        return .None
+    }
+    let r = Reader.new(fd)
+    while true {
+        let next: Option<Line> = try { r.line(mut c, '\n')? } catch { std.os.Errno { code } => { let _ = code; .None } }
+        let .Some(l) = next else { break }
+        let d = r.buf.view_range(l.from, l.to)
+        if d.len() == 0 || d[0] == '#' { continue }
+        if nis { return .Some(own(d)) }
+        let from: u64 = 0
+        let to = d.len()
+        while from < to && std.bytes.is_space(d[from]) { from += 1 }
+        while to > from && std.bytes.is_space(d[to - 1]) { to -= 1 }
+        return .Some(own(d[from..to]))
+    }
+    .Some(std.bytes.Bytes.new())
+}
+
+priv fn host_set(mut c: Ctx, text: [u8], nis: bool, boot: bool) -> bool needs { Sys, std.os.Libc } {
+    let name = own(text)
+    if name.len() == 0 && boot {
+        let now = host_field(1)
+        if now.len() > 0 && !std.bytes.eq(now, b"(none)") { return true }
+        name = own(b"localhost")
+    }
+    if !nis && !host_fits(name) { c.complain("the specified hostname is invalid", 0); return true }
+    // 170 is sethostname, 171 setdomainname.
+    let code: i32 = try { let _ = Sys.sys_host_name(if nis { 171 } else { 170 }, name, name.len())?; 0 } catch { std.os.Errno { code } => code }
+    if code == 1 { c.complain(if nis { "you must be root to change the domain name" } else { "you must be root to change the host name" }, 0) }
+    else if code == 22 { c.complain("name too long", 0) }
+    else if code != 0 { c.complain(reason(code), 0) }
+    true
+}
+
+/// Letters, digits, dots and hyphens; no part is empty or has a hyphen at its end.
+priv fn host_fits(name: [u8]) -> bool {
+    let last: u8 = '.'
+    for b in name {
+        let letter = b >= '0' && b <= '9' || (b | 32) >= 'a' && (b | 32) <= 'z'
+        if !letter && b != '-' && b != '.' { return false }
+        if !letter && last == '.' || b == '.' && last == '-' { return false }
+        last = b
+    }
+    last != '.' && last != '-'
+}
+
+/// The names of each line of `/etc/hosts` that has this one, the address first.
+priv fn host_lines(mut c: Ctx, name: [u8]) -> Vec<Vec<std.bytes.Bytes>> needs { Sys, std.os.Libc } {
+    let all: Vec<Vec<std.bytes.Bytes>> = []
+    let fd = files_open(HERE, "/etc/hosts", O_RDONLY, 0)
+    if fd < 0 { return all }
+    let r = Reader.new(fd)
+    while (try { r.line(mut c, '\n')? } catch { std.os.Errno { .. } => .None }) is .Some(l) {
+        let d = r.buf.view_range(l.from, l.to)
+        let end = std.bytes.find_byte(d, 0, d.len(), '#')
+        let words: Vec<std.bytes.Bytes> = []
+        let here = false
+        let at: u64 = 0
+        while at < end {
+            while at < end && std.bytes.is_space(d[at]) { at += 1 }
+            let from = at
+            while at < end && !std.bytes.is_space(d[at]) { at += 1 }
+            if at == from { break }
+            if words.len() > 0 && host_same(d[from..at], name) { here = true }
+            words.push(own(d[from..at]))
+        }
+        if here { all.push(move words) }
+    }
+    let _ = Sys.sys_close(fd)
+    all
+}
+
+priv fn host_known(mut c: Ctx, name: [u8]) -> bool needs { Sys, std.os.Libc } { host_lines(mut c, name).len() > 0 }
+
+/// The other names of a machine there. Lines with addresses of IPv4 count first, and those of IPv6 only without any.
+priv fn host_aliases(mut c: Ctx, name: [u8]) needs { Sys, std.os.Libc } {
+    let lines = host_lines(mut c, name)
+    let list: Vec<std.bytes.Bytes> = []
+    let first = std.bytes.Bytes.new()
+    for six in [false, true] {
+        if first.len() > 0 { break }
+        for words in lines {
+            if (std.bytes.find_byte(words[0], 0, words[0].len(), ':') < words[0].len()) != six { continue }
+            if first.len() == 0 { first = words[1].clone() }
+            for k in 1..words.len() {
+                let known = host_same(words[k], first)
+                for w in list { if host_same(words[k], w) { known = true } }
+                if !known { list.push(words[k].clone()) }
+            }
+        }
+    }
+    for k in 0..list.len() { if k > 0 { c.out.push_byte(' ') }; c.put(list[k]) }
+    c.out.push_byte('\n')
+}
+
+priv fn host_same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for k in 0..a.len() { if join_capital(a[k]) != join_capital(b[k]) { return false } }
+    true
+}

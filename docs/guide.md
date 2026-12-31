@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 57 more everyday utilities, written in [Blood](https://blood-lang.org). One static file answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs` and debianutils 5.23.2 for `which`.
+`cat`, `sort`, `cp` and 78 more everyday utilities, written in [Blood](https://blood-lang.org). One static file answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs`, and Debian 13's own `which`, `rev` and `hostname`.
 
 ## How much faster
 
@@ -182,6 +182,26 @@ In a few places bcore is more careful than GNU 9.7, and so differs:
 | `mv -b` when the move fails after the backup | can leave the old file under the backup's name | puts it back |
 
 `--context` and `-Z` need a kernel with SELinux and are ignored like in GNU without one.
+
+## Installing files
+
+`install` has all options of GNU 9.7. `install -m 644 file dir` copies a file and sets its mode, whatever the umask. `-D` makes the folders above the target, `-d` makes folders, `-t` names the folder first, and `-C` leaves a file alone that already has the same content, mode and owner. `-o` and `-g` take names from the local account files, or numbers.
+
+A copy is readable for its owner alone until it has its mode. If it can't be finished, `install` says so and ends with status 1. `-s` runs `strip`, or what `--strip-program` names, and removes the copy if that fails.
+
+## Sizes and pieces
+
+`truncate -s 10M file` sets a size. `+N` and `-N` change it, `<N` and `>N` limit it, and `/N` and `%N` round it down and up. `-r other` takes the size of another file.
+
+`split` cuts by lines (`-l`), bytes (`-b`), bytes without cutting lines (`-C`) or into a number of pieces (`-n 4`, `-n l/4`, `-n r/4`). `--filter` hands each piece to a shell command. A piece that can't be written ends the call with an error that names it.
+
+## Lines side by side and in another order
+
+`paste`, `comm` and `join` put files next to each other. `tac` prints the last line first, `rev` turns every line around, and `shuf` mixes lines. `shuf --random-source=FILE` gives the same order as GNU's for the same bytes. `fold`, `expand` and `unexpand` take care of widths and tabs.
+
+## The machine's name
+
+`hostname` prints or sets the name, and `-f`, `-d`, `-a`, `-i`, `-I` and `-A` tell the full name, the domain, other names and addresses. It answers to `domainname`, `nisdomainname`, `ypdomainname` and `dnsdomainname` as well. Names are looked up in `/etc/hosts` and then by DNS. Where no name server can be reached at all, it says so at once.
 
 ## Known differences
 

@@ -1,0 +1,168 @@
+/// `tac`: files with their last line first.
+namespace bcore
+
+priv const TAC_HELP: str = "Usage: tac [OPTION]... [FILE]...\nWrite each FILE, or standard input for none or -, with the last line first.\n\n  -s, --separator=TEXT  what lines end with\n  -r, --regex  TEXT is a pattern\n  -b, --before  it stands in front of what it belongs to\n"
+
+/// Reading goes backwards in steps of this size, or in larger ones for a line that is longer.
+priv const TAC_BLOCK: u64 = 65536
+/// The most of a pipe that stays in memory.
+priv const TAC_MOST: u64 = 64 << 20
+
+pub fn tac(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [Long { name: "before", takes: .Nothing, id: 'b' }, Long { name: "regex", takes: .Nothing, id: 'r' }, Long { name: "separator", takes: .Value, id: 's' }]
+    let .Some(p) = demand(mut c, 1, b"brs:", longs, TAC_HELP, 1) else { return true }
+    let before = false
+    let pattern = false
+    let sep = own(b"\n")
+    for h in p.hits { match h.id { 'b' => before = true, 'r' => pattern = true, _ => { sep = h.value.clone() ?? own(b"") } } }
+    let g: Option<Regex> = .None
+    if pattern {
+        if sep.len() == 0 { c.complain("separator cannot be empty", 0); return true }
+        g = try { .Some(Regex.read_as(sep, utf8_locale() ?? false, true)?) } catch { ReWrong { text } => { c.complain(text, 0); return true } }
+    }
+    // Nothing at all is C's empty text, which its NUL ends.
+    if sep.len() == 0 { sep.push_byte(0) }
+    if p.rest.len() == 0 { p.rest.push(own(b"-")) }
+    // Like the original this keeps some output back and only looks at the end whether all of it was taken.
+    c.unseen = true
+    let total: u64 = 0
+    let stdin = false
+    for name in p.rest {
+        let fd: i32 = 0
+        let shown = own(b"standard input")
+        if std.bytes.eq(name, b"-") { stdin = true } else {
+            fd = files_open(HERE, name, O_RDONLY, 0)
+            if fd < 0 { ctx_say(c, ending(named("failed to open ", name), " for reading"), -fd, '\n'); c.status = 1; continue }
+            shown = name.clone()
+        }
+        let code: i32 = try { tac_file(mut c, fd, sep, before, g, mut total)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 {
+            let m = quoted(shown, fd == 0)
+            m.push_str(": read error")
+            ctx_say(c, m, code, '\n')
+            c.status = 1
+        }
+        c.close(fd)
+    }
+    let code = c.try_flush()
+    if code != 0 { c.lost = true }
+    // It holds 8192 bytes and hands on 4096, and forgets the reason where nothing is left for the end.
+    let rest = if total == 0 { 0 } else { (total - 1) % 8192 + 1 }
+    if c.lost { c.lost_code = if c.last_code != 0 && (rest < 4096 || rest == 4096 && total > 4096) { c.last_code } else { 0 } }
+    if stdin && c.shut & 1 != 0 { ctx_say(c, "-", 9, '\n'); c.status = 1 }
+    true
+}
+
+priv fn tac_file(mut c: Ctx, fd: i32, sep: [u8], before: bool, g: Option<Regex>, mut total: u64) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let info = file_info(fd)
+    if info is .None { fail std.os.Errno { code: 5 } }
+    let at: Option<u64> = if Sys.sys_isatty(fd) == 1 { .None } else { seek(fd, 0, std.os.SEEK_END) }
+    if at is .Some(size) && info is .Some(i) && (i.regular() || !i.pipe()) && (size > 0 || !i.regular()) {
+        if !i.regular() { let _ = fail_unread(fd)? }
+        tac_seek(mut c, fd, size, sep, before, g)?
+        // The original stops behind the first block, which it reads last.
+        if fd == 0 { let _ = seek(fd, if size < 8192 { size.to_i64() } else { 8192 }, std.os.SEEK_SET) }
+        total += size
+        return
+    }
+    // What can't be read backwards is read whole first. Too much for memory goes to a file without a name.
+    let all = std.bytes.Bytes.new()
+    let scratch: i32 = -1
+    let size: u64 = 0
+    while fill_more(mut all, fd, TAC_BLOCK)? > 0 {
+        if all.len() < TAC_MOST || g is .Some(_) { continue }
+        if scratch < 0 { scratch = ctx_scratch_in(tac_folder())? }
+        write_all(scratch, all)?
+        size += all.len()
+        all.clear()
+    }
+    size += all.len()
+    total += size
+    if scratch < 0 {
+        let end = tac_part(mut c, all, sep, before, g, true)
+        c.put(all.view_range(0, end))
+        return
+    }
+    write_all(scratch, all)?
+    all.clear()
+    tac_seek(mut c, scratch, size, sep, before, g)?
+    let _ = Sys.sys_close(scratch)
+}
+
+/// Where files without a name go.
+priv fn tac_folder() -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let dir = env_get("TMPDIR\0") ?? own(b"/tmp")
+    if dir.len() == 0 { own(b"/tmp") } else { dir }
+}
+
+/// A folder can be measured but not read, which has to show.
+priv fn fail_unread(fd: i32) -> u64 needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let _ = Sys.sys_lseek(fd, 0, std.os.SEEK_SET)?
+    let one = std.bytes.Bytes.new()
+    fill(mut one, fd, 1)?
+}
+
+/// A file that can be read from any place, from its end to its start.
+priv fn tac_seek(mut c: Ctx, fd: i32, size: u64, sep: [u8], before: bool, g: Option<Regex>) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    // What was read and not printed yet: the file from `from` on.
+    let held = std.bytes.Bytes.new()
+    let from = size
+    let step = TAC_BLOCK
+    // Patterns look at the whole text.
+    if g is .Some(_) { step = size + 1 }
+    while from > 0 {
+        let to = from
+        from = if to % step == 0 { to - (if to < step { to } else { step }) } else { to - to % step }
+        let _ = Sys.sys_lseek(fd, from.to_i64(), std.os.SEEK_SET)?
+        let part = std.bytes.Bytes.with_capacity(to - from + held.len())
+        while part.len() < to - from { if fill_more(mut part, fd, to - from - part.len())? == 0 { break } }
+        part.push_bytes(held)
+        held = move part
+        let end = tac_part(mut c, held, sep, before, g, from == 0)
+        // Nothing found: the line goes on further in front, so more is read at once.
+        if end == held.len() && step < 1 << 40 && from > 0 { step = step * 2 } else if step > TAC_BLOCK && g is .None { step = TAC_BLOCK }
+        held.truncate(end)
+    }
+    c.put(held)
+}
+
+/// Prints the lines of `d` that are sure to be whole, the last one first, and answers how much is left in front. `first` says that
+/// `d` begins where the file does.
+priv fn tac_part(mut c: Ctx, d: [u8], sep: [u8], before: bool, g: Option<Regex>, first: bool) -> u64 needs { Sys, std.os.Libc } {
+    let past = d.len()
+    if g is .Some(x) {
+        let s = ReScan.new(x, d)
+        let end = d.len()
+        let start = end + 1
+        while x.last(mut s, start, end) is .Some(m) {
+            let cut = if before { m.0 } else { m.1.end }
+            c.put(d[cut..past])
+            past = cut
+            start = m.0
+            end = m.0
+        }
+        return past
+    }
+    if sep.len() == 1 {
+        let end = past
+        while std.bytes.rfind_byte(d[..end], sep[0]) is .Some(k) {
+            let cut = if before { k } else { k + 1 }
+            c.put(d[cut..past])
+            past = cut
+            end = k
+        }
+        return past
+    }
+    let end = past
+    while end >= sep.len() {
+        let k = end - sep.len()
+        if d[k] != sep[0] || !std.bytes.eq(d[k..end], sep) { end -= 1; continue }
+        // With more in front, one that begins earlier could still take a part of this one? No: the last one always counts.
+        let cut = if before { k } else { end }
+        c.put(d[cut..past])
+        past = cut
+        end = k
+    }
+    let _ = first
+    past
+}

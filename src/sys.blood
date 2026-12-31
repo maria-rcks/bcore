@@ -31,6 +31,7 @@ pub shareable extern service Sys {
     fn sys_lseek(fd: i32, off: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
     fn sys_stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat";
     fn sys_fd_flags(fd: i32, op: i32) -> i32 = "fcntl";
+    fn sys_fd_copy(fd: i32, op: i32, ...least: i32) -> i32 = "fcntl";
     fn sys_access(@ptr path: [u8], mode: i32) -> i32 = "access";
     fn sys_access_at(dir: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat";
     fn sys_readlink(@ptr path: [u8], mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlink";
@@ -175,6 +176,11 @@ pub shareable extern service Sys {
     fn sys_pass_small(fd: i32) -> i64 = "pass_small";
     fn sys_ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate";
     fn sys_getenv(@ptr name: [u8]) -> u64 = "getenv";
+    /// Ours, in `host.c`: names and addresses of a host, and those of this machine.
+    @target(os: "linux") fn sys_host_look(@ptr name: [u8], @ptr mut out: [u8], room: u64, numbers: i32) -> i64 = "host_look";
+    @target(os: "linux") fn sys_host_asks() -> i32 = "host_asks";
+    @target(os: "linux") fn sys_host_here(@ptr mut out: [u8], room: u64, names: i32) -> i64 = "host_here";
+    @target(os: "linux") fn sys_host_name(nr: i64, ...@ptr name: [u8], size: u64) -> i64 fails { std.os.Errno } = "syscall";
     fn sys_poll_back(@ptr mut fds: [u64], n: u64, wait: i32) -> i32 = "poll";
     @target(os: "linux") fn sys_auxval(kind: u64) -> u64 = "getauxval";
 }

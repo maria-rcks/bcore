@@ -1,0 +1,113 @@
+/// `comm`: what two sorted files have in common, and what only one of them has.
+namespace bcore
+
+priv const COMM_HELP: str = "Usage: comm [OPTION]... FILE1 FILE2\nCompare two sorted files line by line. - is standard input.\nThe first column has the lines that only FILE1 has, the second those of FILE2, the third those of both.\n\n  -1, -2, -3  leave out this column\n      --output-delimiter=TEXT  what to put in front of the second and third, instead of tabs\n      --total  how many there were, at the end\n      --check-order, --nocheck-order  always complain about files that aren't sorted, or never\n  -z, --zero-terminated  lines end in a NUL\n"
+
+/// When a wrong order is an error: always, once a line had no partner, or never.
+@derive(Copy, Eq)
+priv enum InOrder { Always, Alone, Never }
+
+/// One of two inputs: its line at hand and the one before.
+priv struct CommSide { line: std.bytes.Bytes, before: std.bytes.Bytes, any: bool = false, first: bool = true, wrong: bool = false }
+
+pub fn comm(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "check-order", takes: .Nothing, id: 'c' }, Long { name: "nocheck-order", takes: .Nothing, id: 'n' },
+        Long { name: "output-delimiter", takes: .Value, id: 'o' }, Long { name: "total", takes: .Nothing, id: 't' },
+        Long { name: "zero-terminated", takes: .Nothing, id: 'z' },
+    ]
+    let p = demand_part(c, 1, b"123z", longs)
+    let shown = [true, true, true]
+    let order: InOrder = .Alone
+    let gap: Option<std.bytes.Bytes> = .None
+    let total = false
+    let eol: u8 = '\n'
+    for h in p.hits {
+        match h.id {
+            '1' | '2' | '3' => shown[(h.id - '1').to_u64()] = false
+            'c' => order = .Always
+            'n' => order = .Never
+            'o' => {
+                let v = h.value.clone() ?? own(b"")
+                if v.len() == 0 { v.push_byte(0) }
+                if gap is .Some(g) && !std.bytes.eq(g, v) { c.complain("multiple output delimiters specified", 0); return true }
+                gap = .Some(move v)
+            }
+            't' => total = true
+            _ => eol = 0
+        }
+    }
+    if p.broken { return refuse(mut c, 1, b"123z", longs, COMM_HELP, 1) }
+    if p.rest.len() == 0 { return usage(mut c, "missing operand", 1) }
+    if p.rest.len() == 1 { let m = own(b"missing operand after "); m.push_bytes(said(p.rest[0])); return usage(mut c, m, 1) }
+    if p.rest.len() > 2 { return extra(mut c, p.rest[2], 1) }
+    let between = gap ?? own(b"\t")
+    // What stands in front of each column.
+    let second = if shown[0] { between.clone() } else { own(b"") }
+    let third = second.clone()
+    if shown[1] { third.push_bytes(between) }
+    let readers: Vec<Reader> = []
+    let sides = [comm_side(), comm_side()]
+    // Both can be standard input, which then goes to them in turns.
+    let of: [u64; 2] = [0, 1]
+    for k in 0..2 {
+        if k == 1 && std.bytes.eq(p.rest[0], b"-") && std.bytes.eq(p.rest[1], b"-") { of[1] = 0 } else {
+            let .Open(fd) = c.open(p.rest[k], .Bare) else { return true }
+            readers.push(Reader.new(fd))
+        }
+        comm_next(mut c, mut readers[of[k]], mut sides[k], p.rest[k], k, eol, order, false)
+    }
+    let alone = false
+    let counts: [u64; 3] = [0, 0, 0]
+    while sides[0].any || sides[1].any {
+        let way: Ordering = if !sides[0].any { .Greater } else if !sides[1].any { .Less } else { std.bytes.cmp(sides[0].line, sides[1].line) }
+        let column: u64 = if way == .Less { 0 } else if way == .Greater { 1 } else { 2 }
+        counts[column] += 1
+        if column < 2 { alone = true }
+        if shown[column] {
+            if column == 1 { c.out.push_bytes(second) } else if column == 2 { c.out.push_bytes(third) }
+            c.out.push_bytes(if column == 1 { sides[1].line } else { sides[0].line })
+            c.out.push_byte(eol)
+            c.room()
+            // What stood in front of a message is lost already.
+            if c.lost { c.out.clear(); c.lost_code = c.last_code; return true }
+        }
+        if column != 1 { comm_next(mut c, mut readers[of[0]], mut sides[0], p.rest[0], 0, eol, order, alone) }
+        if column != 0 { comm_next(mut c, mut readers[of[1]], mut sides[1], p.rest[1], 1, eol, order, alone) }
+    }
+    // The second of them can't be closed any more.
+    if of[1] == 0 { c.complain("-", 9); return true }
+    if total {
+        for k in 0..3 { c.out.push_u64(counts[k]); c.out.push_bytes(between) }
+        c.out.push_str("total")
+        c.out.push_byte(eol)
+    }
+    // Lost output is told instead.
+    if sides[0].wrong || sides[1].wrong {
+        let code = c.try_flush()
+        if code != 0 { c.lost = true; c.lost_code = code }
+        if !c.lost { c.complain("input is not in sorted order", 0) }
+    }
+    true
+}
+
+priv fn comm_side() -> CommSide { CommSide { line: std.bytes.Bytes.new(), before: std.bytes.Bytes.new() } }
+
+/// Goes on to the next line of a side.
+priv fn comm_next(mut c: Ctx, mut r: Reader, mut s: CommSide, name: [u8], which: u64, eol: u8, order: InOrder, alone: bool) needs { Sys, std.os.Libc } {
+    let last = std.mem.take(mut s.line)
+    s.line = std.mem.take(mut s.before)
+    s.before = move last
+    let next: Option<Line> = try { r.line(mut c, eol)? } catch { std.os.Errno { code } => { c.die(quoted(name, false), code); return } }
+    let .Some(l) = next else { s.any = false; return }
+    s.line.clear()
+    s.line.push_bytes(r.buf.view_range(l.from, l.to))
+    s.any = true
+    if !s.first && !s.wrong && (order == .Always || order == .Alone && alone) && std.bytes.cmp(s.before, s.line) == .Greater {
+        s.wrong = true
+        let m = own(if which == 0 { "file 1 is not in sorted order" } else { "file 2 is not in sorted order" })
+        if order == .Always { c.die(m, 0) }
+        c.warn(m)
+    }
+    s.first = false
+}

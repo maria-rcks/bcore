@@ -186,3 +186,19 @@ priv fn id_value(mut c: Ctx, mode: IdMode, entries: Vec<IdEntry>, number: u64, u
         c.out.push_u64(number)
     }
 }
+
+priv const WHOAMI_HELP: str = "Usage: whoami\nPrint the name of the user this runs for, as id -un does.\n"
+
+pub fn whoami(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let none: [Long; 0] = []
+    let .Some(p) = demand(mut c, 1, b"", none, WHOAMI_HELP, 1) else { return true }
+    if p.rest.len() > 0 { return extra(mut c, p.rest[0], 1) }
+    let users: Vec<IdEntry> = []
+    local_entries(mut c, mut users, false)
+    let uid = Sys.sys_identity(107, 0).to_u64()
+    for u in users { if u.number == uid { c.out.push_bytes(u.name); c.out.push_byte('\n'); return true } }
+    let m = own(b"cannot find name for user ID ")
+    m.push_u64(uid)
+    c.complain(m, 0)
+    true
+}

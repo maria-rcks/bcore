@@ -10,7 +10,7 @@ priv fn truth(mut c: Ctx, status: u8) -> bool needs { Sys, std.os.Libc } {
 }
 
 /// Every name this program answers to, with a space around each.
-priv const MAIN_NAMES: str = " [ base64 basename b2sum cat chmod chown cksum cmp cp cut date df dirname du echo env expr false head id ln ls md5sum mkdir mktemp mv nice nl nproc od printenv printf pwd readlink realpath rm rmdir seq sha1sum sha224sum sha256sum sha384sum sha512sum shasum sleep sort stat tail tee test timeout touch tr true uname uniq wc which xargs "
+priv const MAIN_NAMES: str = " [ b2sum base64 basename cat chmod chown cksum cmp comm cp cut date df dirname dnsdomainname domainname du echo env expand expr false fold head hostname id install join ln ls md5sum mkdir mktemp mv nice nisdomainname nl nohup nproc od paste printenv printf pwd readlink realpath rev rm rmdir seq sha1sum sha224sum sha256sum sha384sum sha512sum shasum shuf sleep sort split stat tac tail tee test timeout touch tr true truncate tty uname unexpand uniq wc which whoami xargs yes ypdomainname "
 
 pub fn main() -> u8 {
     provide { std.sys.Host, Sys, std.os.Libc } {
@@ -90,30 +90,39 @@ priv fn main_open() -> u64 needs { Sys, std.os.Libc } {
     shut
 }
 
+/// One name on each line: bos finds the names of its links here.
 priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
     let name = c.tool.to_str() ?? ""
     match name {
         "[" => test_run(mut c, true)
+        "b2sum" => sums(mut c, .Blake2)
         "base64" => base64(mut c)
         "basename" => basename(mut c)
-        "b2sum" => sums(mut c, .Blake2)
         "cat" => cat(mut c)
         "chmod" => chmod(mut c)
         "chown" => chown(mut c)
         "cksum" => cksum(mut c)
         "cmp" => cmp_run(mut c)
+        "comm" => comm(mut c)
         "cp" => cp(mut c)
         "cut" => cut(mut c)
         "date" => date(mut c)
         "df" => df(mut c)
         "dirname" => dirname(mut c)
+        "dnsdomainname" => hostname(mut c)
+        "domainname" => hostname(mut c)
         "du" => du(mut c)
         "echo" => echo(mut c)
         "env" => env(mut c)
+        "expand" => expand(mut c)
         "expr" => expr(mut c)
         "false" => truth(mut c, 1)
+        "fold" => fold(mut c)
         "head" => head(mut c)
+        "hostname" => hostname(mut c)
         "id" => id_run(mut c)
+        "install" => install(mut c)
+        "join" => join(mut c)
         "ln" => ln(mut c)
         "ls" => ls(mut c)
         "md5sum" => sums(mut c, .Md5)
@@ -121,14 +130,18 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "mktemp" => mktemp(mut c)
         "mv" => mv(mut c)
         "nice" => nice(mut c)
+        "nisdomainname" => hostname(mut c)
         "nl" => nl(mut c)
+        "nohup" => nohup(mut c)
         "nproc" => nproc(mut c)
         "od" => od(mut c)
+        "paste" => paste(mut c)
         "printenv" => printenv(mut c)
         "printf" => printf(mut c)
         "pwd" => pwd(mut c)
         "readlink" => readlink(mut c)
         "realpath" => realpath(mut c)
+        "rev" => rev(mut c)
         "rm" => rm(mut c)
         "rmdir" => rmdir(mut c)
         "seq" => seq(mut c)
@@ -138,9 +151,12 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "sha384sum" => sums(mut c, .Sha384)
         "sha512sum" => sums(mut c, .Sha512)
         "shasum" => shasum(mut c)
+        "shuf" => shuf(mut c)
         "sleep" => sleep(mut c)
         "sort" => sort(mut c)
+        "split" => split(mut c)
         "stat" => stat_run(mut c)
+        "tac" => tac(mut c)
         "tail" => tail(mut c)
         "tee" => tee(mut c)
         "test" => test_run(mut c, false)
@@ -148,11 +164,17 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "touch" => touch(mut c)
         "tr" => tr(mut c)
         "true" => truth(mut c, 0)
+        "truncate" => truncate(mut c)
+        "tty" => tty(mut c)
         "uname" => uname(mut c)
+        "unexpand" => unexpand(mut c)
         "uniq" => uniq(mut c)
         "wc" => wc(mut c)
         "which" => which(mut c)
+        "whoami" => whoami(mut c)
         "xargs" => xargs(mut c)
+        "yes" => yes(mut c)
+        "ypdomainname" => hostname(mut c)
         _ => false
     }
 }

@@ -1,0 +1,309 @@
+/// `expand` and `unexpand`: tabs into blanks, and the other way round.
+namespace bcore
+
+priv const EXPAND_HELP: str = "Usage: expand [OPTION]... [FILE]...\nWrite each FILE, or standard input for none or -, with blanks instead of tabs.\n\n  -i, --initial  only those at the start of lines\n  -t, --tabs=N  a tab stop every N columns (8)\n  -t, --tabs=LIST  stops at these columns. The last may be /N for one at each multiple of N from there on,\n                   or +N for one every N columns behind the last\n"
+priv const UNEXPAND_HELP: str = "Usage: unexpand [OPTION]... [FILE]...\nWrite each FILE, or standard input for none or -, with tabs instead of blanks.\n\n  -a, --all  all blanks, not only those at the start of lines; --first-only  only those, whatever else is said\n  -t, --tabs=N  a tab stop every N columns (8), and -a\n  -t, --tabs=LIST  stops at these columns. The last may be /N for one at each multiple of N from there on,\n                   or +N for one every N columns behind the last\n"
+
+/// Where tabs lead: a list, and what comes behind it.
+priv struct Tabs { stops: Vec<u64> = [], every: u64 = 0, more: u64 = 0, wrong: bool = false }
+
+/// The text of an option that is a digit with something behind it, or else its value.
+priv fn tabs_digits(h: Hit) -> std.bytes.Bytes {
+    let v = std.bytes.Bytes.new()
+    if h.id >= '0' && h.id <= '9' { v.push_byte(h.id) }
+    if h.value is .Some(x) { v.push_bytes(x) }
+    v
+}
+
+/// Takes a list apart. All that is wrong with it is told, and then the call ends.
+priv fn tabs_read(mut c: Ctx, mut t: Tabs, text: [u8]) needs { Sys, std.os.Libc } {
+    let digits: u64 = 0
+    let some = false
+    // `/` or `+` in front of the number at hand.
+    let kind: u8 = 0
+    let value: u64 = 0
+    let good = true
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text[i]
+        if b == ',' || b == ' ' || b == '\t' {
+            if some && !tabs_add(mut c, mut t, kind, value) { good = false; break }
+            some = false
+        } else if b == '/' || b == '+' {
+            if some {
+                let m = own(if b == '/' { "'/' specifier not at start of number: " } else { "'+' specifier not at start of number: " })
+                m.push_bytes(said(text[i..]))
+                c.complain(m, 0)
+                good = false
+            }
+            kind = b
+        } else if b >= '0' && b <= '9' {
+            if !some { value = 0; some = true; digits = i }
+            let v = (b - '0').to_u64()
+            if value > (std.u64.MAX - v) / 10 {
+                let end = lines_digits(text, digits)
+                let m = own(b"tab stop is too large ")
+                m.push_bytes(said(text[digits..end]))
+                c.complain(m, 0)
+                good = false
+                i = end - 1
+            } else { value = value * 10 + v }
+        } else {
+            let _ = misread(mut c, "tab size contains invalid character(s): ", text[i..], 0)
+            good = false
+            break
+        }
+        i += 1
+    }
+    if good && some { good = tabs_add(mut c, mut t, kind, value) }
+    if !good { t.wrong = true }
+}
+
+priv fn tabs_add(mut c: Ctx, mut t: Tabs, kind: u8, value: u64) -> bool needs { Sys, std.os.Libc } {
+    if kind == 0 { t.stops.push(value); return true }
+    if kind == '/' && t.every > 0 || kind == '+' && t.more > 0 {
+        c.complain(if kind == '/' { "'/' specifier only allowed with the last value" } else { "'+' specifier only allowed with the last value" }, 0)
+        return false
+    }
+    if kind == '/' { t.every = value } else { t.more = value }
+    true
+}
+
+/// Whether the stops can be used. Fills in the usual ones.
+priv fn tabs_ready(mut c: Ctx, mut t: Tabs) -> bool needs { Sys, std.os.Libc } {
+    let last: u64 = 0
+    for s in t.stops {
+        if s == 0 { c.complain("tab size cannot be 0", 0); return false }
+        if s <= last { c.complain("tab sizes must be ascending", 0); return false }
+        last = s
+    }
+    if t.every > 0 && t.more > 0 { c.complain("'/' specifier is mutually exclusive with '+'", 0); return false }
+    if t.every == 0 && t.more == 0 && t.stops.len() <= 1 {
+        t.every = if t.stops.len() == 1 { t.stops[0] } else { 8 }
+        t.stops.clear()
+    }
+    true
+}
+
+/// The stop behind a column, or `None` behind the last. `k` only goes forward in a line.
+@inline
+priv fn tabs_next(t: Tabs, column: u64, mut k: u64) -> Option<u64> {
+    while k < t.stops.len() {
+        if t.stops[k] > column { return .Some(t.stops[k]) }
+        k += 1
+    }
+    if t.every > 0 { return .Some(column + (t.every - column % t.every)) }
+    if t.more > 0 {
+        let end = if t.stops.len() > 0 { t.stops[t.stops.len() - 1] } else { 0 }
+        return .Some(column + (t.more - (column - end) % t.more))
+    }
+    .None
+}
+
+pub fn expand(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [Long { name: "initial", takes: .Nothing, id: 'i' }, Long { name: "tabs", takes: .Value, id: 't' }]
+    let shorts = own(b"it:")
+    shorts.push_str(DIGITS)
+    let p = demand_part(c, 1, shorts, longs)
+    let t = Tabs {}
+    let whole = true
+    for h in p.hits {
+        if h.id == 'i' { whole = false; continue }
+        tabs_read(mut c, mut t, tabs_digits(h))
+        if t.wrong { return true }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, EXPAND_HELP, 1) }
+    if !tabs_ready(mut c, mut t) { return true }
+    tabs_files(mut c, p.rest, TabsRun { t, whole, back: false })
+}
+
+pub fn unexpand(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [Long { name: "all", takes: .Nothing, id: 'a' }, Long { name: "first-only", takes: .Nothing, id: 'f' }, Long { name: "tabs", takes: .Value, id: 't' }]
+    let shorts: [u8] = b",0123456789at:"
+    let p = demand_part(c, 1, shorts, longs)
+    let t = Tabs {}
+    let whole = false
+    let first = false
+    let some = false
+    let value: u64 = 0
+    for h in p.hits {
+        match h.id {
+            'a' => whole = true
+            'f' => first = true
+            't' => { whole = true; tabs_read(mut c, mut t, h.value ?? own(b"")); if t.wrong { return true } }
+            ',' => { if some { t.stops.push(value) }; some = false }
+            _ => {
+                if !some { value = 0; some = true }
+                let v = (h.id - '0').to_u64()
+                if value > (std.u64.MAX - v) / 10 { c.complain("tab stop value is too large", 0); return true }
+                value = value * 10 + v
+            }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, UNEXPAND_HELP, 1) }
+    if first { whole = false }
+    if some { t.stops.push(value) }
+    if !tabs_ready(mut c, mut t) { return true }
+    tabs_files(mut c, p.rest, TabsRun { t, whole, back: true })
+}
+
+/// What to do, and where in a line the next byte is: files follow each other as if they were one.
+priv struct TabsRun {
+    t: Tabs, whole: bool, back: bool
+    column: u64 = 0, k: u64 = 0
+    /// Tabs are still turned in this line.
+    turns: bool = true
+    /// Blanks not yet printed, whether the last byte was one, and whether the first of them ends at a stop.
+    held: std.bytes.Bytes = std.bytes.Bytes.new(), blank: bool = true, edge: bool = false
+}
+
+priv fn tabs_files(mut c: Ctx, names: Vec<std.bytes.Bytes>, move r: TabsRun) -> bool needs { Sys, std.os.Libc } {
+    let all = names.clone()
+    if all.len() == 0 { all.push(own(b"-")) }
+    let buf = std.bytes.Bytes.new()
+    let stdin = false
+    for name in all {
+        if std.bytes.eq(name, b"-") { stdin = true }
+        let .Open(fd) = c.open(name, .Bare) else { continue }
+        let code: i32 = try {
+            while fill(mut buf, fd, 65536)? > 0 {
+                if r.back { tabs_make(mut c, mut r, buf) } else { tabs_spread(mut c, mut r, buf) }
+                c.tick(fd)
+            }
+            0
+        } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain(quoted(name, false), code) }
+        c.close(fd)
+    }
+    if r.held.len() > 0 { c.put(r.held) }
+    if stdin && c.shut & 1 != 0 { c.complain("-", 9) }
+    true
+}
+
+priv fn tabs_spread(mut c: Ctx, mut r: TabsRun, d: [u8]) needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    while at < d.len() {
+        if !r.turns {
+            let e = std.bytes.find_byte(d, at, d.len(), '\n')
+            c.put(d[at..e])
+            at = e
+            if e == d.len() { return }
+        }
+        let b = d[at]
+        if b == '\n' {
+            c.out.push_byte(b)
+            c.room()
+            r.column = 0
+            r.k = 0
+            r.turns = true
+            at += 1
+            continue
+        }
+        if b == '\t' {
+            at += 1
+            let to = tabs_next(r.t, r.column, mut r.k) ?? r.column + 1
+            while r.column < to {
+                let n = if to - r.column < 64 { to - r.column } else { 64 }
+                c.out.push_bytes("                                                                "[..n])
+                c.room()
+                r.column += n
+            }
+            continue
+        }
+        if b == 8 {
+            c.out.push_byte(b)
+            c.room()
+            if r.column > 0 { r.column -= 1 }
+            r.k = 0
+            if !r.whole { r.turns = false }
+            at += 1
+            continue
+        }
+        let from = at
+        while at < d.len() && d[at] != '\t' && d[at] != '\n' && d[at] != 8 && (r.whole || d[at] == ' ') { at += 1 }
+        if at == from { r.turns = false; continue }
+        r.column += at - from
+        c.put(d[from..at])
+    }
+}
+
+/// Blanks are held until it is known what they lead to.
+priv fn tabs_make(mut c: Ctx, mut r: TabsRun, d: [u8]) needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    while at < d.len() {
+        if !r.turns {
+            let e = std.bytes.find_byte(d, at, d.len(), '\n')
+            c.put(d[at..e])
+            at = e
+            if e == d.len() { return }
+        }
+        let b = d[at]
+        at += 1
+        let blank = b == ' ' || b == '\t'
+        if blank {
+            let to = tabs_next(r.t, r.column, mut r.k)
+            if to is .Some(stop) {
+                if b == '\t' {
+                    r.column = stop
+                    // Whatever blanks came before are part of the tab.
+                    r.held.clear()
+                    if r.edge { r.held.push_byte('\t') }
+                } else {
+                    r.column += 1
+                    if !(r.blank && r.column == stop) {
+                        // One blank alone in front of a stop stays, unless another one follows.
+                        if r.column == stop { r.edge = true }
+                        r.held.push_byte(b)
+                        r.blank = true
+                        continue
+                    }
+                    // This one reaches the stop, with others before it.
+                    r.held.clear()
+                    if r.edge { r.held.push_byte('\t') }
+                }
+                c.out.push_bytes(r.held)
+                r.held.clear()
+                r.edge = false
+                c.out.push_byte('\t')
+                c.room()
+                r.blank = true
+                continue
+            }
+            r.turns = false
+        } else if b == 8 {
+            if r.column > 0 { r.column -= 1 }
+            r.k = 0
+        } else { r.column += 1 }
+        if r.held.len() > 0 {
+            if r.held.len() > 1 && r.edge { r.held = tabs_edged(r.held) }
+            c.put(r.held)
+            r.held.clear()
+        }
+        r.edge = false
+        r.blank = blank
+        c.out.push_byte(b)
+        c.room()
+        if b == '\n' {
+            r.column = 0
+            r.k = 0
+            r.turns = true
+            r.blank = true
+            continue
+        }
+        if !blank && !r.whole { r.turns = false }
+        // Text without anything to turn goes in one piece.
+        if r.turns && !blank {
+            let from = at
+            while at < d.len() && d[at] != ' ' && d[at] != '\t' && d[at] != '\n' && d[at] != 8 { at += 1 }
+            r.column += at - from
+            c.put(d[from..at])
+        }
+    }
+}
+
+/// Of several blanks, the first of which ends at a stop, that one becomes a tab.
+priv fn tabs_edged(held: [u8]) -> std.bytes.Bytes {
+    let b = own(b"\t")
+    b.push_bytes(held[1..])
+    b
+}

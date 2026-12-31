@@ -863,3 +863,83 @@ pub fn timeout(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
     c.status = if late && !keep && died != SIGKILL { 124 } else { (128 + died).to_u8() }
     true
 }
+
+// nohup
+
+priv const NOHUP_HELP: str = "Usage: nohup COMMAND [WORD]...\nRun COMMAND so that it goes on when the terminal closes.\nIt gets no input from a terminal, and what it would write there goes to nohup.out, here or in $$HOME.\nThe status is that of COMMAND, 125 if nohup fails, 126 or 127 if COMMAND can't be started.\n"
+
+pub fn nohup(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let none: [Long; 0] = []
+    let failed: u8 = if env_get("POSIXLY_CORRECT\0") is .Some(_) { 127 } else { 125 }
+    c.werr_status = failed.to_i32()
+    let .Some(p) = demand(mut c, 1, b"+", none, NOHUP_HELP, failed) else { return true }
+    if p.rest.len() == 0 { return usage(mut c, "missing operand", failed) }
+    let no_in = Sys.sys_isatty(0) == 1
+    let to_file = Sys.sys_isatty(1) == 1
+    let no_err = Sys.sys_isatty(2) == 1
+    if no_in {
+        // It can only be written to, so reading fails at once.
+        let fd = files_open(HERE, "/dev/null", O_WRONLY, 0)
+        let code: i32 = if fd < 0 { -fd } else { try { Sys.sys_dup2(fd, 0)?; 0 } catch { std.os.Errno { code } => code } }
+        if fd > 0 { let _ = Sys.sys_close(fd) }
+        if code != 0 { c.complain("failed to render standard input unusable", code); c.status = failed; return true }
+        if !to_file && !no_err { nohup_say(c, "ignoring input", failed) }
+    }
+    // A message of ours still has to reach the terminal once the command's go elsewhere.
+    let loud: i32 = 2
+    // Where the command's messages go. An output that was closed stays so.
+    let target: i32 = 1
+    if to_file || no_err && c.shut & 2 != 0 {
+        let name = own(b"nohup.out")
+        let mask = Sys.sys_umask(0x7f)
+        let fd = files_open(HERE, name, O_WRONLY | O_CREAT | O_APPEND, 0x180)
+        if fd < 0 {
+            let first = -fd
+            let home = own(b"")
+            if env_get("HOME\0") is .Some(v) {
+                home = v.clone()
+                files_join(mut home, name)
+                fd = files_open(HERE, home, O_WRONLY | O_CREAT | O_APPEND, 0x180)
+            }
+            if fd < 0 {
+                c.complain(named("failed to open ", name), first)
+                if home.len() > 0 { c.complain(named("failed to open ", home), -fd) }
+                c.status = failed
+                return true
+            }
+            name = move home
+        }
+        let _ = Sys.sys_umask(mask)
+        if to_file {
+            let _ = try { Sys.sys_dup2(fd, 1)? } catch { std.os.Errno { code } => { c.complain("failed to redirect standard output", code); c.status = failed; return true } }
+            if fd != 1 { let _ = Sys.sys_close(fd) }
+        } else { target = fd }
+        nohup_say(c, named(if no_in { "ignoring input and appending output to " } else { "appending output to " }, name), failed)
+    }
+    if no_err {
+        // 1030 is F_DUPFD_CLOEXEC, which takes the lowest number from 3 on.
+        loud = Sys.sys_fd_copy(2, 1030, 3)
+        if !to_file { nohup_say(c, if no_in { "ignoring input and redirecting stderr to stdout" } else { "redirecting stderr to stdout" }, failed) }
+        let _ = try { Sys.sys_dup2(target, 2)? } catch { std.os.Errno { code } => { c.complain("failed to redirect standard error", code); c.status = failed; return true } }
+    }
+    let _ = Sys.sys_signal(SIGHUP, 1)
+    let code = launch_become(p.rest[0], p.rest, 0, .None, env_get("PATH\0"))
+    if loud > 2 { let _ = try { Sys.sys_dup2(loud, 2)? } catch { std.os.Errno { code } => code } }
+    let m = named("failed to run command ", p.rest[0])
+    m.push_str(": ")
+    m.push_str(reason(code))
+    nohup_say(c, m, failed)
+    c.status = if code == ENOENT { 127 } else { 126 }
+    true
+}
+
+/// A note that has to be written: if it can't be, the command doesn't run.
+priv fn nohup_say(c: Ctx, text: [u8], failed: u8) needs { Sys, std.os.Libc } {
+    let m = c.words[0].clone()
+    if std.bytes.rfind_byte(m, '/') is .Some(k) { m.consume(k + 1) }
+    m.push_str(": ")
+    m.push_bytes(text)
+    m.push_byte('\n')
+    let code: i32 = try { write_all(2, m)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 { Sys.sys_exit(failed.to_i32()) }
+}

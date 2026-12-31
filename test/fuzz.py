@@ -166,8 +166,33 @@ def g_test(r):
     one = lambda: ["-" + r.choice("bcdefghkLnOGNprsStuwxzqv"), o()]
     e = lambda k=0: r.choice([two, one, one, lambda: [o()], lambda: ["!"] + e(k + 1), lambda: ["("] + e(k + 1) + [")"], lambda: e(k + 1) + [r.choice(["-a", "-o"])] + e(k + 1), lambda: ["-l", o()] + two()[1:], lambda: two()[:2] + ["-l", o()]])() if k < 4 else [o()]
     return e()
+def g_number(r, most=30): return str(r.randrange(1, most)) if r.random() < .85 else r.choice(["0", "-1", "x", "", "18446744073709551616", "18446744073709551615", " 3", "+4", "1k"])
+def g_fold(r): return flat(some(r, [lambda: ["-w", g_number(r)], lambda: "--width=" + g_number(r), lambda: "-" + g_number(r), "-s", "-b", "-sb", "--spaces", "-x"], 3)) + files(r)
+def g_stops(r):
+    if r.random() < .5: return str(r.randrange(1, 12))
+    if r.random() < .6: return r.choice([",", " ", ", "]).join(map(str, sorted(r.sample(range(1, 60), r.choice([2, 3, 5]))))) + (r.choice([",/", "/", ",+", ",/0,", "+", " /"]) + str(r.randrange(9)) if r.random() < .5 else "")
+    return "".join(r.choice("0123456789,,/+ x") for _ in range(r.choice([1, 2, 4, 6])))
+def g_expand(r): return flat(some(r, [lambda: ["-t", g_stops(r)], lambda: "-" + g_stops(r), lambda: "--tabs=" + g_stops(r), "-i", "--initial"], 3)) + files(r)
+def g_unexpand(r): return flat(some(r, [lambda: ["-t", g_stops(r)], lambda: "-" + g_stops(r), "-a", "--first-only", "--all"], 3)) + files(r)
+def g_paste(r): return flat(some(r, [lambda: ["-d", r.choice([",", ",;", "", "\\0", "\\n", "a\\0b", "é", "\\t\\\\", "x\\", "\\q"])], "-s", "-z", "--serial"], 2)) + files(r)
+def g_comm(r): return flat(some(r, ["-1", "-2", "-3", "-12", "-z", "--total", "--check-order", "--nocheck-order", lambda: "--output-delimiter=" + r.choice(["", ",", "ab"])], 3)) + (files(r) + files(r))[:2]
+def g_join(r):
+    f = lambda: r.choice(["1", "1", "2", "3", "0", "x", "18446744073709551616"])
+    return flat(some(r, ["-i", "-z", "--check-order", "--nocheck-order", "--header", lambda: "-a" + r.choice("1123"), lambda: "-v" + r.choice("12"), lambda: ["-e", r.choice(["E", "", "--"])], lambda: ["-t", r.choice([":", ",", " ", "", "\\0", "\t", "a", "é", "ab"])],
+                         lambda: ["-1", f()], lambda: ["-2", f()], lambda: ["-j", f()], ["-j1", "2"], lambda: ["-o", r.choice(["auto", "0", "1.1", "1.2,2.2", "0,1.1,2.1", "2.2 1.3", "1.1,", "3.1", "0 1.2 2.3 1.9"])]], 4)) + [x for x in (files(r) + files(r))[:2] if x != "-"]
+def g_shuf(r):
+    o = flat(some(r, [lambda: ["-n", g_number(r, 50)], "-z", ["-r", "-n", "20"], "--repeat"], 2)) + ["--random-source=" + r.choice(["f1", "f2", "f3", "b64", "empty", "missing"])]
+    return o + ([] if "-n" in o else ["-n", "30"]) + r.choice([files(r)[:1], files(r)[:1], ["-e"] + files(r, 0), ["-i", r.choice(["1-10", "0-255", "1-257", "5-5", "1-100000", "0-4294967296", "0-9223372036854775807", "3-1", "2-1", "x", "1-"])]])
+def g_tac(r):
+    # Patterns see blocks of 8 KB in the original, so with large files a line can end elsewhere there.
+    if r.random() < .3: return ["-r", "-s", r.choice(["a", "b", "X+", "XX*", "[ab]", "[^a]", ".", "a\\|b", "\\(a\\)\\1", "x*", "a?b", "[a-c][0-9]*", "\\(ab\\)*", "[a", "a\\", "\\(", "a\\{2\\}"])] + some(r, ["-b"]) + ["it's"]
+    return flat(some(r, ["-b", "--before", lambda: ["-s", r.choice(["a", "", "\n\n", "aa", "b ", "é", ":", "ab"])]], 2)) + files(r)
+def g_rev(r): return some(r, ["-0", "--zero", "-x"], 1) + files(r)
+def g_whoami(r): return some(r, ["x", "--", "-x", "--foo"], 2)
+def g_tty(r): return some(r, ["-s", "--silent", "--quiet", "x", "-x"], 2)
+def g_nohup(r): return some(r, ["--", "-x"], 1) + r.choice([[], ["nosuch"], ["./f1"], ["./dir"], [""], ["sh", "-c", "echo a; echo b >&2; exit 5"], ["cat"], ["./scr", "x"]])
 globals()["g_["] = lambda r: g_test(r) + (["]"] if r.random() < .95 else [])
-GEN = {k[2:]: v for k, v in list(globals().items()) if k.startswith("g_") and k not in ("g_paths", "g_run", "g_check")}
+GEN = {k[2:]: v for k, v in list(globals().items()) if k.startswith("g_") and k not in ("g_paths", "g_run", "g_check", "g_number", "g_stops")}
 LOCALES = [{}, {"TZ": "America/New_York"}, {"TZ": "Asia/Kolkata"}, {"TZ": "Foo/Bar"}, {"LC_ALL": "C", "A": "0", "B": "b"}, {"LC_ALL": "C.UTF-8"}, {"LANG": "C.UTF-8"}, {"LANG": "en_US.UTF-8"}, {"LC_ALL": "xx_YY.UTF-8"}, {"LANG": "C.UTF-8", "LC_TIME": "xx_YY.UTF-8"}, {"LC_CTYPE": "C.UTF-8", "LANG": "xx_YY"},
            {"LC_COLLATE": "en_US.UTF-8"}, {"LC_CTYPE": "C", "LANG": "en_US.UTF-8"}, {"LC_COLLATE": "C", "LANG": "en_US.UTF-8"}, {"LC_NUMERIC": "de_DE.UTF-8"}, {"LC_TIME": "de_DE.UTF-8", "LANG": "C"}, {"LC_CTYPE": "en_US.iso88591"}, {"POSIXLY_CORRECT": "1"}, {"POSIXLY_CORRECT": "", "LC_ALL": "C.UTF-8"}]
 
@@ -228,7 +253,12 @@ def work(a):
                 # How far `sort -c` or a failed read got into a file is nobody's business.
                 if t == "sort" or full: g, o = g[:3], o[:3]
                 # Whether `nl` knows why a write failed depends on which of stdio's buffers it was.
-                if t == "nl" and full and len(g) > 2 and isinstance(g[2], bytes): g, o = ((x[0], x[1], x[2].replace(b": No space left on device", b"")) for x in (g, o))
+                if t in ("nl", "comm", "join", "tac") and full and len(g) > 2 and isinstance(g[2], bytes): g, o = ((x[0], x[1], x[2].replace(b": No space left on device", b"")) for x in (g, o))
+                # util-linux joins a line of 8191 letters, or twice that and so on, with the next. How far some read before they failed shows nothing.
+                if t == "rev" and any(len(x) >= 8191 for x in b"\n".join([*data.values(), inp]).replace(b"\0", b"\n").split(b"\n")): continue
+                if t in ("rev", "tac", "join", "comm", "shuf"): g, o = g[:3], o[:3]
+                # The original can't take a line of 64 KB.
+                if t == "tac" and isinstance(g[2], bytes) and b"memory exhausted" in g[2]: continue
                 # The signal reaches a command twice, by itself and with its group. Whether a trap runs once or twice is a matter of luck.
                 if t == "timeout": g, o = ((x[0], x[1].replace(b"got\ngot\n", b"got\n")) + x[2:] if isinstance(x[1], bytes) else x for x in (g, o))
                 # Help texts are our own.

@@ -1,0 +1,133 @@
+/// `paste`: the lines of several files side by side, or those of each file in one line.
+namespace bcore
+
+priv const PASTE_HELP: str = "Usage: paste [OPTION]... [FILE]...\nWrite lines made of the first lines of all FILEs, then of the second ones, and so on. - or no FILE is standard input.\n\n  -d, --delimiters=LIST  letters to put between them in turn, instead of tabs; \\0 is none\n  -s, --serial  a line for each FILE, with all of its lines\n  -z, --zero-terminated  lines end in a NUL\n"
+
+pub fn paste(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "delimiters", takes: .Value, id: 'd' }, Long { name: "serial", takes: .Nothing, id: 's' },
+        Long { name: "zero-terminated", takes: .Nothing, id: 'z' },
+    ]
+    let .Some(p) = demand(mut c, 1, b"d:sz", longs, PASTE_HELP, 1) else { return true }
+    let list = own(b"\t")
+    let serial = false
+    let eol: u8 = '\n'
+    for h in p.hits {
+        match h.id {
+            'd' => { list = h.value.clone() ?? own(b"") }
+            's' => serial = true
+            _ => eol = 0
+        }
+    }
+    // Each entry is one byte, or 256 for nothing at all.
+    let gaps: Vec<u32> = []
+    let at: u64 = 0
+    while at < list.len() {
+        let b = list.byte(at)
+        at += 1
+        if b != '\\' { gaps.push(b.to_u32()); continue }
+        if at == list.len() {
+            let m = own(b"delimiter list ends with an unescaped backslash: ")
+            m.push_bytes(paste_shown(list))
+            c.complain(m, 0)
+            return true
+        }
+        let e = list.byte(at)
+        at += 1
+        gaps.push(match e { '0' => 256, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, _ => e.to_u32() })
+    }
+    if gaps.len() == 0 { gaps.push(256) }
+    if p.rest.len() == 0 { p.rest.push(own(b"-")) }
+    let stdin = false
+    for name in p.rest { if std.bytes.eq(name, b"-") { stdin = true } }
+    let fine = true
+    if serial { paste_serial(mut c, p.rest, gaps, eol) } else { fine = paste_side(mut c, p.rest, gaps, eol) }
+    // Closing it fails as well.
+    if stdin && c.shut & 1 != 0 && fine { c.complain("-", 9) }
+    true
+}
+
+/// A text in C's way, with quotes only where something in it has to be spelled out.
+priv fn paste_shown(text: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let utf8 = utf8_locale() ?? true
+    let b = own(b"\"")
+    let odd = false
+    let i: u64 = 0
+    while i < text.len() {
+        let n = quote_shown(text, i, utf8)
+        if n == 0 { odd = true; quote_code(mut b, text[i]); i += 1; continue }
+        if text[i] == '"' { odd = true }
+        if text[i] == '"' || text[i] == '\\' { b.push_byte('\\') }
+        b.push_bytes(text[i..i + n])
+        i += n
+    }
+    b.push_byte('"')
+    if odd { b } else { own(text) }
+}
+
+priv fn paste_serial(mut c: Ctx, names: Vec<std.bytes.Bytes>, gaps: Vec<u32>, eol: u8) needs { Sys, std.os.Libc } {
+    for name in names {
+        let .Open(fd) = c.open(name, .Bare) else { continue }
+        let r = Reader.new(fd)
+        let n: u64 = 0
+        let code: i32 = try {
+            while r.line(mut c, eol)? is .Some(l) {
+                if n > 0 { let g = gaps[(n - 1) % gaps.len()]; if g < 256 { c.out.push_byte(g.to_u8()) } }
+                c.put(r.buf.view_range(l.from, l.to))
+                n += 1
+            }
+            0
+        } catch { std.os.Errno { code } => code }
+        c.out.push_byte(eol)
+        c.room()
+        if code != 0 { c.complain(quoted(name, false), code) }
+        c.close(fd)
+    }
+}
+
+/// False if it can't begin.
+priv fn paste_side(mut c: Ctx, names: Vec<std.bytes.Bytes>, gaps: Vec<u32>, eol: u8) -> bool needs { Sys, std.os.Libc } {
+    let readers: Vec<Reader> = []
+    // Every `-` is the same input. The reader of each column, or none any more.
+    let columns: Vec<u64> = []
+    let gone: u64 = std.u64.MAX
+    let stdin = gone
+    for name in names {
+        if std.bytes.eq(name, b"-") && stdin != gone { columns.push(stdin); continue }
+        let .Open(fd) = c.open(name, .Bare) else { return false }
+        if fd == 0 { stdin = readers.len() }
+        columns.push(readers.len())
+        readers.push(Reader.new(fd))
+    }
+    // One of the files got its number.
+    if stdin != gone && readers.len() > 1 && c.shut & 1 != 0 { c.complain("standard input is closed", 0); return false }
+    let left = columns.len()
+    while left > 0 {
+        // Nothing is printed before a column has a line. Until then only the gaps are counted.
+        let any = false
+        for k in 0..columns.len() {
+            let line: Option<Line> = .None
+            if columns[k] != gone {
+                let code: i32 = try { line = readers[columns[k]].line(mut c, eol)?; 0 } catch { std.os.Errno { code } => code }
+                if code != 0 { c.complain(quoted(names[k], false), code) }
+            }
+            if line is .Some(l) {
+                if !any { any = true; for g in 0..k { paste_gap(mut c, gaps, g) } }
+                c.put(readers[columns[k]].buf.view_range(l.from, l.to))
+            } else if columns[k] != gone {
+                if columns[k] != stdin { c.close(readers[columns[k]].fd) }
+                columns[k] = gone
+                left -= 1
+            }
+            if any && k + 1 < columns.len() { paste_gap(mut c, gaps, k) }
+        }
+        if any { c.out.push_byte(eol); c.room() }
+    }
+    true
+}
+
+@inline
+priv fn paste_gap(mut c: Ctx, gaps: Vec<u32>, k: u64) {
+    let g = gaps[if k < gaps.len() { k } else { k % gaps.len() }]
+    if g < 256 { c.out.push_byte(g.to_u8()) }
+}

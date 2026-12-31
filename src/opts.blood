@@ -12,6 +12,9 @@ pub struct Hit { id: u8, value: Option<std.bytes.Bytes> }
 /// The options and the operands, each in the order given.
 pub struct Parsed { hits: Vec<Hit>, rest: Vec<std.bytes.Bytes>, broken: bool = false }
 
+/// The option an operand counts as where a list of letters begins with `-`: then the order of both is kept.
+pub const OPERAND: u8 = 1
+
 /// Reads `words` without the first `skip`. `shorts` is a list as `getopt` takes it. `None` is for what the
 /// original has to answer: all that it refuses, `--help` and `--version`.
 pub fn parse(words: Vec<std.bytes.Bytes>, skip: u64, shorts: [u8], longs: [Long]) -> Option<Parsed> needs { Sys, std.os.Libc } {
@@ -29,6 +32,7 @@ priv fn opts_read(words: Vec<std.bytes.Bytes>, skip: u64, shorts: [u8], longs: [
         let w: [u8] = words[i]
         i += 1
         if ended || w.len() < 2 || w[0] != '-' {
+            if !ended && shorts.len() > 0 && shorts[0] == '-' { p.hits.push(Hit { id: OPERAND, value: .Some(own(w)) }); continue }
             p.rest.push(own(w))
             if early { ended = true }
             continue
@@ -70,11 +74,11 @@ priv fn opts_read(words: Vec<std.bytes.Bytes>, skip: u64, shorts: [u8], longs: [
 }
 
 /// Whether options end at the first operand: because the tool runs a command, or because the user wants what POSIX says.
-priv fn opts_early(shorts: [u8]) -> bool needs { Sys, std.os.Libc } { shorts.len() > 0 && shorts[0] == '+' || Sys.sys_getenv(b"POSIXLY_CORRECT\0") != 0 }
+priv fn opts_early(shorts: [u8]) -> bool needs { Sys, std.os.Libc } { shorts.len() > 0 && shorts[0] == '+' || !(shorts.len() > 0 && shorts[0] == '-') && Sys.sys_getenv(b"POSIXLY_CORRECT\0") != 0 }
 
 /// What the letter takes, or `None` if it isn't in the list.
 priv fn opts_short(shorts: [u8], letter: u8) -> Option<Takes> {
-    let at: u64 = if shorts.len() > 0 && shorts[0] == '+' { 1 } else { 0 }
+    let at: u64 = if shorts.len() > 0 && (shorts[0] == '+' || shorts[0] == '-') { 1 } else { 0 }
     while at < shorts.len() {
         let id = shorts[at]
         let marks: u64 = 0
@@ -125,6 +129,54 @@ pub fn count_of(text: [u8]) -> Option<u64> {
     if at == first { return .None }
     let unit = opts_unit(text[at..])?
     .Some(if huge || n > std.u64.MAX / unit { std.u64.MAX } else { n * unit })
+}
+
+/// A whole number with a unit behind it. `far` says that it is too large for 64 bits, which leaves the largest number.
+@derive(Copy)
+pub struct Amount { good: bool = false, minus: bool = false, far: bool = false, n: u64 = 0 }
+
+/// Reads a number whose unit is one of the letters `units`. A unit alone counts once.
+pub fn amount_of(text: [u8], units: str) -> Amount {
+    let a = Amount {}
+    let at: u64 = 0
+    while at < text.len() && std.bytes.is_space(text[at]) { at += 1 }
+    if at < text.len() && (text[at] == '-' || text[at] == '+') { a.minus = text[at] == '-'; at += 1 }
+    let first = at
+    while at < text.len() && text[at] >= '0' && text[at] <= '9' {
+        let v = (text[at] - '0').to_u64()
+        if a.far || a.n > (std.u64.MAX - v) / 10 { a.far = true } else { a.n = a.n * 10 + v }
+        at += 1
+    }
+    if at == first {
+        if first > 0 || text.len() == 0 { return a }
+        a.n = 1
+    }
+    if at < text.len() {
+        if std.bytes.find_byte(units, 0, units.len(), text[at]) == units.len() { return a }
+        let unit: u64 = 1
+        if at + 1 == text.len() && (text[at] == 'b' || text[at] == 'B' || text[at] == 'c' || text[at] == 'w') { unit = match text[at] { 'b' => 512, 'B' => 1024, 'c' => 1, _ => 2 } } else {
+            // `opts_unit` knows no `KD`, an old way to write `KB`, nor all small letters.
+            let rest = own(text[at..])
+            if rest.len() == 2 && rest.byte(1) == 'D' { rest.truncate(1); rest.push_byte('B') }
+            let big = rest.byte(0)
+            let known = std.bytes.Bytes.new()
+            known.push_byte(if big == 'g' { 'G' } else if big == 't' { 'T' } else { big })
+            known.push_bytes(rest.view_range(1, rest.len()))
+            let .Some(u) = opts_unit(known) else { return a }
+            unit = u
+        }
+        if a.n > 0 && a.n > std.u64.MAX / unit { a.far = true } else { a.n *= unit }
+    }
+    if a.far { a.n = std.u64.MAX }
+    a.good = true
+    a
+}
+
+/// `extra operand 'x'` and the hint. Always true.
+pub fn extra(mut c: Ctx, word: [u8], status: u8) -> bool needs { Sys, std.os.Libc } {
+    let m = own(b"extra operand ")
+    m.push_bytes(said(word))
+    usage(mut c, m, status)
 }
 
 /// How much a unit stands for, 1 if there is none.
@@ -255,6 +307,8 @@ priv fn opts_refused(mut c: Ctx, skip: u64, shorts: [u8], longs: [Long], help: s
             }
         }
     }
+    // `hostname` isn't GNU's: its hint is all of its help, among the output.
+    if std.bytes.eq(help, HOST_HELP) { c.full_name = true; c.complain(m, 0); c.put(help); c.status = status; return }
     // `getopt` names the program as it was called.
     c.full_name = true
     let _ = info_try(mut c, mut m)

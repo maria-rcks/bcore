@@ -120,7 +120,8 @@ priv fn info_try(mut c: Ctx, mut message: std.bytes.Bytes) -> bool needs { Sys, 
     message.push_str("Try '")
     // GNU keeps argv[0] in the option error but strips libtool's /.libs/ and lt- in the hint.
     let name = c.words[0].view_of()
-    let from: u64 = 0
+    // util-linux only gives the last part of the name there.
+    let from: u64 = if std.bytes.eq(c.tool, b"rev") && std.bytes.rfind_byte(name, '/') is .Some(k) { k + 1 } else { 0 }
     if std.bytes.rfind_byte(name, '/') is .Some(k) && k >= 6 && std.bytes.eq(name[k - 6..k], b"/.libs") {
         from = k + 1
         if std.bytes.starts_with(name[from..], b"lt-") { from += 3 }
@@ -129,4 +130,51 @@ priv fn info_try(mut c: Ctx, mut message: std.bytes.Bytes) -> bool needs { Sys, 
     message.push_str(" --help' for more information.")
     c.complain(message, 0)
     true
+}
+
+priv const TTY_HELP: str = "Usage: tty [-s]\nPrint the name of the terminal that is standard input. The status is 0 for one, 1 for none.\n\n  -s, --silent, --quiet  print nothing\n"
+
+pub fn tty(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [Long { name: "silent", takes: .Nothing, id: 's' }, Long { name: "quiet", takes: .Nothing, id: 's' }]
+    c.werr_status = 3
+    let .Some(p) = demand(mut c, 1, b"s", longs, TTY_HELP, 2) else { return true }
+    if p.rest.len() > 0 { return extra(mut c, p.rest[0], 2) }
+    let there = Sys.sys_isatty(0) == 1
+    c.status = if there { 0 } else { 1 }
+    if p.hits.len() > 0 { return true }
+    if !there { c.put(b"not a tty\n"); return true }
+    let .Some(name) = tty_name(0) else { c.complain("ttyname error", 19); c.status = 4; return true }
+    c.put(name)
+    c.out.push_byte('\n')
+    true
+}
+
+/// The name of the terminal `fd`, if one in `/dev` leads to it.
+pub fn tty_name(fd: i32) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let a = cp_look_fd(fd)
+    let link = own(b"/proc/self/fd/")
+    link.push_i64(fd.to_i64())
+    link.push_byte(0)
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let n: i64 = try { Sys.sys_readlink(link, mut buf.slice_mut(0, 4096))? } catch { std.os.Errno { .. } => 0 }
+    if n > 0 {
+        buf.truncate(n.to_u64())
+        let b = cp_look(HERE, cpath(buf), 0)
+        if b.code == 0 && b.id == a.id && b.rdev == a.rdev { return .Some(buf) }
+    }
+    // A namespace can hide it behind another name.
+    let batch = std.bytes.Bytes.new()
+    for dir in ["/dev/pts/", "/dev/"] {
+        let at = files_open(HERE, dir, O_RDONLY | O_DIRECTORY, 0)
+        if at < 0 { continue }
+        let names = files_names(at, mut batch)
+        let _ = Sys.sys_close(at)
+        for x in names.all {
+            let path = own(dir)
+            path.push_bytes(names.text.view_range(x.at, x.end - 1))
+            let b = cp_look(HERE, cpath(path), 0)
+            if b.code == 0 && b.id == a.id && b.rdev == a.rdev && b.kind() == 2 { return .Some(path) }
+        }
+    }
+    .None
 }

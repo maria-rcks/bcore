@@ -1,0 +1,389 @@
+/// `join`: the lines of two sorted files that have a field in common, put together.
+namespace bcore
+
+priv const JOIN_HELP: str = "Usage: join [OPTION]... FILE1 FILE2\nWrite a line for each pair of lines whose join fields are equal. Both files have to be sorted on that field. - is standard input.\n\n  -1 N, -2 N, -j N  the join field of FILE1, of FILE2, of both (the first)\n  -a 1|2  also the lines of this file that have no partner; -v 1|2  only those\n  -t LETTER  what separates fields, instead of blanks; '' for whole lines, \\0 for NUL\n  -o LIST  what to write: 0 for the join field, 1.N or 2.N for field N of a file, or auto for what the first lines have\n  -e TEXT  what to write for a field that is missing or empty; -i, --ignore-case\n      --header  the first lines are titles, joined as they are\n      --check-order, --nocheck-order  always complain about files that aren't sorted, or never\n  -z, --zero-terminated  lines end in a NUL\n"
+
+/// Where a field is in its line.
+@derive(Copy)
+priv struct JoinField { from: u64, to: u64 }
+
+priv struct JoinLine { text: std.bytes.Bytes, fields: Vec<JoinField> }
+
+/// A place in the output: 0 for the join field, else the file, and the field's index.
+@derive(Copy)
+priv struct JoinPlace { file: u64, field: u64 }
+
+priv struct Join {
+    /// What ends a field: a byte or, in UTF-8, a letter. Empty for blanks.
+    tab: std.bytes.Bytes = std.bytes.Bytes.new(), tab_said: bool = false, whole: bool = false, utf8: bool = false
+    keys: [u64; 2] = [0, 0], unpaired: [bool; 2] = [false, false], paired: bool = true
+    filler: Option<std.bytes.Bytes> = .None
+    places: Vec<JoinPlace> = [], auto: bool = false, counts: [u64; 2] = [0, 0]
+    fold: bool = false, order: InOrder = .Alone, header: bool = false, eol: u8 = '\n'
+    /// A line had no partner, and which files were found out of order.
+    alone: bool = false, wrong: [bool; 2] = [false, false], numbers: [u64; 2] = [0, 0]
+    names: [std.bytes.Bytes; 2] = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+}
+
+/// What a word that isn't an option may still belong to: an old way to write `-o A B` and `-j1 N`.
+@derive(Copy, Eq)
+priv enum JoinWord { File, Place, First, Second }
+
+pub fn join(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "ignore-case", takes: .Nothing, id: 'i' }, Long { name: "check-order", takes: .Nothing, id: 'c' },
+        Long { name: "nocheck-order", takes: .Nothing, id: 'n' }, Long { name: "zero-terminated", takes: .Nothing, id: 'z' },
+        Long { name: "header", takes: .Nothing, id: 'h' },
+    ]
+    let shorts: [u8] = b"-a:e:i1:2:j:o:t:v:z"
+    let p = demand_part(c, 1, shorts, longs)
+    c.unseen = true
+    let j = Join { utf8: utf8_locale() ?? false }
+    let names: Vec<std.bytes.Bytes> = []
+    let kinds: Vec<JoinWord> = []
+    let keys: [Option<u64>; 2] = [.None, .None]
+    let next: JoinWord = .File
+    // Which of the `-j` have their number in the same word, and how many `-j1` and `-j2` nothing followed.
+    let glued = join_glued(c)
+    let js: u64 = 0
+    let open: [u64; 2] = [0, 0]
+    for h in p.hits {
+        let v = h.value.clone() ?? own(b"")
+        let last = next
+        next = .File
+        match h.id {
+            'a' | 'v' => {
+                let a = amount_of(v, "")
+                if !a.good || a.minus || a.far || a.n != 1 && a.n != 2 { return misread(mut c, "invalid file number: ", v, 0) }
+                j.unpaired[a.n - 1] = true
+                if h.id == 'v' { j.paired = false }
+            }
+            'e' => {
+                if j.filler is .Some(f) && !std.bytes.eq(f, v) { c.complain("conflicting empty-field replacement strings", 0); return true }
+                j.filler = .Some(move v)
+            }
+            'i' => j.fold = true
+            '1' => { if !join_key(mut c, v, mut keys[0]) { return true } }
+            '2' => { if !join_key(mut c, v, mut keys[1]) { return true } }
+            'j' => {
+                // `-j1` and `-j2` with nothing else may be meant for one file.
+                js += 1
+                if glued[js - 1] { next = if v.byte(0) == '1' { .First } else { .Second }; open[(v.byte(0) - '1').to_u64()] += 1 }
+                else if !join_key(mut c, v, mut keys[0]) || !join_key(mut c, v, mut keys[1]) { return true }
+            }
+            'o' => { if std.bytes.eq(v, b"auto") { j.auto = true } else { if !join_places(mut c, mut j, v) { return true }; next = .Place } }
+            't' => { if !join_tab(mut c, mut j, v) { return true } }
+            'z' => j.eol = 0
+            'c' => j.order = .Always
+            'n' => j.order = .Never
+            'h' => j.header = true
+            _ => {
+                // The number of a file is one word, but a list can go on.
+                next = if last == .Place { last } else { .File }
+                if !join_word(mut c, mut j, v, last, mut names, mut kinds, mut keys, mut open) { return true }
+            }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, JOIN_HELP, 1) }
+    for w in p.rest { if !join_word(mut c, mut j, w, .File, mut names, mut kinds, mut keys, mut open) { return true } }
+    if names.len() == 0 { return usage(mut c, "missing operand", 1) }
+    if names.len() == 1 { let m = own(b"missing operand after "); m.push_bytes(said(c.words[c.words.len() - 1])); return usage(mut c, m, 1) }
+    for k in 0..2 { if open[k] > 0 && (!join_key(mut c, ["1", "2"][k], mut keys[0]) || !join_key(mut c, ["1", "2"][k], mut keys[1])) { return true } }
+    for k in 0..2 { j.keys[k] = keys[k] ?? 0 }
+    j.names = [names[0].clone(), names[1].clone()]
+    let readers: Vec<Reader> = []
+    for k in 0..2 {
+        let .Open(fd) = c.open(names[k], .Bare) else { return true }
+        readers.push(Reader.new(fd))
+    }
+    if readers[0].fd == 0 && readers[1].fd == 0 { c.complain("both files cannot be standard input", 0); return true }
+    join_files(mut c, mut j, mut readers)
+    if j.wrong[0] || j.wrong[1] { c.complain("input is not in sorted order", 0) }
+    true
+}
+
+/// For each `-j`, whether it is `-j1` or `-j2` in one word.
+priv fn join_glued(c: Ctx) -> Vec<bool> {
+    let all: Vec<bool> = []
+    let k: u64 = 1
+    while k < c.words.len() {
+        let w = c.words[k].view_of()
+        if std.bytes.eq(w, b"--") { break }
+        if w.len() > 1 && w[0] == '-' && w[1] != '-' {
+            // The first letter with a value takes the rest of the word, or the next one.
+            for x in 1..w.len() {
+                let letter = w[x]
+                if letter == 'i' || letter == 'z' { continue }
+                if letter == 'j' { all.push(x == 1 && w.len() == 3 && (w[2] == '1' || w[2] == '2')) }
+                if x + 1 == w.len() { k += 1 }
+                break
+            }
+        }
+        k += 1
+    }
+    all
+}
+
+/// Takes a word that isn't an option. With a third one, the first that can belong to an option does.
+priv fn join_word(mut c: Ctx, mut j: Join, w: [u8], kind: JoinWord, mut names: Vec<std.bytes.Bytes>, mut kinds: Vec<JoinWord>, mut keys: [Option<u64>; 2], mut open: [u64; 2]) -> bool needs { Sys, std.os.Libc } {
+    if names.len() == 2 {
+        let k: u64 = if kinds[0] != .File { 0 } else { 1 }
+        if kinds[k] == .File { return !usage(mut c, named("extra operand ", w), 1) }
+        let word = names[k].clone()
+        let good = if kinds[k] == .Place { join_places(mut c, mut j, word) } else { join_key(mut c, word, mut keys[if kinds[k] == .First { 0 } else { 1 }]) }
+        if !good { return false }
+        if kinds[k] == .First { open[0] -= 1 } else if kinds[k] == .Second { open[1] -= 1 }
+        if k == 0 { names.swap(0, 1); kinds.swap(0, 1) }
+        names.truncate(1)
+        kinds.truncate(1)
+    }
+    names.push(own(w))
+    kinds.push(kind)
+    true
+}
+
+/// A field's number becomes its index. Too large ones mean one that no line has.
+priv fn join_field(mut c: Ctx, text: [u8]) -> Option<u64> needs { Sys, std.os.Libc } {
+    let a = amount_of(text, "")
+    if !a.good || a.minus || a.n == 0 { let _ = misread(mut c, "invalid field number: ", text, 0); return .None }
+    // The largest number there is for a place in memory.
+    .Some((if a.n > std.i64.MAX.to_u64() { std.i64.MAX.to_u64() } else { a.n }) - 1)
+}
+
+priv fn join_key(mut c: Ctx, text: [u8], mut key: Option<u64>) -> bool needs { Sys, std.os.Libc } {
+    let .Some(n) = join_field(mut c, text) else { return false }
+    if key is .Some(had) && had != n {
+        let m = own(b"incompatible join fields ")
+        m.push_u64(had)
+        m.push_str(", ")
+        m.push_u64(n)
+        c.complain(m, 0)
+        return false
+    }
+    key = .Some(n)
+    true
+}
+
+/// `0,1.2 2.1`
+priv fn join_places(mut c: Ctx, mut j: Join, list: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    loop {
+        let end = at
+        while end < list.len() && list[end] != ',' && list[end] != ' ' && list[end] != '\t' { end += 1 }
+        let one = list[at..end]
+        let first: u8 = if one.len() > 0 { one[0] } else { 0 }
+        if first == '0' {
+            if one.len() > 1 { let _ = misread(mut c, "invalid field specifier: ", one, 0); return false }
+            j.places.push(JoinPlace { file: 0, field: 0 })
+        } else if first == '1' || first == '2' {
+            if one.len() < 2 || one[1] != '.' { let _ = misread(mut c, "invalid field specifier: ", one, 0); return false }
+            let .Some(n) = join_field(mut c, one[2..]) else { return false }
+            j.places.push(JoinPlace { file: (first - '0').to_u64(), field: n })
+        } else { let _ = misread(mut c, "invalid file number in field spec: ", one, 0); return false }
+        if end + 1 >= list.len() { return true }
+        at = end + 1
+        continue()
+    }
+}
+
+priv fn join_tab(mut c: Ctx, mut j: Join, v: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let tab = own(v)
+    let whole = v.len() == 0
+    if v.len() > 1 && !((utf8_locale() ?? false) && utf8_len(v, 0) == v.len()) {
+        if !std.bytes.eq(v, b"\\0") { let _ = misread(mut c, "multi-character tab ", v, 0); return false }
+        tab = own(b"\0")
+    }
+    if whole { tab.push_byte('\n') }
+    if j.tab_said && (!std.bytes.eq(j.tab, tab) || j.whole != whole) { c.complain("incompatible tabs", 0); return false }
+    j.tab = move tab
+    j.tab_said = true
+    j.whole = whole
+    true
+}
+
+/// The length of the blank at `at`, 0 if there is none.
+@inline
+priv fn join_blank(d: [u8], at: u64, utf8: bool) -> u64 {
+    let b = d[at]
+    if b < 128 { return if b == ' ' || b == '\t' || b == '\n' { 1 } else { 0 } }
+    // The others all have three bytes.
+    if !utf8 || b < 0xe1 || b > 0xe3 || utf8_len(d, at) != 3 { return 0 }
+    if re_class(2, (b & 15).to_u32() << 12 | (d[at + 1] & 63).to_u32() << 6 | (d[at + 2] & 63).to_u32()) { 3 } else { 0 }
+}
+
+/// Finds the fields of a line.
+priv fn join_split(j: Join, mut l: JoinLine) {
+    l.fields.clear()
+    let d = l.text.view_of()
+    let at: u64 = 0
+    if j.whole { if d.len() > 0 { l.fields.push(JoinField { from: 0, to: d.len() }) }; return }
+    if j.tab.len() > 0 {
+        if d.len() == 0 { return }
+        let t = j.tab.view_of()
+        loop {
+            let end = if t.len() == 1 { std.bytes.find_byte(d, at, d.len(), t[0]) } else { std.bytes.find(d, at, d.len(), t) }
+            l.fields.push(JoinField { from: at, to: end })
+            if end == d.len() { return }
+            at = end + t.len()
+            continue()
+        }
+    }
+    let gap: u64 = 1
+    while at < d.len() && gap > 0 { gap = join_blank(d, at, j.utf8); at += gap }
+    while at < d.len() {
+        let end = at + 1
+        gap = 0
+        while end < d.len() { gap = join_blank(d, end, j.utf8); if gap > 0 { break }; end += 1 }
+        l.fields.push(JoinField { from: at, to: end })
+        at = end + gap
+        while at < d.len() && gap > 0 { gap = join_blank(d, at, j.utf8); at += gap }
+    }
+}
+
+/// A field, empty if the line hasn't got it.
+@inline
+priv fn JoinLine.field(l: JoinLine, k: u64) -> [u8] {
+    if k >= l.fields.len() { return l.text.view_range(0, 0) }
+    l.text.view_range(l.fields[k].from, l.fields[k].to)
+}
+
+priv fn join_order(j: Join, a: [u8], b: [u8]) -> Ordering {
+    if !j.fold { return std.bytes.cmp(a, b) }
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for k in 0..n {
+        let x = join_capital(a[k])
+        let y = join_capital(b[k])
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn join_capital(b: u8) -> u8 { if b >= 'a' && b <= 'z' { b - 32 } else { b } }
+
+/// The next line of a file goes behind the others of its group, which get larger only when they have to. False at the end.
+priv fn join_next(mut c: Ctx, mut j: Join, mut r: Reader, k: u64, mut group: Vec<JoinLine>, mut size: u64, mut last: std.bytes.Bytes, mut some: bool) -> bool needs { Sys, std.os.Libc } {
+    let next: Option<Line> = try { r.line(mut c, j.eol)? } catch { std.os.Errno { code } => { c.die("read error", code); return false } }
+    let .Some(at) = next else { return false }
+    if size == group.len() { group.push(JoinLine { text: std.bytes.Bytes.new(), fields: [] }) }
+    group[size].text.clear()
+    group[size].text.push_bytes(r.buf.view_range(at.from, at.to))
+    join_split(j, mut group[size])
+    j.numbers[k] += 1
+    let key = group[size].field(j.keys[k])
+    if j.order != .Never {
+        if some && !j.wrong[k] && (j.order == .Always || j.alone) && join_order(j, last, key) == .Greater {
+            j.wrong[k] = true
+            let m = j.names[k].clone()
+            m.push_byte(':')
+            m.push_u64(j.numbers[k])
+            m.push_str(": is not sorted: ")
+            m.push_bytes(group[size].text.view_range(0, std.bytes.find_byte(group[size].text, 0, group[size].text.len(), 0)))
+            if j.order == .Always { c.die(m, 0) }
+            c.warn(m)
+        }
+        last.clear()
+        last.push_bytes(key)
+        some = true
+    }
+    size += 1
+    true
+}
+
+priv fn join_files(mut c: Ctx, mut j: Join, mut readers: Vec<Reader>) needs { Sys, std.os.Libc } {
+    // Of each file the lines with the key at hand, as far as they were read, and how many of them count.
+    let a: Vec<JoinLine> = []
+    let b: Vec<JoinLine> = []
+    let an: u64 = 0
+    let bn: u64 = 0
+    let last = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let some = [false, false]
+    let none = JoinLine { text: std.bytes.Bytes.new(), fields: [] }
+    let _ = join_next(mut c, mut j, mut readers[0], 0, mut a, mut an, mut last[0], mut some[0])
+    let _ = join_next(mut c, mut j, mut readers[1], 1, mut b, mut bn, mut last[1], mut some[1])
+    if j.auto {
+        j.counts = [if an > 0 { a[0].fields.len() } else { 0 }, if bn > 0 { b[0].fields.len() } else { 0 }]
+    }
+    if j.header && (an > 0 || bn > 0) {
+        join_put(mut c, j, if an > 0 { a[0] } else { none }, if bn > 0 { b[0] } else { none }, an > 0)
+        some = [false, false]
+        if an > 0 { an = 0; let _ = join_next(mut c, mut j, mut readers[0], 0, mut a, mut an, mut last[0], mut some[0]) }
+        if bn > 0 { bn = 0; let _ = join_next(mut c, mut j, mut readers[1], 1, mut b, mut bn, mut last[1], mut some[1]) }
+    }
+    while an > 0 && bn > 0 {
+        let way = join_order(j, a[0].field(j.keys[0]), b[0].field(j.keys[1]))
+        if way == .Less {
+            if j.unpaired[0] { join_put(mut c, j, a[0], none, true) }
+            an = 0
+            let _ = join_next(mut c, mut j, mut readers[0], 0, mut a, mut an, mut last[0], mut some[0])
+            j.alone = true
+            continue
+        }
+        if way == .Greater {
+            if j.unpaired[1] { join_put(mut c, j, none, b[0], false) }
+            bn = 0
+            let _ = join_next(mut c, mut j, mut readers[1], 1, mut b, mut bn, mut last[1], mut some[1])
+            j.alone = true
+            continue
+        }
+        // All lines with this key, and one more, which begins the next group.
+        let a_more = false
+        while true {
+            if !join_next(mut c, mut j, mut readers[0], 0, mut a, mut an, mut last[0], mut some[0]) { break }
+            if join_order(j, a[an - 1].field(j.keys[0]), b[0].field(j.keys[1])) != .Equal { a_more = true; break }
+        }
+        let b_more = false
+        while true {
+            if !join_next(mut c, mut j, mut readers[1], 1, mut b, mut bn, mut last[1], mut some[1]) { break }
+            if join_order(j, a[0].field(j.keys[0]), b[bn - 1].field(j.keys[1])) != .Equal { b_more = true; break }
+        }
+        if j.paired {
+            for x in 0..an - (if a_more { 1 } else { 0 }) { for y in 0..bn - (if b_more { 1 } else { 0 }) { join_put(mut c, j, a[x], b[y], true) } }
+        }
+        if a_more { a.swap(0, an - 1); an = 1 } else { an = 0 }
+        if b_more { b.swap(0, bn - 1); bn = 1 } else { bn = 0 }
+    }
+    // What is left of one file is still looked at, for its order or because it is wanted.
+    if an > 0 && (j.unpaired[0] || j.order != .Never) {
+        if j.unpaired[0] { join_put(mut c, j, a[0], none, true) }
+        if bn > 0 { j.alone = true }
+        an = 0
+        while join_next(mut c, mut j, mut readers[0], 0, mut a, mut an, mut last[0], mut some[0]) {
+            if j.unpaired[0] { join_put(mut c, j, a[0], none, true) }
+            an = 0
+            if j.wrong[0] && !j.unpaired[0] { break }
+        }
+    }
+    if bn > 0 && (j.unpaired[1] || j.order != .Never) {
+        if j.unpaired[1] { join_put(mut c, j, none, b[0], false) }
+        bn = 0
+        while join_next(mut c, mut j, mut readers[1], 1, mut b, mut bn, mut last[1], mut some[1]) {
+            if j.unpaired[1] { join_put(mut c, j, none, b[0], false) }
+            bn = 0
+            if j.wrong[1] && !j.unpaired[1] { break }
+        }
+    }
+}
+
+/// One line of output. `first` says that the join field is to come from the first file.
+priv fn join_put(mut c: Ctx, j: Join, a: JoinLine, b: JoinLine, first: bool) needs { Sys, std.os.Libc } {
+    let filler = own(b"")
+    if j.filler is .Some(f) { filler.push_bytes(f) }
+    let key = if first { a.field(j.keys[0]) } else { b.field(j.keys[1]) }
+    let gap: [u8] = if j.tab.len() > 0 && !j.whole { j.tab.view_of() } else { " " }
+    if j.places.len() > 0 {
+        for k in 0..j.places.len() {
+            if k > 0 { c.out.push_bytes(gap) }
+            let place = j.places[k]
+            let f = if place.file == 0 { key } else if place.file == 1 { a.field(place.field) } else { b.field(place.field) }
+            c.out.push_bytes(if f.len() > 0 { f } else { filler.view_of() })
+        }
+    } else {
+        c.out.push_bytes(if key.len() > 0 { key } else { filler.view_of() })
+        let n = if j.auto { j.counts[0] } else { a.fields.len() }
+        for k in 0..n { if k != j.keys[0] { let f = a.field(k); c.out.push_bytes(gap); c.out.push_bytes(if f.len() > 0 { f } else { filler.view_of() }) } }
+        n = if j.auto { j.counts[1] } else { b.fields.len() }
+        for k in 0..n { if k != j.keys[1] { let f = b.field(k); c.out.push_bytes(gap); c.out.push_bytes(if f.len() > 0 { f } else { filler.view_of() }) } }
+    }
+    c.out.push_byte(j.eol)
+    c.room()
+}

@@ -1,0 +1,212 @@
+/// `fold`: lines cut so that none is wider than asked. And `rev`: every line backwards.
+namespace bcore
+
+priv const FOLD_HELP: str = "Usage: fold [OPTION]... [FILE]...\nWrap the lines of each FILE, or of standard input for none or -.\n\n  -w, --width=N  at most N columns (80); -b, --bytes  count bytes instead\n  -s, --spaces  wrap behind a blank where there is one\n"
+/// Digits are an old way to write a width, or tab stops: the rest of the word belongs to them.
+priv const DIGITS: str = "0::1::2::3::4::5::6::7::8::9::"
+
+pub fn fold(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "bytes", takes: .Nothing, id: 'b' }, Long { name: "spaces", takes: .Nothing, id: 's' },
+        Long { name: "width", takes: .Value, id: 'w' },
+    ]
+    let shorts = own(b"bsw:")
+    shorts.push_str(DIGITS)
+    let p = demand_part(c, 1, shorts, longs)
+    c.unseen = true
+    let width: u64 = 80
+    let bytes = false
+    let spaces = false
+    for h in p.hits {
+        if h.id == 'b' { bytes = true; continue }
+        if h.id == 's' { spaces = true; continue }
+        let v = tabs_digits(h)
+        let a = amount_of(v, "")
+        if !a.good || a.minus && a.n > 0 || a.minus && v.len() > 0 { let _ = misread(mut c, "invalid number of columns: ", v, 0); return true }
+        if a.far || a.n == 0 || a.n > std.u64.MAX - 9 { let _ = misread(mut c, "invalid number of columns: ", v, 34); return true }
+        width = a.n
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, FOLD_HELP, 1) }
+    if p.rest.len() == 0 { p.rest.push(own(b"-")) }
+    let stdin = false
+    for name in p.rest {
+        if std.bytes.eq(name, b"-") { stdin = true }
+        let .Open(fd) = c.open(name, .Bare) else { continue }
+        let code: i32 = try { fold_file(mut c, fd, width, bytes, spaces)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain(quoted(name, false), code) }
+        c.close(fd)
+    }
+    if stdin && c.shut & 1 != 0 { c.complain("-", 9) }
+    true
+}
+
+/// Where a byte leaves the column that was at `at`.
+@inline
+priv fn fold_column(at: u64, b: u8, bytes: bool) -> u64 {
+    if bytes || b >= ' ' { return at + 1 }
+    match b { 8 => if at > 0 { at - 1 } else { 0 }, '\r' => 0, '\t' => at + 8 - at % 8, _ => at + 1 }
+}
+
+priv fn fold_file(mut c: Ctx, fd: i32, width: u64, bytes: bool, spaces: bool) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.new()
+    // With `spaces`, what of the line at hand isn't printed yet. The column behind it, and whether the line has anything.
+    let held = std.bytes.Bytes.new()
+    let column: u64 = 0
+    let some = false
+    while fill(mut buf, fd, 65536)? > 0 {
+        let d = buf.view_of()
+        let at: u64 = 0
+        while at < d.len() {
+            // Text without anything special goes in one piece as far as it fits.
+            let from = at
+            while at < d.len() && d[at] >= ' ' && column < width { at += 1; column += 1 }
+            if at > from {
+                some = true
+                if spaces { held.push_bytes(d[from..at]) } else { c.put(d[from..at]) }
+                continue
+            }
+            let b = d[at]
+            at += 1
+            if b == '\n' {
+                c.put(held)
+                held.clear()
+                c.out.push_byte(b)
+                c.room()
+                column = 0
+                some = false
+                continue
+            }
+            let next = fold_column(column, b, bytes)
+            while next > width && some {
+                let k: Option<u64> = if spaces { fold_blank(held) } else { .None }
+                let cut = if k is .Some(x) { x + 1 } else { held.len() }
+                c.put(held.view_range(0, cut))
+                c.out.push_byte('\n')
+                c.room()
+                held.consume(cut)
+                column = 0
+                for x in held.view_of() { column = fold_column(column, x, bytes) }
+                some = held.len() > 0
+                next = fold_column(column, b, bytes)
+            }
+            column = next
+            some = true
+            if spaces { held.push_byte(b) } else { c.out.push_byte(b); c.room() }
+        }
+        c.tick(fd)
+    }
+    c.put(held)
+}
+
+priv fn fold_blank(held: [u8]) -> Option<u64> {
+    let k = held.len()
+    while k > 0 { k -= 1; if held[k] == ' ' || held[k] == '\t' { return .Some(k) } }
+    .None
+}
+
+priv const REV_HELP: str = "Usage: rev [OPTION]... [FILE]...\nWrite each FILE, or standard input for none, with the letters of every line backwards.\n\n  -0, --zero  lines end in a NUL; -h, --help; -V, --version\n"
+
+pub fn rev(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [Long { name: "zero", takes: .Nothing, id: '0' }, Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' }]
+    let p = demand_part(c, 1, b"0hV", longs)
+    let eol: u8 = '\n'
+    for h in p.hits {
+        if h.id == 'h' { c.put(REV_HELP); return true }
+        if h.id == 'V' { c.put(b"rev (bcore)\n"); return true }
+        eol = 0
+    }
+    if p.broken { return refuse(mut c, 1, b"0hV", longs, REV_HELP, 1) }
+    let utf8 = utf8_locale() ?? false
+    // A failed write is only noticed at the end, when its reason is forgotten.
+    c.unseen = true
+    let stdin = p.rest.len() == 0
+    if stdin { p.rest.push(own(b"")) }
+    let letters: u64 = 0
+    for name in p.rest {
+        let fd: i32 = if stdin { 0 } else { files_open(HERE, name, O_RDONLY, 0) }
+        if fd < 0 {
+            // This package's messages don't wait for the output before them.
+            let m = own(b"cannot open ")
+            m.push_bytes(name)
+            ctx_say(c, m, -fd, '\n')
+            c.status = 1
+            continue
+        }
+        let r = Reader.new(fd)
+        // How much of the file came before the line at hand.
+        let place: u64 = 0
+        let start: Option<u64> = if stdin { seek(fd, 0, std.os.SEEK_CUR) } else { .None }
+        let code: i32 = try {
+            while r.line(mut c, eol)? is .Some(l) {
+                if !rev_line(mut c, r.buf.view_range(l.from, l.to), l.closed, utf8, place, mut letters) {
+                    if start is .Some(s) { rev_back(r, s, l, utf8) }
+                    fail std.os.Errno { code: 84 }
+                }
+                if l.closed { c.out.push_byte(eol); letters += 1 }
+                place += l.to - l.from + 1
+                c.room()
+            }
+            0
+        } catch { std.os.Errno { code } => code }
+        c.close(fd)
+        // The rest isn't read any more.
+        if code != 0 { ctx_say(c, "fgetwc() failed", code, '\n'); c.status = 1; break }
+    }
+    // Only what fits into one write fails here with its reason, and nobody misses an output that was closed.
+    let code = c.try_flush()
+    if code != 0 { c.lost = true }
+    c.lost_code = if letters <= 4096 { code } else { 0 }
+    if c.shut & 2 != 0 { c.lost = false }
+    true
+}
+
+/// False where the line has something that is no letter, and then nothing of it is printed. A letter that the end of the input cuts off is
+/// left out without a word.
+priv fn rev_line(mut c: Ctx, d: [u8], closed: bool, utf8: bool, place: u64, mut letters: u64) -> bool needs { Sys, std.os.Libc } {
+    let had = c.out.len()
+    let i = d.len()
+    while i > 0 {
+        let end = i
+        i -= 1
+        letters += 1
+        if d[i] < 128 { c.out.push_byte(d[i]); continue }
+        while utf8 && i > 0 && d[i] & 0xc0 == 0x80 && end - i < 6 { i -= 1 }
+        let size = if utf8 { rev_letter(d, i) } else { 0 }
+        if size == end - i { c.out.push_bytes(d[i..end]); continue }
+        if closed || end != d.len() || size != 7 { c.out.truncate(had); return false }
+        // Unless nothing whole comes before it in the last block of 4096: then it counts as an error.
+        if place + i <= (place + d.len() - 1) / 4096 * 4096 { c.out.truncate(had); return false }
+        letters -= 1
+    }
+    true
+}
+
+/// Leaves standard input where the original does after a byte that is no letter: behind the block of 4096 that has it.
+priv fn rev_back(r: Reader, start: u64, l: Line, utf8: bool) needs { Sys, std.os.Libc } {
+    let d = r.buf.view_range(l.from, l.to)
+    let i: u64 = 0
+    while i < d.len() {
+        let n = if d[i] < 128 { 1 } else if utf8 { rev_letter(d, i) } else { 0 }
+        if n == 0 || n == 7 { break }
+        i += n
+    }
+    let .Some(now) = seek(r.fd, 0, std.os.SEEK_CUR) else { return }
+    let bad = now - r.buf.len() + l.from + i - start
+    let to = start + (bad / 4096 + 1) * 4096
+    if to < now { let _ = seek(r.fd, to.to_i64(), std.os.SEEK_SET) }
+}
+
+/// The length of the letter at `at` as the C library reads it from a file: up to six bytes, as UTF-8 once had. 0 for none, and 7 for
+/// one that the end of the text cuts off.
+priv fn rev_letter(d: [u8], at: u64) -> u64 {
+    let b = d[at]
+    let n: u64 = if b < 0xc2 || b > 0xfd { return 0 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else if b < 0xf8 { 4 } else if b < 0xfc { 5 } else { 6 }
+    for k in 1..n {
+        if at + k == d.len() { return 7 }
+        let x = d[at + k]
+        if x & 0xc0 != 0x80 { return 0 }
+        // No longer than needed, and no half of a pair.
+        if k == 1 && (b == 0xe0 && x < 0xa0 || b == 0xed && x > 0x9f || b == 0xf0 && x < 0x90 || b == 0xf8 && x < 0x88 || b == 0xfc && x < 0x84) { return 0 }
+    }
+    n
+}

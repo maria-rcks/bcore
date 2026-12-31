@@ -1,0 +1,288 @@
+/// `install`: copies of files with the mode and the owner they are to have, and folders.
+namespace bcore
+
+priv const INSTALL_HELP: str = "Usage: install [OPTION]... [-T] SOURCE DEST\n       install [OPTION]... SOURCE... DIRECTORY\n       install [OPTION]... -t DIRECTORY SOURCE...\n       install [OPTION]... -d DIRECTORY...\nCopy SOURCE to DEST, or several of them into DIRECTORY, and set mode and owner. With -d, make folders.\n\n  -m, --mode=MODE  as in chmod (755)\n  -o, --owner=OWNER; -g, --group=GROUP\n  -d, --directory  make each DIRECTORY and those above it\n  -D  make the folders above DEST, or those of -t\n  -C, --compare  leave a DEST alone that is the same already\n  -p, --preserve-timestamps  the times of SOURCE\n  -s, --strip  leave out symbols; --strip-program=PROGRAM  with this instead of strip\n  -b, --backup[=none|simple|existing|numbered], -S, --suffix=TEXT  keep what was there\n  -t, --target-directory=DIRECTORY, -T, --no-target-directory\n  -v, --verbose, --debug  say what is done; -c  nothing\n  -Z, --context[=TEXT], --preserve-context  ignored without SELinux\n"
+
+priv struct Install {
+    job: CpJob, mode: u32 = 0x1ed, folder_mode: u32 = 0x1ed, spoken: u32 = 0xfff, uid: u64 = CHOWN_KEEP, gid: u64 = CHOWN_KEEP
+    folders: bool = false, above: bool = false, compare: bool = false, strip: bool = false, program: std.bytes.Bytes = own(b"strip")
+}
+
+pub fn install(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if !std.os.linux() { return false }
+    let longs = [
+        Long { name: "backup", takes: .Maybe, id: '2' }, Long { name: "compare", takes: .Nothing, id: 'C' }, Long { name: "context", takes: .Maybe, id: '3' },
+        Long { name: "debug", takes: .Nothing, id: '5' }, Long { name: "directory", takes: .Nothing, id: 'd' }, Long { name: "group", takes: .Value, id: 'g' },
+        Long { name: "mode", takes: .Value, id: 'm' }, Long { name: "no-target-directory", takes: .Nothing, id: 'T' }, Long { name: "owner", takes: .Value, id: 'o' },
+        Long { name: "preserve-timestamps", takes: .Nothing, id: 'p' }, Long { name: "preserve-context", takes: .Nothing, id: '6' }, Long { name: "strip", takes: .Nothing, id: 's' },
+        Long { name: "strip-program", takes: .Value, id: '7' }, Long { name: "suffix", takes: .Value, id: 'S' }, Long { name: "target-directory", takes: .Value, id: 't' },
+        Long { name: "verbose", takes: .Nothing, id: 'v' },
+    ]
+    let shorts: [u8] = b"bcCsDdg:m:o:pt:TvS:Z"
+    let p = demand_part(c, 1, shorts, longs)
+    let h = CpHow { install: true, clear: true, contents: true, follow: 'L' }
+    let i = Install { job: cp_job(h) }
+    let w = CpWords {}
+    let backs = false
+    let mode: Option<std.bytes.Bytes> = .None
+    let owner: Option<std.bytes.Bytes> = .None
+    let group: Option<std.bytes.Bytes> = .None
+    let program = false
+    for x in p.hits {
+        match x.id {
+            'b' | '2' => { backs = true; if x.value is .Some(v) { w.backup = .Some(v.clone()) } }
+            'C' => i.compare = true
+            '3' => { if x.value.is_some() { c.warn("warning: ignoring --context; it requires an SELinux-enabled kernel") } }
+            '5' => { h.debug = true; h.say = true }
+            'd' => i.folders = true
+            'D' => i.above = true
+            'g' => { group = x.value.clone() }
+            'm' => { mode = x.value.clone() }
+            'o' => { owner = x.value.clone() }
+            'p' => h.times = true
+            '6' => c.warn("WARNING: ignoring --preserve-context; this kernel is not SELinux-enabled")
+            's' => i.strip = true
+            '7' => { i.program = x.value.clone() ?? own(b""); program = true }
+            'S' => { backs = true; w.suffix = x.value.clone() }
+            't' => { if w.target is .Some(_) { c.complain("multiple target directories specified", 0); return true }; w.target = x.value.clone() }
+            'T' => w.exact = true
+            'v' => h.say = true
+            _ => {}
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, INSTALL_HELP, 1) }
+    if i.folders && i.strip { c.complain("the strip option may not be used when installing a directory", 0); return true }
+    if i.folders && w.target.is_some() { c.complain("target directory not allowed when installing a directory", 0); return true }
+    i.job.how = h
+    if backs && !cp_backup_kind(mut c, mut i.job, w) { return true }
+    let rest = p.rest.clone()
+    let n = rest.len()
+    if n == 0 || n == 1 && w.target is .None && !i.folders {
+        if n == 0 { return usage(mut c, "missing file operand", 1) }
+        return usage(mut c, named("missing destination file operand after ", rest[0]), 1)
+    }
+    if w.exact {
+        if w.target is .Some(_) { c.complain("cannot combine --target-directory (-t) and --no-target-directory (-T)", 0); return true }
+        if n > 2 { return usage(mut c, named("extra operand ", rest[2]), 1) }
+    }
+    // The names of what goes into a folder come after it.
+    let dir = HERE
+    let place = std.bytes.Bytes.new()
+    let into = false
+    let count = n
+    if !i.folders {
+        if w.target is .Some(t) {
+            place = t.clone()
+            into = true
+            dir = files_open(HERE, place, O_PATH | O_DIRECTORY, 0)
+            if dir < 0 && !(i.above && dir == -ENOENT) { c.complain(named("failed to access ", place), -dir); return true }
+        } else {
+            count = n - 1
+            if !w.exact {
+                dir = files_open(HERE, rest[n - 1], O_PATH | O_DIRECTORY, 0)
+                if dir >= 0 { place = rest[n - 1].clone(); into = true } else if n > 2 || dir != -ENOENT && dir != -ENOTDIR && dir != -ELOOP && dir != -ENAMETOOLONG { c.complain(named("target ", rest[n - 1]), -dir); return true } else { dir = HERE }
+            }
+        }
+    }
+    if mode is .Some(v) {
+        let .Some(steps) = mode_parse(v) else { return misread(mut c, "invalid mode ", v, 0) }
+        let mention: u32 = 0
+        i.mode = mode_make(steps, 0, false, 0, mut mention)
+        mention = 0
+        i.folder_mode = mode_make(steps, 0, true, 0, mut mention)
+        // A number of five digits or more speaks of the special bits as well.
+        i.spoken = if steps[0].octal && steps[0].digits >= 5 { 0xfff } else { mention }
+    }
+    if i.strip && program is false && i.program.len() == 0 { i.program = own(b"strip") }
+    if program && !i.strip { c.warn("WARNING: ignoring --strip-program option as -s option was not specified") }
+    if i.compare && h.times { return usage(mut c, "options --compare (-C) and --preserve-timestamps are mutually exclusive", 1) }
+    if i.compare && i.strip { return usage(mut c, "options --compare (-C) and --strip are mutually exclusive", 1) }
+    if i.compare && i.mode & ~ALL != 0 { c.warn("the --compare (-C) option is ignored when you specify a mode with non-permission bits") }
+    if owner is .Some(v) { if !install_who(mut c, v, false, mut i.uid) { return true } }
+    if group is .Some(v) { if !install_who(mut c, v, true, mut i.gid) { return true } }
+    // Modes are what they are said to be, whatever the umask.
+    let _ = Sys.sys_umask(0)
+    if i.folders {
+        for name in rest { install_folder(mut c, i, name) }
+        return true
+    }
+    if w.target.is_some() && dir < 0 {
+        if i.above && !install_above(mut c, i, place, true) { return true }
+        dir = files_open(HERE, place, O_PATH | O_DIRECTORY, 0)
+        if dir < 0 { c.complain(named("failed to access ", place), -dir); return true }
+    }
+    i.job.many = count > 1 && into
+    for k in 0..count {
+        let from = rest[k].clone()
+        let to = if into { place.clone() } else { rest[n - 1].clone() }
+        let name = if into { cp_last(from, false) } else { to.clone() }
+        if into { files_join(mut to, name) }
+        if i.above && !into && !install_above(mut c, i, to, false) { continue }
+        name.push_byte(0)
+        install_file(mut c, mut i, if into { dir } else { HERE }, from, name, to)
+    }
+    true
+}
+
+/// The number of a user or group. False after a complaint.
+priv fn install_who(mut c: Ctx, name: [u8], group: bool, mut id: u64) -> bool needs { Sys, std.os.Libc } {
+    let all: Vec<IdEntry> = []
+    local_entries(mut c, mut all, group)
+    for e in all { if std.bytes.eq(e.name, name) { id = e.number; return true } }
+    if chown_number(name) is .Some(n) { id = n; return true }
+    c.complain(named(if group { "invalid group " } else { "invalid user " }, name), 0)
+    false
+}
+
+priv fn install_made(mut c: Ctx, i: Install, name: [u8]) needs { Sys, std.os.Libc } {
+    if !i.job.how.say { return }
+    let m = c.words[0].clone()
+    m.push_bytes(named(": creating directory ", name))
+    m.push_byte('\n')
+    c.put(m)
+}
+
+/// Makes the folders above a name, or with `all` those it names itself. False after a complaint.
+priv fn install_above(mut c: Ctx, i: Install, name: [u8], all: bool) -> bool needs { Sys, std.os.Libc } {
+    let ends: Vec<u64> = []
+    let last = names_unslashed(name, name.len())
+    for k in 1..last { if name[k] == '/' && name[k - 1] != '/' { ends.push(k) } }
+    if all && last > 0 { ends.push(last) }
+    // Most of them are there, so the search begins at the lowest.
+    let k = ends.len()
+    while k > 0 && !files_folder(files_look(HERE, name[..ends[k - 1]], 0)) { k -= 1 }
+    while k < ends.len() {
+        let part = own(name[..ends[k]])
+        k += 1
+        let code = files_mkdir(part, 0x1ed)
+        if code == 0 { install_made(mut c, i, part); continue }
+        let there = files_look(HERE, part, 0)
+        if code == EEXIST && files_folder(there) { continue }
+        if code == EEXIST && there.code == 0 { code = ENOTDIR }
+        if all && k == ends.len() && code == ENOTDIR && there.code == 0 { return true }
+        c.complain(named("cannot create directory ", part), code)
+        return false
+    }
+    true
+}
+
+/// A folder that is asked for by name gets its mode and owner even if it was there.
+priv fn install_folder(mut c: Ctx, i: Install, name: [u8]) needs { Sys, std.os.Libc } {
+    let ends: Vec<u64> = []
+    let last = names_unslashed(name, name.len())
+    for k in 1..last { if name[k] == '/' && name[k - 1] != '/' { ends.push(k) } }
+    let k = ends.len()
+    while k > 0 && !files_folder(files_look(HERE, name[..ends[k - 1]], 0)) { k -= 1 }
+    while k < ends.len() {
+        let part = own(name[..ends[k]])
+        k += 1
+        let code = files_mkdir(part, 0x1ed)
+        if code == 0 { install_made(mut c, i, part); continue }
+        let there = files_look(HERE, part, 0)
+        if code == EEXIST && files_folder(there) { continue }
+        c.complain(mkdir_failed("cannot create directory ", part), if code == EEXIST && there.code == 0 { ENOTDIR } else { code })
+        return
+    }
+    // Until it has its owner, nobody else gets in.
+    let owned = i.uid != CHOWN_KEEP || i.gid != CHOWN_KEEP
+    let made = files_mkdir(name, if owned || i.folder_mode & ~ALL != 0 { i.folder_mode & 0x3c0 } else { i.folder_mode })
+    if made == 0 { install_made(mut c, i, name) }
+    let there = cp_look(HERE, cpath(name), 0)
+    if made != 0 && !(there.folder()) {
+        // Where it may not be made, the original only notices that it isn't there.
+        if (made == EACCES || made == EEXIST) && (there.code == ENOENT || there.code == ELOOP) { c.complain(mkdir_failed(if owned { "cannot change owner and permissions of " } else { "cannot change permissions of " }, name), there.code); return }
+        c.complain(mkdir_failed("cannot create directory ", name), made)
+        return
+    }
+    let fd = files_open(HERE, name, O_RDONLY | O_DIRECTORY | O_NONBLOCK | (if made == 0 { O_NOFOLLOW } else { 0 }), 0)
+    let now = if fd >= 0 { cp_look_fd(fd) } else { there }
+    let code: i32 = 0
+    if owned && made != 0 && (i.uid == CHOWN_KEEP || i.uid == now.uid) && (i.gid == CHOWN_KEEP || i.gid == now.gid) { owned = false }
+    if owned { code = files_chown(fd, HERE, cpath(name), i.uid, i.gid, 0) }
+    if code != 0 { c.complain(mkdir_failed("cannot change owner and permissions of ", name), code) } else {
+        // What the mode doesn't speak of stays as it is.
+        let want = i.folder_mode | now.mode & 0xfff & ~i.spoken
+        if owned || now.mode & 0xfff != want { code = cp_chmod(fd, HERE, cpath(name), want) }
+        if code != 0 { c.complain(mkdir_failed("cannot change permissions of ", name), code) }
+    }
+    if fd >= 0 { let _ = Sys.sys_close(fd) }
+}
+
+priv fn install_file(mut c: Ctx, mut i: Install, dir: i32, from: [u8], name: [u8], to: [u8]) needs { Sys, std.os.Libc } {
+    let a = cp_look(HERE, cpath(from), 0)
+    if a.code != 0 { c.complain(named("cannot stat ", from), a.code); return }
+    if a.folder() { c.complain(named("omitting directory ", from), 0); return }
+    if to.len() == 0 && i.job.how.backup == .Off { c.complain(named_two("cannot overwrite directory ", to, " with non-directory ", from), 0); return }
+    if !i.compare || install_differs(i, a, dir, from, name) {
+        let shown = own(from)
+        let shown_to = own(to)
+        let spot = CpSpot { from_dir: HERE, from: cpath(from), to_dir: dir, to: own(name), top: true }
+        if !cp_item(mut c, mut i.job, spot, mut shown, mut shown_to) { if c.status == 0 { c.status = 1 }; return }
+        if i.strip {
+            if !install_strip(mut c, i, to) {
+                let code = files_unlink(dir, name, 0)
+                if code != 0 { c.complain(named("cannot unlink ", to), code) }
+                return
+            }
+            if i.job.how.times {
+                let code: i32 = try { Sys.sys_times_set(dir, name, a.times, NO_FOLLOW)? } catch { std.os.Errno { code } => code }
+                if code != 0 { c.complain(named("cannot set timestamps for ", to), code); return }
+            }
+        }
+    }
+    // The owner first: changing it takes the special bits away.
+    if i.uid != CHOWN_KEEP || i.gid != CHOWN_KEEP {
+        let code = files_chown(-1, dir, name, i.uid, i.gid, NO_FOLLOW.to_u64())
+        if code != 0 { c.complain(named("cannot change ownership of ", to), code); return }
+    }
+    let code = files_chmod(dir, name, i.mode, NO_FOLLOW)
+    if code != 0 { c.complain(named("cannot change permissions of ", to), code) }
+}
+
+/// Whether what is there has another content, mode or owner than it is to get.
+priv fn install_differs(i: Install, a: CpLook, dir: i32, from: [u8], name: [u8]) -> bool needs { Sys, std.os.Libc } {
+    if i.mode & ~ALL != 0 || !a.plain() { return true }
+    let b = cp_look(dir, name, NO_FOLLOW)
+    if b.code != 0 || !b.plain() || b.i.size != a.i.size || b.mode & 0xfff != i.mode { return true }
+    if b.uid != (if i.uid != CHOWN_KEEP { i.uid } else { Sys.sys_identity(107, 0).to_u64() }) { return true }
+    if b.gid != (if i.gid != CHOWN_KEEP { i.gid } else { Sys.sys_identity(108, 0).to_u64() }) { return true }
+    let x = files_open(HERE, from, O_RDONLY, 0)
+    if x < 0 { return true }
+    defer { let _ = Sys.sys_close(x) }
+    let y: i32 = try { Sys.sys_openat(dir, name, O_RDONLY | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }
+    if y < 0 { return true }
+    defer { let _ = Sys.sys_close(y) }
+    let one = std.bytes.Bytes.new()
+    let two = std.bytes.Bytes.new()
+    loop {
+        let same = try {
+            one.clear()
+            two.clear()
+            while one.len() < 65536 { if fill_more(mut one, x, 65536 - one.len())? == 0 { break } }
+            while two.len() < 65536 { if fill_more(mut two, y, 65536 - two.len())? == 0 { break } }
+            std.bytes.eq(one, two)
+        } catch { std.os.Errno { .. } => false }
+        if !same { return true }
+        if one.len() < 65536 { return false }
+        continue()
+    }
+}
+
+/// Runs the program that takes out symbols. False after a complaint: then the file may be broken.
+priv fn install_strip(mut c: Ctx, i: Install, path: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let file = own(path)
+    if path.len() > 0 && path[0] == '-' { file = own(b"./"); file.push_bytes(path) }
+    let vars = CWords.new(env_entries() ?? [], 0)
+    let attr = std.bytes.Bytes.zeroed(512)
+    let _ = Sys.sys_spawnattr_init(mut attr.slice_mut(0, 512))
+    let _ = Sys.sys_signal(SIGCHLD, 0)
+    let pid: i32 = 0
+    let code = launch_spawn([i.program.clone(), move file], 0, vars, env_get("PATH\0"), 0, attr, mut pid)
+    if code != 0 { c.complain(named("cannot run ", i.program), code) } else {
+        let status: i32 = 0
+        while Sys.sys_waitpid(pid, mut status, 0) < 0 { if date_errno() != EINTR { c.complain("waiting for strip", date_errno()); return false } }
+        if status == 0 { return true }
+    }
+    c.complain("strip process terminated abnormally", 0)
+    false
+}

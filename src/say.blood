@@ -464,3 +464,21 @@ priv fn printf_real(mut c: Ctx, k: u64, what: u8, h: SayHow, marked: bool) needs
     } else { printf_pad(mut c.out, text, h) }
     if there && letter is .None { let _ = size; printf_judge(mut c, k, told[0].to_u64(), told[1] == 34) }
 }
+
+priv const YES_HELP: str = "Usage: yes [WORD]...\nWrite the words, or y, over and over.\n"
+
+pub fn yes(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let none: [Long; 0] = []
+    let .Some(p) = demand(mut c, 1, b"", none, YES_HELP, 1) else { return true }
+    let line = std.bytes.Bytes.new()
+    for k in 0..p.rest.len() { if k > 0 { line.push_byte(' ') }; line.push_bytes(p.rest[k]) }
+    if p.rest.len() == 0 { line.push_byte('y') }
+    line.push_byte('\n')
+    // Whole lines, as many as make a good size for a pipe.
+    let all = std.bytes.Bytes.with_capacity(65536)
+    all.push_bytes(line)
+    while all.len() + line.len() <= 65536 { all.push_bytes(line) }
+    c.werr = "standard output"
+    while true { c.put_now(all) }
+    true
+}

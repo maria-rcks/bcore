@@ -11,7 +11,7 @@ change.py crash OURS ORIGINALS [DIR]           kills both at every file operatio
 """
 import collections, hashlib, multiprocessing as mp, os, pty, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 STRACE = shutil.which("strace") or "strace"
-TOOLS = ["mkdir", "rmdir", "touch", "tee", "ln", "chmod", "chown", "cp", "mv", "rm"]
+TOOLS = ["mkdir", "rmdir", "touch", "tee", "ln", "chmod", "chown", "cp", "mv", "rm", "install", "truncate", "split"]
 
 def setup(d, r):
     os.makedirs(d + "/dir/sub/deep"); os.makedirs(d + "/full/x"); os.mkdir(d + "/shut"); os.mkdir(d + "/other")
@@ -93,6 +93,17 @@ def gen(t, r):
     into = lambda: r.choice([[], [], [], ["-t", r.choice(["other", "dir", "full", "dlink", n()] + (["far"] * 3 if FAR else []))]])
     if t == "cp": return mix("-f", "-r", "-r", "-r", "-R", "-p", "-a", "-a", "-n", "-i", "-v", "-v", "-T", "-L", "-P", "-H", "-d", "-u", "-l", "-s", "-b", "-x", "--parents", "--preserve", "--preserve=mode", "--preserve=links", "--preserve=timestamps", "--preserve=all", "--no-preserve=mode", "--no-preserve=all", "--update=none", "--update=none-fail", "--update=older", "--reflink=auto", "--reflink=never", "--reflink", "--sparse=always", "--sparse=never", "--remove-destination", "--attributes-only", "--copy-contents", "--keep-directory-symlink", "--backup=numbered", "--backup=simple", "-S .old", "-rT", "-av", "-rp", "-rL", "-al", "--rec", "--pre", "--bogus", "-q") + into() + two()
     if t == "mv": return mix("-f", "-f", "-n", "-i", "-v", "-v", "-T", "-u", "-b", "--backup=t", "--update=none", "--update=none-fail", "--no-copy", "-S .old", "--exchange", "--bogus") + into() + two()
+    if t == "install":
+        o = mix("-v", "-v", "-D", "-D", "-C", "-C", "-p", "-b", "-T", "-c", "-m 600", "-m 4755", "-m " + (mode() or "755"), "--mode=" + mode(), "-o " + str(os.getuid()), "-g " + str(os.getgid()), "-o nosuch", "--backup=numbered", "-S .old", "-s --strip-program=true", "-s --strip-program=false", "--debug", "--bogus")
+        return o + r.choice([["-d"] + some(), into() + two(), into() + two(), into() + two(), into() + two()])
+    if t == "truncate":
+        size = lambda: r.choice(["", "", "+", "-", "<", ">", "/", "%", "< ", "<+", "%-"]) + (str(r.randrange(40)) if r.random() < .8 else r.choice(["0", "x", "", "1k", "1KB", "K", "99999999999999999999", "010", "3K"]))
+        return mix("-c", "-o", "-r a", "-r none", "-r dir", "--no-create", "--bogus") + (["-s", size()] if r.random() < .9 else []) + [x for x in some() if x != "pipe"]
+    if t == "split":
+        many = lambda: str(r.randrange(1, 12)) if r.random() < .85 else r.choice(["0", "x", "", "1k", "010", "18446744073709551616"])
+        # With more pieces than bytes the original goes on past the last one, or for ever.
+        how = r.choice([["-l", many()], ["-b", r.choice(["7", "1k", "1KB", "0", "x"])], ["-C", many()], ["-n", r.choice(["", "", "r/", "l/"]) + r.choice(["", "", "1/", "2/"]) + str(r.randrange(1, 6))], ["-n", r.choice(["r/", "", "1/"]) + r.choice(["12", "30", "0", "x", "", "1k", "010"])], ["-3"]])
+        return how + mix("-d", "-x", "-a 3", "-a 1", "-e", "-u", "--verbose", "-t a", "-t \\0", "--additional-suffix=.t", "--numeric-suffixes=7", "--hex-suffixes=10", "--numeric-suffixes=99", "--filter=cat>$FILE.f", "--bogus") + [r.choice(["a", "b", "x", "empty", "-", "none", "dir", "ro"])] + r.choice([[], [], ["y"], ["other/"], ["gone/x"], ["y", "z"]])
     return opt("-f", "-f", "-rf", "-rf", "-r", "-R", "-fr", "-d", "-v", "-i", "-rfv", "-rv", "-dv", "-I", "-rI", "-ri", "--interactive=never", "--one-file-system", "--dir", "--bogus") + some()
 
 def limited(command, seconds, inp, **how):
@@ -130,7 +141,7 @@ def fuzz(a):
         # GNU looks some things up by a path that no longer leads there, or that the umask closed. Here the open file is asked.
         if t in ("cp", "mv") and re.search(b"setting attribute '|preserving permissions for|specified more than once", (res[0][0] + (b"",) * 3)[2]) and (res[0][0] + (b"",) * 3)[2] != (res[1][0] + (b"",) * 3)[2]: continue
         said = [(x[0] + (b"",) * 3)[2] for x in res]
-        if t in ("cp", "mv") and (b"cannot open" in said[0] and b"are the same file" in said[1] or t == "mv" and b"cannot move" in said[0] and b"are the same file" in said[1] or t == "mv" and said[0] == said[1] and (b"cannot combine --backup" in said[0] or any("~" in k or ".old" in k for k in set(res[0][1]) - set(res[1][1])))): continue
+        if t in ("cp", "mv", "install") and (b"cannot open" in said[0] and b"are the same file" in said[1] or t == "mv" and b"cannot move" in said[0] and b"are the same file" in said[1] or t == "mv" and said[0] == said[1] and (b"cannot combine --backup" in said[0] or any("~" in k or ".old" in k for k in set(res[0][1]) - set(res[1][1])))): continue
         if t in ("cp", "mv") and "" in args or "--exchange" in args and b"Unknown error -1" in res[0][0][2]: continue
         if res[0] != res[1] and not b"into itself" in (res[0][0] + (b"",) * 3)[2]:
             diff = {k: (res[0][1].get(k), res[1][1].get(k)) for k in set(res[0][1]) | set(res[1][1]) if res[0][1].get(k) != res[1][1].get(k)}

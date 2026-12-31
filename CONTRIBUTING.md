@@ -19,8 +19,9 @@ An answer has to be the original's, byte for byte: output, messages, exit status
 | `reader` | whole lines from a file or pipe |
 | `sort`, `sortargs`, `sortruns` | `sort` in memory, its options, and what doesn't fit into memory |
 | `tail`, `follow` | the end of a file, and what is added to it later |
-| `regex`, `big` | patterns for `expr` and `nl`, and numbers of any length |
+| `regex`, `big` | patterns for `expr`, `nl` and `tac`, and numbers of any length |
 | `number.c` | numbers with a fraction |
+| `host.c` | what `hostname` asks the C library's resolver |
 | `fast` | engines that work on large blocks |
 | `sys` | the calls to the C library |
 | `memory.c` | copying, and large blocks of memory, in place of the C library's. Blood ends a program that is refused memory, so whatever can do with less asks `sys_memory_there` first, and a large block that is refused comes out of the program's own room. `sys_memory_ahead` has large blocks filled at once, so its size has to be counted, never guessed from the beginning of the input |
@@ -29,11 +30,13 @@ An answer has to be the original's, byte for byte: output, messages, exit status
 | `order.txt` | the order of functions and variables in the program: first what every call runs, then what several tools do, then each tool's own. Only speed depends on it |
 | `start.c` | runs first: sets the variables, and tries whether the processor can run the rest |
 
+A new tool needs its name in `MAIN_NAMES` and a line of its own in `main_run`. [bos](https://github.com/maria-rcks/bos) reads those lines to make its links, so each has one name in front of ` => `.
+
 All files share one namespace, so names of your own begin with the tool's: `head_lines`, `cut_fields`. Error texts come from `reason`, because musl's differ from glibc's.
 
 ## Testing
 
-The tests compare with GNU coreutils **9.7**, GNU diffutils **3.10** for `cmp`, GNU findutils 4.10.0 for `xargs` and debianutils **5.23.2** for `which`. Debian 13 has those versions, so there the folder with the originals is `/usr/bin`. They need `python3`, `strace` and room in `/dev/shm`, and work only in folders they make themselves.
+The tests compare with GNU coreutils **9.7**, GNU diffutils **3.10** for `cmp`, GNU findutils 4.10.0 for `xargs`, debianutils **5.23.2** for `which`, util-linux **2.41** for `rev` and hostname **3.25**. Debian 13 has those versions, so there the folder with the originals is `/usr/bin`. They need `python3`, `strace` and room in `/dev/shm`, and work only in folders they make themselves.
 
     ./build.sh ./bcore
     python3 test/native.py ./bcore /usr/bin                  # the calls in forms.txt: right, and answered by bcore itself

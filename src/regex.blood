@@ -1,4 +1,4 @@
-/// Basic regular expressions, as `expr` and `nl` take them: those of POSIX with `\+`, `\?`, `\|`, `\w` and the like. The longest match counts;
+/// Basic regular expressions, as `expr` and `nl` take them, and with `emacs` the older kind of `tac` and `ptx`: those of POSIX with `\+`, `\?`, `\|`, `\w` and the like. The longest match counts;
 /// among several of that length every part takes as much as it can, the first ones first.
 namespace bcore
 
@@ -18,7 +18,7 @@ priv struct ReSet { not: bool = false, ranges: Vec<ReRange> = [], classes: u64 =
 @derive(Copy)
 priv struct ReStep { what: u8, a: u64 = 0, b: u64 = 0 }
 
-pub struct Regex { steps: Vec<ReStep> = [], sets: Vec<ReSet> = [], groups: u64 = 0, loops: u64 = 0, back: bool = false, utf8: bool = false }
+pub struct Regex { steps: Vec<ReStep> = [], sets: Vec<ReSet> = [], groups: u64 = 0, loops: u64 = 0, back: bool = false, utf8: bool = false, emacs: bool = false }
 
 /// Where a match ends and where its first group lies. `found` is false for no match.
 @derive(Copy)
@@ -26,7 +26,7 @@ pub struct ReMatch { found: bool = false, end: u64 = 0, letters: u64 = 0, from: 
 
 priv const RE_CLASSES: [str; 12] = ["alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "xdigit"]
 
-priv struct ReReader { text: Vec<u32>, at: u64 = 0, nodes: Vec<ReNode> = [], sets: Vec<ReSet> = [], groups: u64 = 0, closed: Vec<bool> = [], back: bool = false }
+priv struct ReReader { text: Vec<u32>, at: u64 = 0, nodes: Vec<ReNode> = [], sets: Vec<ReSet> = [], groups: u64 = 0, closed: Vec<bool> = [], back: bool = false, emacs: bool = false }
 
 pub struct ReWrong { text: str }
 
@@ -53,12 +53,16 @@ priv fn re_letters(d: [u8], utf8: bool, mut at: Vec<u32>) -> Vec<u32> {
     all
 }
 
-pub fn Regex.read(pattern: [u8], utf8: bool) -> Regex fails { ReWrong } {
+pub fn Regex.read(pattern: [u8], utf8: bool) -> Regex fails { ReWrong } { Regex.read_as(pattern, utf8, false)? }
+
+/// With `emacs`, `+` and `?` repeat without a backslash and are letters behind one, there are no counts in braces and no classes
+/// of letters, `.` takes no end of a line, and `^` and `$` hold at every line.
+pub fn Regex.read_as(pattern: [u8], utf8: bool, emacs: bool) -> Regex fails { ReWrong } {
     let unused: Vec<u32> = []
-    let r = ReReader { text: re_letters(pattern, utf8, mut unused) }
+    let r = ReReader { text: re_letters(pattern, utf8, mut unused), emacs }
     let top = re_or(mut r, 0)?
     if r.at < r.text.len() { fail ReWrong { text: "Unmatched ) or \\)" } }
-    let g = Regex { sets: std.mem.take(mut r.sets), groups: r.groups, back: r.back, utf8 }
+    let g = Regex { sets: std.mem.take(mut r.sets), groups: r.groups, back: r.back, utf8, emacs }
     re_build(mut g, r.nodes, top)?
     g.steps.push(ReStep { what: '!' })
     g
@@ -115,7 +119,7 @@ priv fn re_seq(mut r: ReReader, deep: u64) -> u64 fails { ReWrong } {
                 r.sets.push(move set)
                 one = ReNode { kind: .Set, code: (r.sets.len() - 1).to_u32() }
             } else if x == 'b' || x == 'B' || x == '<' || x == '>' || x == '`' || x == '\'' { one.kind = .Place; anchor = true }
-            else if x == '{' && !start { fail ReWrong { text: "Invalid preceding regular expression" } }
+            else if x == '{' && !start && !r.emacs { fail ReWrong { text: "Invalid preceding regular expression" } }
         } else if code == '.' { one.kind = .Any }
         else if code == '[' { r.sets.push(re_set(mut r)?); one = ReNode { kind: .Set, code: (r.sets.len() - 1).to_u32() } }
         else if code == '^' && start && n.below.len() == 0 { one.kind = .Place; anchor = true }
@@ -128,7 +132,12 @@ priv fn re_seq(mut r: ReReader, deep: u64) -> u64 fails { ReWrong } {
         loop {
             let least: i64 = 0
             let most: i64 = -1
-            if r.at < r.text.len() && r.text[r.at] == '*' { r.at += 1 } else if r.sees('+') { least = 1; r.at += 2 } else if r.sees('?') { most = 1; r.at += 2 }
+            if r.at < r.text.len() && r.text[r.at] == '*' { r.at += 1 }
+            else if r.emacs {
+                if r.at == r.text.len() || r.text[r.at] != '+' && r.text[r.at] != '?' { break }
+                if r.text[r.at] == '+' { least = 1 } else { most = 1 }
+                r.at += 1
+            } else if r.sees('+') { least = 1; r.at += 2 } else if r.sees('?') { most = 1; r.at += 2 }
             else if r.sees('{') { r.at += 2; re_counts(mut r, mut least, mut most)? } else { break }
             r.nodes.push(ReNode { kind: .Times, below: [k], least, most })
             k = r.nodes.len() - 1
@@ -174,7 +183,7 @@ priv fn re_set(mut r: ReReader) -> ReSet fails { ReWrong } {
         if r.at >= r.text.len() { fail open }
         if r.text[r.at] == ']' && !first { r.at += 1; break }
         first = false
-        if r.text[r.at] == '[' && r.at + 1 < r.text.len() && r.text[r.at + 1] == ':' {
+        if !r.emacs && r.text[r.at] == '[' && r.at + 1 < r.text.len() && r.text[r.at + 1] == ':' {
             let e = r.at + 2
             while e + 1 < r.text.len() && !(r.text[e] == ':' && r.text[e + 1] == ']') { e += 1 }
             if e + 1 >= r.text.len() { fail open }
@@ -284,72 +293,131 @@ priv struct ReTry { step: u32, at: u32, slot: u32 = 0xffffffff }
 
 /// Matches at the start of `d`, or with `anywhere` tells only whether there is a match at all.
 pub fn Regex.match_(g: Regex, d: [u8], anywhere: bool) -> ReMatch {
-    // Where each letter is, which is clear where every byte is one.
-    let places: Vec<u32> = []
-    let t = re_letters(d, g.utf8, mut places)
-    let n = t.len()
+    let s = ReScan.new(g, d)
+    let n = s.t.len()
+    for start in 0..(if anywhere { n + 1 } else { 1 }) {
+        if start < n && s.t[start] >= RE_INSIDE { continue }
+        let m = re_try(g, mut s, start, n, anywhere)
+        if m.found || !anywhere { return m }
+    }
+    ReMatch {}
+}
+
+/// A text that is searched, and the room it takes.
+pub struct ReScan {
+    /// A number for each byte: the letter that begins there, as in `re_letters`, or from `RE_INSIDE` on for the others of a letter.
+    t: Vec<u32>, utf8: bool
+    slots: Vec<u64>, seen: Vec<u64> = [], todo: Vec<ReTry> = []
+    /// With `tidy`, the words of `seen` that a try wrote to are cleared after it.
+    touched: Vec<u64> = [], tidy: bool = false
+}
+
+pub fn ReScan.new(g: Regex, d: [u8]) -> ReScan {
+    let t: Vec<u32> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i].to_u32()
+        let n = if b < 128 || !g.utf8 { 1 } else { utf8_len(d, i) }
+        let code = if n == 0 { 0x200000 + b } else if n == 1 { b } else { b & (0x7fu32 >> n.to_u32()) }
+        for k in 1..n { code = code << 6 | (d[i + k] & 63).to_u32() }
+        t.push(code)
+        for k in 1..n { t.push(RE_INSIDE + d[i + k].to_u32()) }
+        i += if n == 0 { 1 } else { n }
+    }
+    // A step at a place leads to the same ends whenever it is met, as long as nothing refers back.
+    let seen: Vec<u64> = if g.back { [] } else { Vec.filled((g.steps.len() * (t.len() + 1) + 63) / 64, 0) }
+    ReScan { t: move t, utf8: g.utf8, slots: Vec.filled(g.groups * 2 + g.loops, std.u64.MAX), seen: move seen }
+}
+
+priv const RE_INSIDE: u32 = 0x300000
+
+/// The letter at `at` in a text that ends at `n`, and where the next one is. One that is cut off there is none.
+@inline
+priv fn ReScan.letter(s: ReScan, at: u64, n: u64) -> (u32, u64) {
+    let code = s.t[at]
+    if code < 128 || code >= 0x200000 || !s.utf8 { return (code, at + 1) }
+    let size: u64 = if code < 0x800 { 2 } else if code < 0x10000 { 3 } else { 4 }
+    if at + size > n { (RE_INSIDE, at + 1) } else { (code, at + size) }
+}
+
+/// The last match that starts before `before`, in a text that ends at `end`. Answers where it starts, and the match. It may start
+/// inside of a letter, if it needs none.
+pub fn Regex.last(g: Regex, mut s: ReScan, before: u64, end: u64) -> Option<(u64, ReMatch)> {
+    s.tidy = true
+    let start = before
+    while start > 0 {
+        start -= 1
+        if g.steps[0].what == 'c' && (start >= end || s.t[start].to_u64() != g.steps[0].a) { continue }
+        let m = re_try(g, mut s, start, end, false)
+        if m.found { return .Some((start, m)) }
+    }
+    .None
+}
+
+/// Matches at `start` in a text that ends at `n`. With `any`, the first match will do instead of the longest.
+priv fn re_try(g: Regex, mut r: ReScan, start: u64, n: u64, any: bool) -> ReMatch {
     let best = ReMatch {}
     let none = std.u64.MAX
-    let slots: Vec<u64> = Vec.filled(g.groups * 2 + g.loops, none)
-    // A step at a place leads to the same ends whenever it is met, as long as nothing refers back.
     let row = g.steps.len()
-    let seen: Vec<u64> = if g.back { [] } else { Vec.filled((row * (n + 1) + 63) / 64, 0) }
-    let todo: Vec<ReTry> = []
-    for start in 0..(if anywhere { n + 1 } else { 1 }) {
-        todo.push(ReTry { step: 0, at: start.to_u32() })
-        while todo.len() > 0 {
-            let now = todo[todo.len() - 1]
-            todo.truncate(todo.len() - 1)
-            if now.slot != 0xffffffff { slots[now.slot.to_u64()] = if now.at == 0xffffffff { none } else { now.at.to_u64() }; continue }
-            let k = now.step.to_u64()
-            let at = now.at.to_u64()
-            loop {
-                if !g.back {
-                    let bit = at * row + k
-                    if seen[bit / 64] >> (bit % 64) & 1 != 0 { break }
-                    seen[bit / 64] |= 1u64 << (bit % 64)
-                }
-                let s = g.steps[k]
-                k += 1
-                let good = match s.what {
-                    'c' => { at += 1; at <= n && t[at - 1].to_u64() == s.a }
-                    '.' => { at += 1; at <= n && t[at - 1] < 0x200000 }
-                    's' => { at += 1; at <= n && t[at - 1] < 0x200000 && g.sets[s.a].has(t[at - 1], g.utf8) }
-                    'x' => { todo.push(ReTry { step: s.b.to_u32(), at: at.to_u32() }); k = s.a; true }
-                    'j' => { k = s.a; true }
-                    '(' => { todo.push(ReTry { step: 0, at: (slots[s.a] & 0xffffffff).to_u32(), slot: s.a.to_u32() }); slots[s.a] = at; true }
-                    'm' => { let slot = g.groups * 2 + s.a; todo.push(ReTry { step: 0, at: (slots[slot] & 0xffffffff).to_u32(), slot: slot.to_u32() }); slots[slot] = at; true }
-                    'e' => slots[g.groups * 2 + s.a] != at
-                    'r' => {
-                        let from = slots[s.a * 2 - 2]
-                        let to = slots[s.a * 2 - 1]
-                        let same = from != none && to != none && at + (to - from) <= n
-                        if same { for i in 0..to - from { if t[from + i] != t[at + i] { same = false } }; at += to - from }
-                        same
-                    }
-                    '^' => at == 0
-                    '$' => at == n
-                    '`' => at == 0
-                    '\'' => at == n
-                    '!' => {
-                        if anywhere { return ReMatch { found: true } }
-                        if !best.found || at > best.letters {
-                            best = ReMatch { found: true, end: re_place(places, at), letters: at }
-                            if g.groups > 0 && slots[0] != none && slots[1] != none { best.grouped = true; best.from = re_place(places, slots[0]); best.to = re_place(places, slots[1]) }
-                        }
-                        false
-                    }
-                    _ => {
-                        let before = at > 0 && re_word(t[at - 1], g.utf8)
-                        let after = at < n && re_word(t[at], g.utf8)
-                        match s.what { 'b' => before != after, 'B' => before == after, '<' => !before && after, _ => before && !after }
-                    }
-                }
-                if !good { break }
-                continue()
+    r.todo.push(ReTry { step: 0, at: start.to_u32() })
+    while r.todo.len() > 0 {
+        let now = r.todo[r.todo.len() - 1]
+        r.todo.truncate(r.todo.len() - 1)
+        if now.slot != 0xffffffff { r.slots[now.slot.to_u64()] = if now.at == 0xffffffff { none } else { now.at.to_u64() }; continue }
+        let k = now.step.to_u64()
+        let at = now.at.to_u64()
+        loop {
+            if !g.back {
+                let bit = at * row + k
+                if r.seen[bit / 64] >> (bit % 64) & 1 != 0 { break }
+                if r.tidy && r.seen[bit / 64] == 0 { r.touched.push(bit / 64) }
+                r.seen[bit / 64] |= 1u64 << (bit % 64)
             }
+            let s = g.steps[k]
+            k += 1
+            let good = match s.what {
+                'c' => { let more = at < n; if more { let (code, next) = r.letter(at, n); more = code.to_u64() == s.a; at = next }; more }
+                '.' => { let more = at < n; if more { let (code, next) = r.letter(at, n); more = code < 0x200000 && !(g.emacs && code == '\n'); at = next }; more }
+                's' => { let more = at < n; if more { let (code, next) = r.letter(at, n); more = code < 0x200000 && g.sets[s.a].has(code, g.utf8); at = next }; more }
+                'x' => { r.todo.push(ReTry { step: s.b.to_u32(), at: at.to_u32() }); k = s.a; true }
+                'j' => { k = s.a; true }
+                '(' => { r.todo.push(ReTry { step: 0, at: (r.slots[s.a] & 0xffffffff).to_u32(), slot: s.a.to_u32() }); r.slots[s.a] = at; true }
+                'm' => { let slot = g.groups * 2 + s.a; r.todo.push(ReTry { step: 0, at: (r.slots[slot] & 0xffffffff).to_u32(), slot: slot.to_u32() }); r.slots[slot] = at; true }
+                'e' => r.slots[g.groups * 2 + s.a] != at
+                'r' => {
+                    let from = r.slots[s.a * 2 - 2]
+                    let to = r.slots[s.a * 2 - 1]
+                    let same = from != none && to != none && at + (to - from) <= n
+                    if same { for i in 0..to - from { if r.t[from + i] != r.t[at + i] { same = false } }; at += to - from }
+                    same
+                }
+                '^' => at == 0 || g.emacs && r.t[at - 1] == '\n'
+                '$' => at == n || g.emacs && r.t[at] == '\n'
+                '`' => at == 0
+                '\'' => at == n
+                '!' => {
+                    if any { r.todo.clear(); return ReMatch { found: true } }
+                    if !best.found || at > best.end {
+                        best = ReMatch { found: true, end: at }
+                        if g.groups > 0 && r.slots[0] != none && r.slots[1] != none { best.grouped = true; best.from = r.slots[0]; best.to = r.slots[1] }
+                    }
+                    false
+                }
+                _ => {
+                    let last = at
+                    while last > 0 && r.t[last - 1] >= RE_INSIDE { last -= 1 }
+                    let before = last > 0 && re_word(r.t[last - 1], g.utf8)
+                    let after = at < n && re_word(r.t[at], g.utf8)
+                    match s.what { 'b' => before != after, 'B' => before == after, '<' => !before && after, _ => before && !after }
+                }
+            }
+            if !good { break }
+            continue()
         }
     }
+    for k in start..(if best.found { best.end } else { start }) { if r.t[k] < RE_INSIDE { best.letters += 1 } }
+    for w in r.touched { r.seen[w] = 0 }
+    r.touched.clear()
     best
 }
 

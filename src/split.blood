@@ -1,0 +1,592 @@
+/// `split`: a file in pieces, by bytes, by lines, or into a number of parts.
+namespace bcore
+
+priv const SPLIT_HELP: str = "Usage: split [OPTION]... [FILE [PREFIX]]\nWrite pieces of FILE, or of standard input for none or -, to PREFIXaa, PREFIXab and so on. PREFIX is x, and a piece has 1000 lines.\n\n  -l, --lines=N  N lines each; -b, --bytes=SIZE  SIZE bytes each\n  -C, --line-bytes=SIZE  whole lines of at most SIZE bytes together\n  -n, --number=N  N pieces of the same size; l/N without cutting lines; r/N lines in turns\n                  K/N, l/K/N, r/K/N  only write piece K, to standard output\n  -a, --suffix-length=N  N letters behind PREFIX (2, and more where they are needed)\n  -d, --numeric-suffixes[=FROM]; -x, --hex-suffixes[=FROM]  digits instead, from FROM on with the long form\n      --additional-suffix=TEXT  something behind that\n  -e, --elide-empty-files  no empty pieces with -n\n      --filter=COMMAND  give the pieces to COMMAND, with their names in $$FILE\n  -t, --separator=LETTER  what lines end with; \\0 for NUL\n  -u, --unbuffered  write at once with -n r/...\n      --verbose  tell of each piece\n"
+
+@derive(Copy, Eq)
+priv enum SplitBy { Unsaid, Lines, Bytes, LineBytes, Parts, LineParts, Turns }
+
+priv struct Split {
+    by: SplitBy = .Unsaid, count: u64 = 1000
+    /// The one piece that is wanted, 0 for all.
+    only: u64 = 0
+    prefix: std.bytes.Bytes, end: std.bytes.Bytes = std.bytes.Bytes.new(), letters: str = "abcdefghijklmnopqrstuvwxyz"
+    /// How many letters, whether there may be more, and the number of the first and the next piece.
+    size: u64 = 0, grows: bool = true, from: Option<std.bytes.Bytes> = .None, next: u64 = 0, spent: bool = false, first: bool = true
+    /// What stands in front of the letters once there were too many pieces for them.
+    wide: std.bytes.Bytes = std.bytes.Bytes.new()
+    filter: Option<std.bytes.Bytes> = .None, loud: bool = false, skip_empty: bool = false, at_once: bool = false
+    eol: u8 = '\n', eol_said: bool = false
+    /// The input, so that no piece overwrites it.
+    input: Info
+    /// The piece at hand: its descriptor, its name and the command that takes it.
+    fd: i32 = -1, name: std.bytes.Bytes = std.bytes.Bytes.new(), pid: i32 = 0
+}
+
+pub fn split(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "bytes", takes: .Value, id: 'b' }, Long { name: "lines", takes: .Value, id: 'l' }, Long { name: "line-bytes", takes: .Value, id: 'C' },
+        Long { name: "number", takes: .Value, id: 'n' }, Long { name: "elide-empty-files", takes: .Nothing, id: 'e' }, Long { name: "unbuffered", takes: .Nothing, id: 'u' },
+        Long { name: "suffix-length", takes: .Value, id: 'a' }, Long { name: "additional-suffix", takes: .Value, id: 2 }, Long { name: "numeric-suffixes", takes: .Maybe, id: 'd' },
+        Long { name: "hex-suffixes", takes: .Maybe, id: 'x' }, Long { name: "filter", takes: .Value, id: 3 }, Long { name: "verbose", takes: .Nothing, id: 4 },
+        Long { name: "separator", takes: .Value, id: 't' },
+    ]
+    let shorts: [u8] = b"0123456789C:a:b:del:n:t:ux"
+    let p = demand_part(c, 1, shorts, longs)
+    // What it tells may get lost without stopping it. That shows at the end.
+    c.unseen = true
+    let s = Split { prefix: own(b"x"), input: info_of(std.sys.zero_stat()) }
+    // `-12` is an old way to write `-l 12`.
+    let digits = false
+    for h in p.hits {
+        let v = h.value.clone() ?? own(b"")
+        match h.id {
+            'a' => {
+                let a = amount_of(v, "")
+                if !a.good { return misread(mut c, "invalid suffix length: ", v, 0) }
+                if a.minus && a.n > 0 || a.far { return misread(mut c, "invalid suffix length: ", v, 75) }
+                s.size = a.n
+            }
+            2 => {
+                if std.bytes.rfind_byte(v, '/') is .Some(_) { let m = own(b"invalid suffix "); m.push_bytes(said(v)); m.push_str(", contains directory separator"); return usage(mut c, m, 1) }
+                s.end = move v
+            }
+            'b' | 'l' | 'C' => {
+                if s.by != .Unsaid { return usage(mut c, "cannot split in more than one way", 1) }
+                s.by = if h.id == 'b' { .Bytes } else if h.id == 'l' { .Lines } else { .LineBytes }
+                let a = amount_of(v, if h.id == 'l' { "" } else { "bEGKkMmPQRTYZ" })
+                if !a.good || a.minus || a.n == 0 { return misread(mut c, if h.id == 'b' { "invalid number of bytes: " } else { "invalid number of lines: " }, v, 0) }
+                s.count = a.n
+            }
+            'n' => {
+                if s.by != .Unsaid { return usage(mut c, "cannot split in more than one way", 1) }
+                if !split_parts(mut c, mut s, v) { return true }
+            }
+            'u' => s.at_once = true
+            't' => {
+                if v.len() == 0 { c.complain("empty record separator", 0); return true }
+                if std.bytes.eq(v, b"\\0") { v = own(b"\0") }
+                if v.len() > 1 { return misread(mut c, "multi-character separator ", v, 0) }
+                if s.eol_said && s.eol != v.byte(0) { c.complain("multiple separator characters specified", 0); return true }
+                s.eol = v.byte(0)
+                s.eol_said = true
+            }
+            'd' | 'x' => {
+                s.letters = if h.id == 'd' { "0123456789" } else { "0123456789abcdef" }
+                if h.value.is_some() {
+                    let good = true
+                    for b in v.view_of() { if std.bytes.find_byte(s.letters, 0, s.letters.len(), b) == s.letters.len() { good = false } }
+                    if !good {
+                        let m = said(v)
+                        m.push_str(if h.id == 'd' { ": invalid start value for numerical suffix" } else { ": invalid start value for hexadecimal suffix" })
+                        return usage(mut c, m, 1)
+                    }
+                    while v.len() > 1 && v.byte(0) == '0' { v.consume(1) }
+                    s.from = .Some(move v)
+                }
+            }
+            'e' => s.skip_empty = true
+            3 => { s.filter = .Some(move v) }
+            4 => s.loud = true
+            _ => {
+                if !digits && s.by != .Unsaid { return usage(mut c, "cannot split in more than one way", 1) }
+                if !digits { s.by = .Lines; s.count = split_digits(c) }
+                digits = true
+            }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, SPLIT_HELP, 1) }
+    if s.only != 0 && s.filter.is_some() { return usage(mut c, "--filter does not process a chunk extracted to stdout", 1) }
+    if s.by == .Unsaid { s.by = .Lines }
+    if s.count == 0 { return misread(mut c, "invalid number of lines: ", b"0", 0) }
+    if !split_suffix(mut c, mut s) { return true }
+    if p.rest.len() > 2 { return usage(mut c, named_text("extra operand ", p.rest[2]), 1) }
+    if s.from is .Some(v) && v.len() > s.size { return usage(mut c, "numerical suffix start value is too large for the suffix length", 1) }
+    let name = if p.rest.len() > 0 { p.rest[0].clone() } else { own(b"-") }
+    if p.rest.len() == 2 { s.prefix = p.rest[1].clone() }
+    let fd: i32 = 0
+    if !std.bytes.eq(name, b"-") {
+        fd = files_open(HERE, name, O_RDONLY, 0)
+        if fd < 0 { c.complain(ending(named("cannot open ", name), " for reading"), -fd); return true }
+    }
+    let .Some(info) = file_info(fd) else { c.complain(quoted(name, false), 9); return true }
+    s.input = info
+    if s.filter.is_some() { let _ = Sys.sys_signal(13, 1) }
+    let code: i32 = try {
+        match s.by {
+            .Lines => split_lines_by(mut c, mut s, fd)?
+            .Bytes => split_bytes(mut c, mut s, fd)?
+            .LineBytes => split_line_bytes(mut c, mut s, fd)?
+            .Turns => split_turns(mut c, mut s, fd)?
+            _ => {
+                let size: u64 = 0
+                let from = split_sized(mut c, fd, name, mut size)?
+                if s.by == .Parts { split_equal(mut c, mut s, from, size)? } else { split_whole(mut c, mut s, from, size)? }
+            }
+        }
+        split_close(mut c, mut s)
+        0
+    } catch { std.os.Errno { code } => code }
+    if code != 0 { c.complain(quoted(name, false), code) }
+    true
+}
+
+/// The number in the last word that has one as options: `-1 -2` is `-2`.
+priv fn split_digits(c: Ctx) -> u64 {
+    let count: u64 = 0
+    let k: u64 = 1
+    while k < c.words.len() {
+        let w = c.words[k].view_of()
+        k += 1
+        if std.bytes.eq(w, b"--") { break }
+        if w.len() < 2 || w[0] != '-' || w[1] == '-' { continue }
+        let some = false
+        for x in 1..w.len() {
+            if w[x] >= '0' && w[x] <= '9' {
+                let n = (w[x] - '0').to_u64()
+                if !some { count = 0; some = true }
+                count = if count > (std.u64.MAX - n) / 10 { std.u64.MAX } else { count * 10 + n }
+            } else if std.bytes.find_byte("Cablnt", 0, 6, w[x]) < 6 { if x + 1 == w.len() { k += 1 }; break }
+        }
+    }
+    count
+}
+
+/// `WORD ‘NAME’`, in the quotes for texts.
+priv fn named_text(word: str, name: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let m = own(word)
+    m.push_bytes(said(name))
+    m
+}
+
+/// Reads a value of `-n`. False after a complaint.
+priv fn split_parts(mut c: Ctx, mut s: Split, all: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let v = all
+    s.by = .Parts
+    while v.len() > 0 && std.bytes.is_space(v[0]) { v = v[1..] }
+    if v.len() > 1 && v[1] == '/' && (v[0] == 'l' || v[0] == 'r') { s.by = if v[0] == 'l' { .LineParts } else { .Turns }; v = v[2..] }
+    let cut = std.bytes.find_byte(v, 0, v.len(), '/')
+    let count = if cut < v.len() { v[cut + 1..] } else { v }
+    let a = amount_of(count, "")
+    if !a.good || a.minus || a.n == 0 { return !misread(mut c, "invalid number of chunks: ", count, 0) }
+    s.count = a.n
+    if cut < v.len() {
+        let k = amount_of(v[..cut], "")
+        if !k.good || k.minus || k.n == 0 || k.n > a.n { return !misread(mut c, "invalid chunk number: ", v[..cut], 0) }
+        s.only = k.n
+    }
+    true
+}
+
+/// Works out how long the suffixes are. False after a complaint.
+priv fn split_suffix(mut c: Ctx, mut s: Split) -> bool needs { Sys, std.os.Libc } {
+    let base = s.letters.len()
+    let parts = s.by == .Parts || s.by == .LineParts || s.by == .Turns
+    let start: u64 = 0
+    if s.from is .Some(v) {
+        s.grows = false
+        for b in v.view_of() {
+            let n = std.bytes.find_byte(s.letters, 0, base, b)
+            start = if start > (std.u64.MAX - n) / base { std.u64.MAX } else { start * base + n }
+        }
+    }
+    let needs: u64 = 0
+    if parts {
+        s.grows = false
+        // A start that is one of the pieces' own numbers makes the last one larger.
+        let last = s.count - 1
+        if s.from.is_some() && start < s.count { last = if last > std.u64.MAX - start { std.u64.MAX } else { last + start } }
+        needs = 1
+        while last >= base { last /= base; needs += 1 }
+    }
+    if s.size > 0 {
+        if s.size < needs {
+            let m = own(b"the suffix length needs to be at least ")
+            m.push_u64(needs)
+            c.complain(m, 0)
+            return false
+        }
+        s.grows = false
+    } else { s.size = if needs > 2 { needs } else { 2 } }
+    s.next = start
+    true
+}
+
+/// The name of the next piece.
+priv fn split_name(mut c: Ctx, mut s: Split) needs { Sys, std.os.Libc } {
+    let base = s.letters.len()
+    let letters: [u8] = s.letters
+    let room: u64 = 1
+    let far = false
+    for _k in 0..s.size { if room > std.u64.MAX / base { far = true } else { room *= base } }
+    // Before the first letter would become the last there is, the names get longer: `xyz` is followed by `xzaaa`.
+    if s.grows && !far && s.next == room - room / base {
+        s.wide.push_byte(letters[base - 1])
+        s.size += 1
+        s.next = 0
+    } else if !far && s.next >= room { c.complain("output file suffixes exhausted", 0); c.finish(); Sys.sys_exit(1) }
+    if s.size > 1 << 24 { c.die("memory exhausted", 0) }
+    let digits: Vec<u8> = Vec.filled(s.size, 0)
+    let left = s.next
+    let k = s.size
+    while k > 0 { k -= 1; digits[k] = letters[left % base]; left /= base }
+    s.next += 1
+    s.name.clear()
+    s.name.push_bytes(s.prefix)
+    s.name.push_bytes(s.wide)
+    s.name.push_bytes(digits)
+    s.name.push_bytes(s.end)
+}
+
+/// Reports a piece that can't be written and ends the program.
+priv fn split_failed(mut c: Ctx, name: [u8], code: i32) needs { Sys, std.os.Libc } { c.die(quoted(name, false), code) }
+
+/// Ends the piece at hand and begins a new one.
+priv fn split_open(mut c: Ctx, mut s: Split) needs { Sys, std.os.Libc } {
+    split_close(mut c, mut s)
+    split_name(mut c, mut s)
+    split_begin(mut c, mut s)
+}
+
+/// Opens the file with the name at hand, or starts the command for it.
+priv fn split_begin(mut c: Ctx, mut s: Split) needs { Sys, std.os.Libc } {
+    if s.filter is .Some(command) {
+        if s.loud { split_told(mut c, "executing with FILE=", quoted(s.name, false)) }
+        let ends: [i32; 2] = [0, 0]
+        let failed: i32 = try { let _ = Sys.sys_pipe(mut ends, O_CLOEXEC)?; 0 } catch { std.os.Errno { code } => code }
+        if failed != 0 { c.die("failed to create pipe", failed) }
+        s.pid = split_start(mut c, command, s.name, ends[0])
+        let _ = Sys.sys_close(ends[0])
+        s.fd = ends[1]
+        return
+    }
+    if s.loud { split_told(mut c, "creating file ", quoted(s.name, true)) }
+    // What is there is only emptied once it is sure that it isn't the input.
+    let fd = files_open(HERE, s.name, O_WRONLY | O_CREAT | O_EXCL, 0x1b6)
+    if fd == -EEXIST {
+        fd = files_open(HERE, s.name, O_WRONLY | O_CREAT, 0x1b6)
+        if fd >= 0 {
+            let .Some(i) = file_info(fd) else { split_failed(mut c, s.name, 9); return }
+            if files_same(i, s.input) { c.die(ending(quoted(s.name, true), " would overwrite input; aborting"), 0) }
+            let code: i32 = try { let _ = Sys.sys_ftruncate(fd, 0)?; 0 } catch { std.os.Errno { code } => code }
+            if code != 0 && i.regular() { c.die(ending(quoted(s.name, false), ": error truncating"), code) }
+        }
+    }
+    if fd < 0 { split_failed(mut c, s.name, -fd) }
+    s.fd = fd
+}
+
+priv fn split_told(mut c: Ctx, what: str, name: [u8]) needs { Sys, std.os.Libc } {
+    c.out.push_str(what)
+    c.out.push_bytes(name)
+    c.out.push_byte('\n')
+    c.room()
+}
+
+/// Starts a command that reads a piece from `from`.
+priv fn split_start(mut c: Ctx, command: [u8], name: [u8], from: i32) -> i32 needs { Sys, std.os.Libc } {
+    let shell = env_get("SHELL\0") ?? own(b"/bin/sh")
+    let base: u64 = if std.bytes.rfind_byte(shell, '/') is .Some(k) { k + 1 } else { 0 }
+    let args = CWords.new([own(shell.view_range(base, shell.len())), own(b"-c"), own(command)], 0)
+    let list: Vec<std.bytes.Bytes> = []
+    for e in env_entries() ?? [] { if !env_sets(e, b"FILE=") { list.push(e.clone()) } }
+    let file = own(b"FILE=")
+    file.push_bytes(name)
+    list.push(move file)
+    let vars = CWords.new(list, 0)
+    let pid: i32 = try { Sys.sys_fork()? } catch { std.os.Errno { code } => { c.die("fork system call failed", code); return 0 } }
+    if pid != 0 { let _ = args.alive(); let _ = vars.alive(); return pid }
+    let _ = try { Sys.sys_dup2(from, 0)? } catch { std.os.Errno { code } => code }
+    let _ = Sys.sys_signal(13, 0)
+    let code: i32 = try { Sys.sys_execve(cpath(shell), args.at.view_of(), vars.at.view_of())? } catch { std.os.Errno { code } => code }
+    let m = own(b"failed to run command: \"")
+    m.push_bytes(shell)
+    m.push_str(" -c ")
+    m.push_bytes(command)
+    m.push_byte('"')
+    ctx_say(c, m, code, '\n')
+    Sys.sys_exit(1)
+    0
+}
+
+/// Ends the piece at hand. What went wrong with it ends the program.
+priv fn split_close(mut c: Ctx, mut s: Split) needs { Sys, std.os.Libc } {
+    if s.fd < 0 { return }
+    let code = files_close(s.fd)
+    s.fd = -1
+    if s.pid == 0 { if code != 0 { split_failed(mut c, s.name, code) }; return }
+    split_wait(mut c, s, s.pid, s.name)
+    s.pid = 0
+}
+
+priv fn split_wait(mut c: Ctx, s: Split, pid: i32, name: [u8]) needs { Sys, std.os.Libc } {
+    let status: i32 = 0
+    while Sys.sys_waitpid(pid, mut status, 0) < 0 { if date_errno() != EINTR { c.die("waiting for child process", date_errno()) } }
+    let m = own(b"with FILE=")
+    m.push_bytes(quoted(name, false))
+    let died = status & 0x7f
+    if died != 0 && died != 13 { m.push_str(", signal "); m.push_bytes(sig_name(died)) }
+    else if died == 0 && status >> 8 & 0xff != 0 { m.push_str(", exit "); m.push_i64((status >> 8 & 0xff).to_i64()) }
+    else { return }
+    m.push_str(" from command: ")
+    if s.filter is .Some(f) { m.push_bytes(f) }
+    c.complain(m, 0)
+    c.finish()
+    Sys.sys_exit(if died != 0 { 128 + died } else { status >> 8 & 0xff })
+}
+
+/// Writes into the piece at hand. A command may stop reading early; then the rest of its piece is left out.
+priv fn split_write(mut c: Ctx, mut s: Split, data: [u8]) needs { Sys, std.os.Libc } {
+    if data.len() == 0 { return }
+    let code: i32 = try { write_all(s.fd, data)?; 0 } catch { std.os.Errno { code } => code }
+    if code == 0 || code == EPIPE && s.filter.is_some() { return }
+    split_failed(mut c, s.name, code)
+}
+
+priv const SPLIT_BLOCK: u64 = 131072
+
+priv fn split_lines_by(mut c: Ctx, mut s: Split, fd: i32) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.new()
+    // How many lines the piece at hand may still take. A new one begins only with something to put in.
+    let left: u64 = 0
+    while fill(mut buf, fd, SPLIT_BLOCK)? > 0 {
+        let at: u64 = 0
+        while at < buf.len() {
+            if left == 0 { split_open(mut c, mut s); left = s.count }
+            let end = lines_skip(buf, at, mut left, s.eol)
+            split_write(mut c, mut s, buf.view_range(at, end))
+            at = end
+        }
+    }
+}
+
+priv fn split_bytes(mut c: Ctx, mut s: Split, fd: i32) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.new()
+    let left: u64 = 0
+    while fill(mut buf, fd, SPLIT_BLOCK)? > 0 {
+        let at: u64 = 0
+        while at < buf.len() {
+            if left == 0 { split_open(mut c, mut s); left = s.count }
+            let n = if left < buf.len() - at { left } else { buf.len() - at }
+            split_write(mut c, mut s, buf.view_range(at, at + n))
+            at += n
+            left -= n
+        }
+    }
+}
+
+/// As many whole lines as fit, and a line that is too long in pieces of its own.
+priv fn split_line_bytes(mut c: Ctx, mut s: Split, fd: i32) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.new()
+    let used: u64 = 0
+    let ended = false
+    while !ended || buf.len() > 0 {
+        // Enough to see where a line ends, or that it is too long.
+        while !ended && buf.len() <= s.count && std.bytes.find_byte(buf, 0, buf.len(), s.eol) == buf.len() { if fill_more(mut buf, fd, SPLIT_BLOCK)? == 0 { ended = true } }
+        let at: u64 = 0
+        while at < buf.len() {
+            let e = std.bytes.find_byte(buf, at, buf.len(), s.eol)
+            if e == buf.len() && !ended && buf.len() - at < s.count { break }
+            let size = (if e < buf.len() { e + 1 } else { e }) - at
+            let whole = size <= s.count
+            // The last line, if it has no end, never fills a piece to the brim that has others.
+            let brim = if e == buf.len() && used > 0 { 1u64 } else { 0 }
+            if s.fd < 0 || used + size + brim > s.count || used + size < size { split_open(mut c, mut s); used = 0 }
+            let n = if whole { size } else { s.count }
+            split_write(mut c, mut s, buf.view_range(at, at + n))
+            used += n
+            at += n
+        }
+        if at == 0 && !ended { if fill_more(mut buf, fd, SPLIT_BLOCK)? == 0 { ended = true } }
+        buf.consume(at)
+    }
+}
+
+/// A file that can be read from any place, with all of the input, and how large it is. The input itself if it is one.
+priv fn split_sized(mut c: Ctx, fd: i32, name: [u8], mut size: u64) -> i32 needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let .Some(i) = file_info(fd) else { fail std.os.Errno { code: 9 } }
+    let at = seek(fd, 0, std.os.SEEK_CUR)
+    if i.regular() && i.size > 0 && at is .Some(from) { size = if from < i.size { i.size - from } else { 0 }; return fd }
+    let buf = std.bytes.Bytes.new()
+    let scratch: i32 = -1
+    loop {
+        let n: u64 = try { fill(mut buf, fd, SPLIT_BLOCK)? } catch { std.os.Errno { code } => { c.die(if code == 9 { quoted(name, false) } else { ending(quoted(name, false), ": cannot determine file size") }, code); 0 } }
+        if scratch < 0 { scratch = ctx_scratch_in(tac_folder())? }
+        if n == 0 { break }
+        write_all(scratch, buf)?
+        size += n
+        continue()
+    }
+    let _ = Sys.sys_lseek(scratch, 0, std.os.SEEK_SET)?
+    scratch
+}
+
+/// Where the piece `k`, from 0 on, ends: the first ones are one byte larger where it doesn't come out even.
+priv fn split_edge(size: u64, count: u64, k: u64) -> u64 { size / count * (k + 1) + (if k + 1 < size % count { k + 1 } else { size % count }) }
+
+priv fn split_equal(mut c: Ctx, mut s: Split, fd: i32, size: u64) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.new()
+    let from: u64 = 0
+    if s.only > 0 {
+        from = if s.only > 1 { split_edge(size, s.count, s.only - 2) } else { 0 }
+        let _ = Sys.sys_lseek(fd, from.to_i64(), std.os.SEEK_CUR)?
+        let left = split_edge(size, s.count, s.only - 1) - from
+        while left > 0 {
+            let n = fill(mut buf, fd, if left < SPLIT_BLOCK { left } else { SPLIT_BLOCK })?
+            if n == 0 { break }
+            let code: i32 = try { write_all(1, buf)?; 0 } catch { std.os.Errno { code } => code }
+            if code != 0 { c.die("-", code) }
+            left -= n
+        }
+        return
+    }
+    for k in 0..s.count {
+        let to = split_edge(size, s.count, k)
+        if to == from && s.skip_empty { continue }
+        split_open(mut c, mut s)
+        let left = to - from
+        while left > 0 {
+            let n = fill(mut buf, fd, if left < SPLIT_BLOCK { left } else { SPLIT_BLOCK })?
+            if n == 0 { break }
+            split_write(mut c, mut s, buf)
+            left -= n
+        }
+        from = to
+    }
+}
+
+/// Pieces of whole lines: a line belongs to the piece where it begins.
+priv fn split_whole(mut c: Ctx, mut s: Split, fd: i32, size: u64) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.new()
+    let k: u64 = 0
+    let edge = split_edge(size, s.count, 0)
+    // The place of the buffer in the input, and whether the next byte begins a line.
+    let place: u64 = 0
+    let fresh = true
+    let opened = false
+    if s.only > 1 {
+        // Nothing before the byte in front of the piece matters: that one tells whether a line begins there.
+        let from = split_edge(size, s.count, s.only - 2)
+        if from > 0 { place = from - 1; fresh = false; let _ = Sys.sys_lseek(fd, place.to_i64(), std.os.SEEK_CUR)? }
+        k = s.only - 1
+        edge = split_edge(size, s.count, k)
+        if from > 0 { k -= 1; edge = from }
+    }
+    while place < size {
+        let n = fill(mut buf, fd, if size - place < SPLIT_BLOCK { size - place } else { SPLIT_BLOCK })?
+        if n == 0 { break }
+        let at: u64 = 0
+        while at < n {
+            if fresh {
+                while place + at >= edge {
+                    if s.only == 0 && !opened && !s.skip_empty { split_open(mut c, mut s) }
+                    k += 1
+                    opened = false
+                    edge = split_edge(size, s.count, k)
+                }
+                if s.only > 0 && k + 1 > s.only { return }
+                if s.only == 0 && !opened { split_open(mut c, mut s); opened = true }
+            }
+            // All lines that begin in front of the edge, or the rest of the one at hand.
+            let to = at
+            if fresh && edge - place - at > 1 && edge - place <= n {
+                to = if std.bytes.rfind_byte(buf.view_range(at, edge - place - 1), s.eol) is .Some(e) { at + e + 1 } else { at }
+            } else if fresh && edge - place > n { to = if std.bytes.rfind_byte(buf.view_range(at, n), s.eol) is .Some(e) { at + e + 1 } else { at } }
+            fresh = to > at
+            if to == at {
+                let e = std.bytes.find_byte(buf, at, n, s.eol)
+                to = if e < n { e + 1 } else { n }
+                fresh = e < n
+            }
+            if s.only == 0 { split_write(mut c, mut s, buf.view_range(at, to)) } else if k + 1 == s.only { c.put(buf.view_range(at, to)) }
+            at = to
+        }
+        place += n
+    }
+    if s.only > 0 || s.skip_empty { return }
+    if opened { k += 1 }
+    while k < s.count { split_open(mut c, mut s); k += 1 }
+}
+
+/// One of several pieces that are open at a time.
+priv struct SplitPart { name: std.bytes.Bytes, fd: i32 = -1, pid: i32 = 0, held: std.bytes.Bytes, begun: bool = false, done: bool = false }
+
+/// Lines in turns, the first to the first piece and so on.
+priv fn split_turns(mut c: Ctx, mut s: Split, fd: i32) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.new()
+    let k: u64 = 0
+    if s.only > 0 {
+        while fill(mut buf, fd, SPLIT_BLOCK)? > 0 {
+            let at: u64 = 0
+            while at < buf.len() {
+                let e = std.bytes.find_byte(buf, at, buf.len(), s.eol)
+                let to = if e < buf.len() { e + 1 } else { e }
+                if k + 1 == s.only { c.put(buf.view_range(at, to)) }
+                if e < buf.len() { k = (k + 1) % s.count }
+                at = to
+            }
+            if s.at_once { c.flush() } else { c.tick(fd) }
+        }
+        return
+    }
+    if s.count > 1 << 24 && (s.count > 1 << 40 || Sys.sys_memory_there(s.count * 128) == 0) { c.die("memory exhausted", 0) }
+    let _ = files_deep(16)
+    let parts: Vec<SplitPart> = []
+    for _x in 0..s.count { split_name(mut c, mut s); parts.push(SplitPart { name: s.name.clone(), held: std.bytes.Bytes.new() }) }
+    while fill(mut buf, fd, SPLIT_BLOCK)? > 0 {
+        let at: u64 = 0
+        while at < buf.len() {
+            let e = std.bytes.find_byte(buf, at, buf.len(), s.eol)
+            let to = if e < buf.len() { e + 1 } else { e }
+            parts[k].held.push_bytes(buf.view_range(at, to))
+            // It exists from its first line on, but gets what it holds in larger pieces.
+            if !parts[k].begun { split_ready(mut c, mut s, mut parts, k) }
+            if parts[k].held.len() >= 65536 || s.at_once { split_part(mut c, mut s, mut parts, k) }
+            if e < buf.len() { k = (k + 1) % s.count }
+            at = to
+        }
+    }
+    for x in 0..s.count {
+        if !parts[x].begun && s.skip_empty { continue }
+        if parts[x].held.len() > 0 || !parts[x].begun { split_part(mut c, mut s, mut parts, x) }
+        if parts[x].fd >= 0 { let code = files_close(parts[x].fd); parts[x].fd = -1; if code != 0 { split_failed(mut c, parts[x].name, code) } }
+        if parts[x].pid > 0 { let pid = parts[x].pid; split_wait(mut c, s, pid, parts[x].name) }
+    }
+}
+
+/// Opens a piece. There can be more of them than files may be open: then one is closed and opened again later.
+priv fn split_ready(mut c: Ctx, mut s: Split, mut parts: Vec<SplitPart>, k: u64) needs { Sys, std.os.Libc } {
+    if parts[k].fd < 0 {
+        loop {
+            let fd: i32 = -1
+            if parts[k].begun { fd = files_open(HERE, parts[k].name, O_WRONLY | O_APPEND | O_NONBLOCK, 0) } else {
+                let spare = Sys.sys_fd_copy(0, 1030, 3)
+                if spare < 0 { fd = -24 } else {
+                    let _ = Sys.sys_close(spare)
+                    s.fd = -1
+                    s.pid = 0
+                    s.name = parts[k].name.clone()
+                    split_begin(mut c, mut s)
+                    fd = s.fd
+                    parts[k].pid = s.pid
+                    s.fd = -1
+                    s.pid = 0
+                }
+            }
+            if fd >= 0 { parts[k].fd = fd; parts[k].begun = true; break }
+            let other: Option<u64> = .None
+            for x in 0..parts.len() { if parts[x].fd >= 0 && parts[x].pid == 0 { other = .Some(x); break } }
+            if fd != -24 && fd != -23 || other is .None { split_failed(mut c, parts[k].name, -fd) }
+            if other is .Some(x) { let code = files_close(parts[x].fd); parts[x].fd = -1; if code != 0 { split_failed(mut c, parts[x].name, code) } }
+            continue()
+        }
+    }
+}
+
+/// Writes what a piece holds.
+priv fn split_part(mut c: Ctx, mut s: Split, mut parts: Vec<SplitPart>, k: u64) needs { Sys, std.os.Libc } {
+    split_ready(mut c, mut s, mut parts, k)
+    let code: i32 = try { write_all(parts[k].fd, parts[k].held)?; 0 } catch { std.os.Errno { code } => code }
+    parts[k].held.clear()
+    if code != 0 && !(code == EPIPE && s.filter.is_some()) { split_failed(mut c, parts[k].name, code) }
+}

@@ -1,0 +1,242 @@
+/// `shuf`: lines in random order, or some of them.
+namespace bcore
+
+priv const SHUF_HELP: str = "Usage: shuf [OPTION]... [FILE]\n       shuf -e [OPTION]... [WORD]...\n       shuf -i LO-HI [OPTION]...\nWrite the lines of FILE, or of standard input for none or -, in random order.\n\n  -e, --echo  the WORDs instead of lines; -i, --input-range=LO-HI  the numbers from LO to HI\n  -n, --head-count=N  at most N of them; -r, --repeat  each may come again, for ever without -n\n  -o, --output=FILE  write to FILE, which may be the one that is read\n      --random-source=FILE  take what is random from FILE, so that the same comes out again\n  -z, --zero-terminated  lines end in a NUL\n"
+
+/// Input larger than this is never kept whole if only some of its lines are wanted.
+priv const SHUF_MOST: u64 = 8 << 20
+
+/// Where random numbers come from. What is left of one is used for the next: `value` is random below or at `top`.
+priv struct Dice { fd: i32, name: std.bytes.Bytes, buf: std.bytes.Bytes, at: u64 = 0, value: u64 = 0, top: u64 = 0 }
+
+priv fn Dice.new(fd: i32, name: [u8]) -> Dice { Dice { fd, name: own(name), buf: std.bytes.Bytes.new() } }
+
+priv fn Dice.byte(mut d: Dice, mut c: Ctx) -> u64 needs { Sys, std.os.Libc } {
+    if d.at == d.buf.len() {
+        d.at = 0
+        if d.fd < 0 {
+            if d.buf.len() == 0 { d.buf = std.bytes.Bytes.zeroed(256) }
+            if Sys.sys_getrandom(mut d.buf.slice_mut(0, 256), 0) != 256 { c.die("getrandom", 5) }
+        } else {
+            let code: i32 = try { let _ = fill(mut d.buf, d.fd, 4096)?; 0 } catch { std.os.Errno { code } => code }
+            if code != 0 || d.buf.len() == 0 {
+                let m = said(d.name)
+                m.push_str(if code != 0 { ": read error" } else { ": end of file" })
+                c.die(m, code)
+            }
+        }
+    }
+    d.at += 1
+    d.buf.byte(d.at - 1).to_u64()
+}
+
+/// A random number from 0 to `most`, each as likely as the others.
+priv fn Dice.up_to(mut d: Dice, mut c: Ctx, most: u64) -> u64 needs { Sys, std.os.Libc } {
+    if most == std.u64.MAX {
+        let v: u64 = 0
+        for _k in 0..8 { v = v << 8 | d.byte(mut c) }
+        return v
+    }
+    let ways = most + 1
+    loop {
+        while d.top < most {
+            d.value = d.value.wrapping_mul(256).wrapping_add(d.byte(mut c))
+            d.top = d.top.wrapping_mul(256).wrapping_add(255)
+        }
+        if d.top == most {
+            let v = d.value
+            d.value = 0
+            d.top = 0
+            return v
+        }
+        // Past the last whole round of `ways` some numbers would come more often. What lies there is random again.
+        let over = (d.top - most) % ways
+        let good = d.top - over
+        if d.value <= good {
+            let v = d.value % ways
+            d.value /= ways
+            d.top = (d.top - most) / ways
+            return v
+        }
+        d.value = d.value - good - 1
+        d.top = over - 1
+        continue()
+    }
+}
+
+pub fn shuf(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "echo", takes: .Nothing, id: 'e' }, Long { name: "input-range", takes: .Value, id: 'i' },
+        Long { name: "head-count", takes: .Value, id: 'n' }, Long { name: "output", takes: .Value, id: 'o' },
+        Long { name: "random-source", takes: .Value, id: 'R' }, Long { name: "repeat", takes: .Nothing, id: 'r' },
+        Long { name: "zero-terminated", takes: .Nothing, id: 'z' },
+    ]
+    let shorts: [u8] = b"ei:n:o:rz"
+    let p = demand_part(c, 1, shorts, longs)
+    let words = false
+    let range: Option<(u64, u64)> = .None
+    let most = std.u64.MAX
+    let out: Option<std.bytes.Bytes> = .None
+    let source: Option<std.bytes.Bytes> = .None
+    let again = false
+    let eol: u8 = '\n'
+    for h in p.hits {
+        let v = h.value.clone() ?? own(b"")
+        match h.id {
+            'e' => words = true
+            'i' => {
+                if range is .Some(_) { c.complain("multiple -i options specified", 0); return true }
+                let cut = std.bytes.find_byte(v, 0, v.len(), '-')
+                let a = amount_of(v.view_range(0, cut), "")
+                let b = if cut < v.len() { amount_of(v.view_range(cut + 1, v.len()), "") } else { Amount {} }
+                let good = a.good && b.good && !a.minus && !b.minus
+                // One less than its start is an empty range, and all numbers there are would be one too many.
+                if !good || a.far || b.far || a.n > b.n && a.n - b.n != 1 || a.n <= b.n && b.n - a.n == std.u64.MAX { return misread(mut c, "invalid input range: ", v, if good && (a.far || b.far) { 75 } else { 0 }) }
+                range = .Some((a.n, b.n))
+            }
+            'n' => {
+                let a = amount_of(v, "")
+                if !a.good || a.minus { return misread(mut c, "invalid line count: ", v, 0) }
+                if a.n < most { most = a.n }
+            }
+            'o' => {
+                if out is .Some(o) && !std.bytes.eq(o, v) { c.complain("multiple output files specified", 0); return true }
+                out = .Some(move v)
+            }
+            'R' => {
+                if source is .Some(s) && !std.bytes.eq(s, v) { c.complain("multiple random sources specified", 0); return true }
+                source = .Some(move v)
+            }
+            'r' => again = true
+            _ => eol = 0
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, SHUF_HELP, 1) }
+    if words && range.is_some() { return usage(mut c, "cannot combine -e and -i options", 1) }
+    if !words && p.rest.len() > (if range.is_some() { 0 } else { 1 }) { return extra(mut c, p.rest[if range.is_some() { 0 } else { 1 }], 1) }
+
+    // The lines, one after the other in one block, and where each begins. The end of the last is the last entry.
+    let text = std.bytes.Bytes.new()
+    let at: Vec<u64> = []
+    let count: u64 = 0
+    let dice = Dice.new(-1, b"")
+    // Whether the lines at hand are already those that are wanted.
+    let picked = false
+    let first: u64 = 0
+    if words {
+        for w in p.rest { at.push(text.len()); text.push_bytes(w); text.push_byte(eol) }
+        at.push(text.len())
+        count = p.rest.len()
+    } else if range is .Some(r) {
+        first = r.0
+        count = if r.1 >= r.0 { r.1 - r.0 + 1 } else { 0 }
+    } else {
+        let fd: i32 = 0
+        if p.rest.len() == 1 && !std.bytes.eq(p.rest[0], b"-") {
+            let .Open(got) = c.open(p.rest[0], .Bare) else { return true }
+            fd = got
+        }
+        // Of a small file all is read. From a pipe only as many lines are kept as are wanted.
+        let small = again || most == std.u64.MAX || file_info(fd) is .Some(i) && i.regular() && shuf_left(fd, i) <= SHUF_MOST
+        if !small && most > 0 && !shuf_source(mut c, source, mut dice) { return true }
+        let code: i32 = try {
+            if small || most == 0 {
+                if most > 0 { while fill_more(mut text, fd, if text.len() > 1 << 20 { text.len() } else { 65536 })? > 0 {} }
+            } else { shuf_pick(mut c, mut dice, fd, eol, most, mut text, mut at)?; picked = true }
+            0
+        } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain("read error", code); return true }
+        c.close(fd)
+        if !picked {
+            if text.len() > 0 && text.byte(text.len() - 1) != eol { text.push_byte(eol) }
+            let i: u64 = 0
+            while i < text.len() { at.push(i); i = std.bytes.find_byte(text, i, text.len(), eol) + 1 }
+            at.push(text.len())
+        }
+        count = if at.len() > 0 { at.len() - 1 } else { 0 }
+    }
+    if !picked && (again || most > 0 && count > 0) && !shuf_source(mut c, source, mut dice) { return true }
+    // What is written to may be what was read.
+    if out is .Some(name) {
+        let fd = files_open(HERE, name, O_WRONLY | O_CREAT | O_TRUNC, 0x1b6)
+        if fd < 0 { c.complain(quoted(name, false), -fd); return true }
+        let code: i32 = try { let _ = Sys.sys_dup2(fd, 1)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain(quoted(name, false), code); return true }
+        c.shut = c.shut & ~2
+        if fd != 1 { let _ = Sys.sys_close(fd) }
+    }
+    if again {
+        if most == 0 { return true }
+        if count == 0 { c.complain("no lines to repeat", 0); return true }
+        for _k in 0..most { shuf_put(mut c, dice.up_to(mut c, count - 1), range.is_some(), first, text, at, eol) }
+        return true
+    }
+    let n = if most < count { most } else { count }
+    if n == 0 { return true }
+    let order: Vec<u64> = []
+    if range.is_some() && count > 1 << 20 && n < count / 32 {
+        // Few of very many: only those that changed places are noted.
+        let moved: Map<u64, u64> = Map.new()
+        for k in 0..n {
+            let x = k + dice.up_to(mut c, count - 1 - k)
+            let v: u64 = if moved.get_view(x) is .Some(m) { m } else { x }
+            let here: u64 = if moved.get_view(k) is .Some(m) { m } else { k }
+            moved.insert(x, here)
+            order.push(v)
+        }
+        for v in order { shuf_put(mut c, v, true, first, text, at, eol) }
+        return true
+    }
+    if count > 1 << 24 && (count > 1 << 48 || Sys.sys_memory_there(count * 8) == 0) { c.complain("memory exhausted", 0); return true }
+    order.reserve(count)
+    for k in 0..count { order.push(k) }
+    for k in 0..n {
+        let x = k + dice.up_to(mut c, count - 1 - k)
+        let v = order[x]
+        order[x] = order[k]
+        order[k] = v
+    }
+    for k in 0..n { shuf_put(mut c, order[k], range.is_some(), first, text, at, eol) }
+    true
+}
+
+/// What of a file is still to be read.
+priv fn shuf_left(fd: i32, i: Info) -> u64 needs { Sys, std.os.Libc } {
+    let at = seek(fd, 0, 1) ?? 0
+    if at < i.size { i.size - at } else { 0 }
+}
+
+priv fn shuf_source(mut c: Ctx, source: Option<std.bytes.Bytes>, mut dice: Dice) -> bool needs { Sys, std.os.Libc } {
+    if source is .Some(name) {
+        let fd = files_open(HERE, name, O_RDONLY, 0)
+        if fd < 0 { c.complain(quoted(name, false), -fd); return false }
+        dice = Dice.new(fd, name)
+    }
+    true
+}
+
+@inline
+priv fn shuf_put(mut c: Ctx, k: u64, number: bool, first: u64, text: std.bytes.Bytes, at: Vec<u64>, eol: u8) needs { Sys, std.os.Libc } {
+    if number { c.out.push_u64(first + k); c.out.push_byte(eol) } else { c.out.push_bytes(text.view_range(at[k], at[k + 1])) }
+    c.room()
+}
+
+/// Keeps `most` lines of any number, each as likely as the others: the line with the number N takes the place of one of them with a
+/// chance of `most` in N.
+priv fn shuf_pick(mut c: Ctx, mut dice: Dice, fd: i32, eol: u8, most: u64, mut text: std.bytes.Bytes, mut at: Vec<u64>) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let kept: Vec<std.bytes.Bytes> = []
+    let r = Reader.new(fd)
+    let seen: u64 = 0
+    loop {
+        let place = kept.len()
+        // The place is drawn before it is known whether there is another line.
+        if kept.len() == most { place = dice.up_to(mut c, seen) }
+        let .Some(l) = r.line(mut c, eol)? else { break }
+        seen += 1
+        let line = r.buf.view_range(l.from, l.to)
+        if place == kept.len() && place < most { kept.push(own(line)) } else if place < most { kept[place].clear(); kept[place].push_bytes(line) }
+        continue()
+    }
+    for k in kept { at.push(text.len()); text.push_bytes(k); text.push_byte(eol) }
+    at.push(text.len())
+}

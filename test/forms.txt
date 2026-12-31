@@ -523,3 +523,56 @@ test 3 -gt 2
 [ -n '' -o 5 -le 5 ]
 [ a
 xargs -n1 printf '%s,'
+install a new
+install -m 644 -v a b dir
+install -D -m 600 a new/x/y
+install -d -v new/x/y other
+install -C a b
+install -b -S .old a b
+install -t dir -p a b
+install none new
+install dir new
+truncate -s 5 a
+truncate -s +1K new
+truncate -s '<3' a b
+truncate -r a b
+truncate -s x a
+split -l 1 a
+split -b 1000 -d big y
+split -n 3 big
+split -n l/2 --verbose b
+split -n r/2 a new
+split -C 5 --additional-suffix=.t b
+split -l 1 --filter='cat >$FILE.f' b
+split none
+tac f1 f2
+tac -s : lines
+tac -r -s '[0-9]' lines
+tac missing
+paste f1 f2
+paste -s -d, f1 f2
+paste - - f1
+comm f1 f2
+comm -12 --total good good
+join lines lines
+join -t: -o 1.2,2.1 -a1 lines good
+join -v 2 empty lines
+shuf --random-source=lines -i 1-50
+shuf --random-source=lines -n 5 lines
+shuf -e a
+fold -w 20 lines
+fold -s -w 11 lines
+rev lines
+rev missing
+expand lines
+expand -t 3,/5 f1
+unexpand -a lines
+unexpand -t 4 lines
+whoami
+whoami x
+tty
+tty -s
+nohup echo a
+nohup missing
+yes -x
+yes --foo
