@@ -24,6 +24,7 @@ An answer has to be the original's, byte for byte: output, messages, exit status
 | `host.c` | what `hostname` asks the C library's resolver |
 | `signals.c` | how `dd` hears USR1 and an interrupt, and `csplit` what ends it |
 | `factor.c`, `scale.c` | the primes of a number, and the numbers of `numfmt` |
+| `pager`, `pager.c` | what `less` and `more` share: a text read as far as needed, its lines as rows, the terminal, and how signals give it back |
 | `fast` | engines that work on large blocks |
 | `sys` | the calls to the C library |
 | `memory.c` | copying, and large blocks of memory, in place of the C library's. Blood ends a program that is refused memory, so whatever can do with less asks `sys_memory_there` first, and a large block that is refused comes out of the program's own room. `sys_memory_ahead` has large blocks filled at once, so its size has to be counted, never guessed from the beginning of the input |
@@ -38,7 +39,7 @@ All files share one namespace, so names of your own begin with the tool's: `head
 
 ## Testing
 
-The tests compare with GNU coreutils **9.7**, GNU diffutils **3.10** for `cmp`, GNU findutils 4.10.0 for `xargs`, debianutils **5.23.2** for `which`, util-linux **2.41** for `rev` and `column`, xxd **2024-12-07** and hostname **3.25**. Debian 13 has those versions, so there the folder with the originals is `/usr/bin`. They need `python3`, `strace` and room in `/dev/shm`, and work only in folders they make themselves.
+The tests compare with GNU coreutils **9.7**, GNU diffutils **3.10** for `cmp`, GNU findutils 4.10.0 for `xargs`, debianutils **5.23.2** for `which`, util-linux **2.41** for `rev`, `column` and `more`, less **668**, xxd **2024-12-07** and hostname **3.25**. Debian 13 has those versions, so there the folder with the originals is `/usr/bin`. They need `python3`, `strace` and room in `/dev/shm`, and work only in folders they make themselves.
 
     ./build.sh ./bcore
     python3 test/native.py ./bcore /usr/bin                  # the calls in forms.txt: right, and answered by bcore itself

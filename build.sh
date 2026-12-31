@@ -65,6 +65,7 @@ clang -c -O2 -march=$arch -ffreestanding -ffunction-sections -fdata-sections -fn
 clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/number.c" -o "$w/o/number.o"
 clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/host.c" -o "$w/o/host.o"
 clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/signals.c" -o "$w/o/signals.o"
+clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/pager.c" -o "$w/o/pager.o"
 clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/scale.c" -o "$w/o/scale.o"
 clang -c -O2 -march=$arch -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/factor.c" -o "$w/o/factor.o"
 # Every page that a call touches costs it a page fault. So what all calls run comes first and each tool's code stays

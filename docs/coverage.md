@@ -1,6 +1,6 @@
 # What bcore answers
 
-Every call of its 117 names: `arch` `b2sum` `base32` `base64` `basename` `basenc` `cat` `chcon` `chgrp` `chmod` `chown` `chroot` `cksum` `cmp` `column` `comm` `cp` `csplit` `cut` `date` `dd` `df` `dir` `dircolors` `dirname` `dnsdomainname` `domainname` `du` `echo` `env` `expand` `expr` `factor` `false` `fmt` `fold` `groups` `head` `hostid` `hostname` `id` `install` `join` `link` `ln` `logname` `ls` `md5sum` `mkdir` `mkfifo` `mknod` `mktemp` `mv` `nice` `nisdomainname` `nl` `nohup` `nproc` `numfmt` `od` `paste` `pathchk` `pinky` `pr` `printenv` `printf` `ptx` `pwd` `readlink` `realpath` `rev` `rm` `rmdir` `runcon` `seq` `sha1sum` `sha224sum` `sha256sum` `sha384sum` `sha512sum` `shasum` `shred` `shuf` `sleep` `sort` `split` `stat` `stdbuf` `stty` `sum` `sync` `tac` `tail` `tee` `test` `timeout` `touch` `tr` `true` `truncate` `tsort` `tty` `uname` `unexpand` `uniq` `unlink` `users` `vdir` `wc` `which` `who` `whoami` `xargs` `xxd` `yes` `ypdomainname` and `[`. It never starts another program in their place, whatever is or isn't in `/usr/bin`. What a tool is there to start, such as the command of `xargs`, the program of `sort --compress-program`, `strip` for `install -s` or the filter of `split`, it does start.
+Every call of its 119 names: `arch` `b2sum` `base32` `base64` `basename` `basenc` `cat` `chcon` `chgrp` `chmod` `chown` `chroot` `cksum` `cmp` `column` `comm` `cp` `csplit` `cut` `date` `dd` `df` `dir` `dircolors` `dirname` `dnsdomainname` `domainname` `du` `echo` `env` `expand` `expr` `factor` `false` `fmt` `fold` `groups` `head` `hostid` `hostname` `id` `install` `join` `less` `link` `ln` `logname` `ls` `md5sum` `mkdir` `mkfifo` `mknod` `mktemp` `more` `mv` `nice` `nisdomainname` `nl` `nohup` `nproc` `numfmt` `od` `paste` `pathchk` `pinky` `pr` `printenv` `printf` `ptx` `pwd` `readlink` `realpath` `rev` `rm` `rmdir` `runcon` `seq` `sha1sum` `sha224sum` `sha256sum` `sha384sum` `sha512sum` `shasum` `shred` `shuf` `sleep` `sort` `split` `stat` `stdbuf` `stty` `sum` `sync` `tac` `tail` `tee` `test` `timeout` `touch` `tr` `true` `truncate` `tsort` `tty` `uname` `unexpand` `uniq` `unlink` `users` `vdir` `wc` `which` `who` `whoami` `xargs` `xxd` `yes` `ypdomainname` and `[`. It never starts another program in their place, whatever is or isn't in `/usr/bin`. What a tool is there to start, such as the command of `xargs`, the program of `sort --compress-program`, `strip` for `install -s` or the filter of `split`, it does start.
 
 **Texts.** Messages are in English, in the words of GNU 9.7, and `--help` is a short text of bcore's own. Texts are in the order of their bytes in every locale, as in `C` and `C.UTF-8`. Of the locale only its character set counts: whether its name ends in `UTF-8`.
 
@@ -34,7 +34,14 @@ A blank behind a number that `numfmt` may not scale makes GNU's read on past the
 
 `csplit` reads all of its input before it writes the first piece.
 
-`column -t` agrees with Debian's on all options, but where several columns have to become narrower to fit into the line, it can share out the room a few letters differently.. `xxd -e -R always` keeps its lines whole where `-c` is no multiple of `-g`; the original's run into each other there. `xxd` prints its own words for `-h` and `-v`.
+`column -t` agrees with Debian's on all options, but where several columns have to become narrower to fit into the line, it can share out the room a few letters differently. `xxd -e -R always` keeps its lines whole where `-c` is no multiple of `-g`; the original's run into each other there. `xxd` prints its own words for `-h` and `-v`.
+
+`less` and `more` show text on a terminal as less 668 and Debian's `more` do, checked by the screen after each key. What is different on purpose:
+
+- `less` starts no other program: no `!`, `|`, `v` or `s`, no tags, no `LESSOPEN`, no log file and no lesskey file. Asked for one, it says so. `-r` does the same as `-R`: colors go through, everything else that could steer the terminal is shown as text or left out.
+- Of a pipe the last 64 MB are kept, and of a file 4 MB at a time, so neither a long file nor an endless pipe fills the memory. In a line of more than 1 MB a match over the edge of two pieces of 1 MB isn't found.
+- Options also count behind the names of files. A file that can't be opened makes `less` end with 1 if its output isn't a terminal, and the message goes to standard error.
+- `more` clears the screen for `b`, goes to the places that `'`, `:n` and `:p` name, and shows the lines around a match, where Debian's shows others. Without a terminal it prints only the files, not standard input before them.
 
 `dircolors -p` prints the same entries as GNU's with other remarks.
 

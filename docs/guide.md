@@ -217,6 +217,12 @@ A copy is readable for its owner alone until it has its mode. If it can't be fin
 
 `xxd` prints a file as numbers and letters, in the forms of the `xxd` that comes with vim, and `xxd -r` turns that back into bytes. `column` puts lines side by side, and `column -t` makes a table of them; it can name, hide, order, cut and wrap columns, draw a tree and print JSON.
 
+## One screen at a time
+
+`less` shows a text forwards and backwards, and `more` forwards. `less -S` cuts long lines, `-N` numbers them, `-R` lets colors through, `-F` just prints what fits on one screen, and `-i` finds small and large letters. `/` and `?` search, `&` shows only the lines with a match, `F` waits for what is added to the file, and `h` lists all keys. Options you always want go into the variable `LESS`, or `MORE`.
+
+They take keys from the terminal while the text comes from a pipe, and give the terminal back as it was even when they are killed. They start no other program, see [what bcore answers](coverage.md).
+
 ## Known differences
 
 An independent check found these, and they aren't fixed yet.

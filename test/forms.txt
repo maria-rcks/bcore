@@ -660,3 +660,10 @@ column -c 40 -x f1
 column -t -s : -o , -R 1 f1
 column -t -N A,B -J empty
 column -t -N A,B missing
+less lines
+less -N -S lines nums
+less -s lines empty
+less +G nums
+less
+more
+more -s -5

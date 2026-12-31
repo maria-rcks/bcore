@@ -1,0 +1,345 @@
+/// `more`: a text one screen at a time, forwards.
+namespace bcore
+
+priv const MORE_HELP: str = "Usage: more [OPTION]... [FILE]...\nShow the FILEs, or standard input, one screen at a time. Options can also be in the variable MORE.\n\n  -d  tell which keys there are; -e  wait at the end as well; -s  one empty line for several\n  -c, -p  clear the screen instead of scrolling; -l, -f, -u  nothing\n  -N, -n N  N lines in a screen; +N  begin with line N; +/PATTERN  begin at a match\n\nKeys. K is a number typed before.\n  Space  the next screen, or K lines; z  the same, and K lines from then on; Enter  the next line, or K\n  d ^D  11 lines, or K from then on; s  leave out K lines; f  leave out K screens; b ^B  back K screens\n  /PATTERN  the Kth match; n  the next one; '  where the last search began\n  =  the number of the line; :f  the name as well; :n :p  the Kth file on or back; .  the last key again\n  ^L  draw the screen again; h ?  this help; q  leave\n"
+
+priv const MORE_LONG: [(str, u8); 11] = [("silent", 'd'), ("logical", 'l'), ("exit-on-eof", 'e'), ("no-pause", 'f'), ("print-over", 'p'), ("clean-print", 'c'), ("squeeze", 's'), ("plain", 'u'), ("lines", 'n'), ("help", 'h'), ("version", 'V')]
+
+priv struct More {
+    text: PagerText, screen: PagerScreen, shape: PagerShape, names: Vec<std.bytes.Bytes> = [], which: u64 = 0
+    /// Where the next row begins, where the screen begins, and where a search began.
+    at: u64 = 0, seen: u64 = 0, top: u64 = 0, was: u64 = 0, page: u64 = 23, told_page: bool = false, half: u64 = 11
+    hints: bool = false, waits: bool = false, clears: bool = false, search: Option<PagerSearch> = .None, bell: bool = false, over: bool = false
+}
+
+/// Prints up to `n` rows.
+priv fn more_rows(mut m: More, n: u64) needs { Sys, std.os.Libc } {
+    m.text.waits = true
+    for _k in 0..n {
+        if m.text.get(m.at) < 0 { break }
+        let shape = m.shape
+        let r = m.text.row(m.at, shape, true)
+        m.screen.row(r, [], false, m.screen.cols)
+        m.seen = r.next
+        m.screen.out.push_str("\r\n")
+        // A slow pipe is shown as it comes.
+        if m.text.pipe && Sys.sys_pager_wait(m.text.fd, -1, 0) == 0 { m.screen.send() }
+        if m.text.after(m.at, shape) is .Some(x) { m.at = x } else { m.at = r.next }
+        if m.text.broke { break }
+    }
+    m.text.broke = false
+    m.screen.send()
+}
+
+/// Opens the file at hand, with its name above it if there are several. False after a complaint.
+priv fn more_open(mut c: Ctx, mut m: More, title: bool) -> bool needs { Sys, std.os.Libc } {
+    let name = m.names[m.which].clone()
+    let t = pager_text()
+    if std.bytes.eq(name, b"-") { t.fd = 0 } else {
+        if path_info(name) is .Some(i) && i.mode & 0xf000 == 0x4000 { m.screen.out.push_str("\r\n*** "); m.screen.out.push_bytes(name); m.screen.out.push_str(": directory ***\r\n\r\n"); m.screen.send(); return false }
+        t.fd = files_open(HERE, name, O_RDONLY | O_NOCTTY, 0)
+        if t.fd < 0 { let x = own(b"cannot open "); x.push_bytes(name); c.warn_code(x, -t.fd); return false }
+        t.name = name.clone()
+    }
+    t.pipe = !(file_info(t.fd) is .Some(i) && i.regular()) || t.fd == 0 || seek(t.fd, 0, std.os.SEEK_CUR) is .None
+    let old = std.mem.replace(mut m.text, pager_text())
+    old.close()
+    m.text = move t
+    m.at = 0
+    m.seen = 0
+    m.top = 0
+    m.was = 0
+    if title && m.names.len() > 1 {
+        for w in [own(b"::::::::::::::"), name.clone(), own(b"::::::::::::::")] { m.screen.out.push_bytes(w); m.screen.out.push_str("\r\n") }
+    }
+    true
+}
+
+priv fn more_ask(mut m: More, next: bool, text: str) needs { Sys, std.os.Libc } {
+    m.screen.out.push_str("\r\x1b[K\x1b[7m--More--")
+    if next { m.screen.out.push_str("(Next file: "); m.screen.out.push_bytes(m.names[m.which + 1]); m.screen.out.push_byte(')') }
+    else if m.text.size() is .Some(n) && n > 0 && !m.text.pipe { m.screen.out.push_byte('('); m.screen.out.push_u64(if n < 1 << 56 { m.seen * 100 / n } else { m.seen / (n / 100) }); m.screen.out.push_str("%)") }
+    if text.len() > 0 { m.screen.out.push_str(text) } else if m.hints { m.screen.out.push_str("[Press space to continue, 'q' to quit.]") }
+    m.screen.out.push_str("\x1b[m")
+    m.screen.send()
+}
+
+/// The next key. 0 if the terminal is gone.
+priv fn more_key(mut m: More) -> u8 needs { Sys, std.os.Libc } {
+    loop {
+        if m.screen.keys.len() > 0 { let b = m.screen.keys[0]; m.screen.keys.drop_front(1); return b }
+        if m.screen.gone { m.over = true; return 0 }
+        let came = Sys.sys_pager_wait(m.screen.tty, -1, -1)
+        if came & 4 != 0 {
+            let bits = Sys.sys_pager_came()
+            if bits & 2 != 0 { m.screen.measure(); m.shape.cols = m.screen.cols; m.text.long_rows = []; if !m.told_page { m.page = m.screen.rows - 1 }; return 12 }
+        }
+        if came & 1 != 0 { m.screen.fill() }
+    }
+}
+
+/// Shows a screen that begins at `p`.
+priv fn more_from(mut m: More, p: u64) needs { Sys, std.os.Libc } {
+    m.at = p
+    m.top = p
+    m.screen.out.push_str("\x1b[H\x1b[J")
+    let n = m.page
+    more_rows(mut m, n)
+}
+
+/// Says how many lines are left out.
+priv fn more_skips(mut m: More, n: u64) { m.screen.out.push_str("\r\n...skipping "); m.screen.out.push_u64(n); m.screen.out.push_str(if n == 1 { " line\r\n" } else { " lines\r\n" }) }
+
+/// Goes to the `n`th line with a match, with two lines above it. False if there is none.
+priv fn more_find(mut m: More, n: u64) -> bool needs { Sys, std.os.Libc } {
+    let .Some(s) = m.search.clone() else { return false }
+    let p = m.at
+    let left = n
+    let colors = m.shape.colors
+    m.text.waits = true
+    let count: u64 = 0
+    while m.text.get(p) >= 0 {
+        if m.text.fits(p, s, colors) { left -= 1; if left == 0 { break } }
+        let e = m.text.line_end(p)
+        if e < 0 || e.to_u64() == p { break }
+        p = e.to_u64()
+        count += 1
+        if m.text.broke || count % 256 == 0 && Sys.sys_pager_came() & 1 != 0 { m.text.broke = false; return false }
+    }
+    if left > 0 || m.text.get(p) < 0 { return false }
+    m.was = m.top
+    for _k in 0..2 { if m.text.before(p, m.shape) is .Some(x) { p = x } }
+    m.screen.out.push_str("\r\x1b[K\r\n...skipping\r\n")
+    m.at = p
+    m.top = p
+    let rows = if m.page > 2 { m.page - 1 } else { 1 }
+    more_rows(mut m, rows)
+    true
+}
+
+/// Reads options from words. False after a complaint.
+priv fn more_options(mut c: Ctx, mut m: More, words: Vec<std.bytes.Bytes>, mut line: u64, mut pattern: Option<std.bytes.Bytes>) -> bool needs { Sys, std.os.Libc } {
+    let k: u64 = 0
+    let ended = false
+    while k < words.len() {
+        let w = words[k].clone()
+        k += 1
+        if ended || w.len() < 2 || w.byte(0) != '-' && w.byte(0) != '+' { m.names.push(move w); continue }
+        if std.bytes.eq(w, b"--") { ended = true; continue }
+        if w.byte(0) == '+' {
+            if w.byte(1) == '/' { pattern = .Some(own(w.view_range(2, w.len()))) } else if count_of(w.view_range(1, w.len())) is .Some(n) { line = n } else { m.names.push(move w) }
+            continue
+        }
+        let d = own(w.view_range(1, w.len()))
+        if w.byte(1) == '-' {
+            let eq = std.bytes.find_byte(w, 2, w.len(), '=')
+            let name = w.view_range(2, eq)
+            let id: u8 = 0
+            for x in MORE_LONG { if name.len() > 0 && std.bytes.starts_with(x.0, name) { id = x.1 } }
+            if id == 0 { let x = own(b"unrecognized option '"); x.push_bytes(w.view_range(0, eq)); x.push_byte('\''); return !usage(mut c, x, 1) }
+            d.clear()
+            d.push_byte(id)
+            if eq < w.len() { d.push_bytes(w.view_range(eq + 1, w.len())) }
+        }
+        let i: u64 = 0
+        while i < d.len() {
+            let b = d.byte(i)
+            i += 1
+            if b >= '0' && b <= '9' {
+                let e = i
+                while e < d.len() && d.byte(e) >= '0' && d.byte(e) <= '9' { e += 1 }
+                m.page = count_of(d.view_range(i - 1, e)) ?? 0
+                m.told_page = m.page > 0
+                i = e
+                continue
+            }
+            match b {
+                'd' => { m.hints = true }
+                'e' => { m.waits = false }
+                'c' | 'p' => { m.clears = true }
+                's' => { m.shape.squeeze = true }
+                'l' | 'f' | 'u' => {}
+                'n' => {
+                    let v = own(d.view_range(i, d.len()))
+                    if v.len() == 0 && k < words.len() { v = words[k].clone(); k += 1 }
+                    let n = count_of(v) ?? 0
+                    if n == 0 || lines_digits(v, 0) != v.len() { let x = own(b"argument error: "); x.push_bytes(quoted(v, true)); c.complain(x, 0); return false }
+                    m.page = n
+                    m.told_page = true
+                    i = d.len()
+                }
+                'h' => { c.put(MORE_HELP); return false }
+                'V' => { c.put(b"more (bcore)\n"); return false }
+                _ => { let x = own(b"invalid option -- '"); x.push_byte(b); x.push_byte('\''); return !usage(mut c, x, 1) }
+            }
+            continue()
+        }
+    }
+    true
+}
+
+/// Without a terminal: the files as they are, with their names above.
+priv fn more_pour(mut c: Ctx, m: More) needs { Sys, std.os.Libc } {
+    for name in m.names {
+        let fd: i32 = 0
+        if !std.bytes.eq(name, b"-") {
+            if path_info(name) is .Some(i) && i.mode & 0xf000 == 0x4000 { c.put(b"\n*** "); c.put(name); c.put(b": directory ***\n\n"); continue }
+            fd = files_open(HERE, name, O_RDONLY, 0)
+            if fd < 0 { let x = own(b"cannot open "); x.push_bytes(name); c.warn_code(x, -fd); continue }
+            c.put(b"::::::::::::::\n")
+            c.put(name)
+            c.put(b"\n::::::::::::::\n")
+        }
+        let buf = std.bytes.Bytes.new()
+        let code: i32 = try { let _ = c.copy_rest(fd, std.u64.MAX, mut buf)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain(name, code) }
+        if fd > 0 { c.close(fd) }
+    }
+}
+
+pub fn more(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let m = More { text: pager_text(), screen: PagerScreen {}, shape: PagerShape {} }
+    m.shape.utf8 = utf8_locale() ?? false
+    m.shape.colors = true
+    m.shape.plain = true
+    let line: u64 = 0
+    let pattern: Option<std.bytes.Bytes> = .None
+    if env_get("MORE\0") is .Some(v) {
+        let words = column_cells(v, .None, 0)
+        let all: Vec<std.bytes.Bytes> = []
+        for w in words { if w.len() > 0 { let x = own(if w.byte(0) != '-' && w.byte(0) != '+' { "-" } else { "" }); x.push_bytes(w); all.push(move x) } }
+        if !more_options(mut c, mut m, all, mut line, mut pattern) { return true }
+        m.names.clear()
+    }
+    let given: Vec<std.bytes.Bytes> = []
+    for w in c.words[1..] { given.push(w.clone()) }
+    if !more_options(mut c, mut m, given, mut line, mut pattern) { return true }
+    if m.names.len() == 0 {
+        if Sys.sys_isatty(0) == 1 { return usage(mut c, "bad usage", 1) }
+        m.names.push(own(b"-"))
+    }
+    if Sys.sys_isatty(1) != 1 { more_pour(mut c, m); return true }
+    if !m.screen.take("", "\r\x1b[K", 1) { more_pour(mut c, m); return true }
+    m.shape.cols = m.screen.cols
+    if !m.told_page { m.page = m.screen.rows - 1 }
+    let step = m.page
+    m.half = if m.screen.rows > 5 { m.screen.rows / 2 - 1 } else { 1 }
+    let last: u8 = 0
+    let last_n: Option<u64> = .None
+    let first = true
+    // A key that went on to the next file, and still counts there.
+    let kept: Option<(u8, Option<u64>)> = .None
+    while m.which < m.names.len() && !m.over {
+        if !more_open(mut c, mut m, true) { m.which += 1; continue }
+        let found = false
+        let used: u64 = if m.names.len() > 1 { 3 } else { 0 }
+        if first {
+            m.text.waits = true
+            if line > 1 { if m.text.line_at(line) is .Some(p) { m.at = p; m.top = p } else { m.at = m.text.end } }
+            if pattern is .Some(w) {
+                m.search = pager_search(w, false, false, false, m.shape.utf8)
+                if m.search is .None { c.complain("invalid pattern", 0) } else if more_find(mut m, 1) { found = true } else { c.complain("pattern not found", 0) }
+            }
+            first = false
+        }
+        // Below the name there is less room.
+        let room = if m.screen.rows > used + 1 { m.screen.rows - 1 - used } else { 1 }
+        if found { room = 0 }
+        if kept is .None { let n = if m.page < room { m.page } else { room }; more_rows(mut m, n) }
+        // Of this file, screen after screen.
+        loop {
+            m.text.waits = true
+            let end = m.text.get(m.at) < 0
+            m.text.broke = false
+            let more_files = m.which + 1 < m.names.len()
+            if end && !more_files { m.over = true; break }
+            let told: Option<u64> = .None
+            let b: u8 = 0
+            let most = std.u64.MAX
+            let titled = false
+            if end { kept = .None }
+            if kept is .Some(x) { b = x.0; told = x.1; kept = .None; most = room; titled = true } else { more_ask(mut m, end, ""); b = more_key(mut m) }
+            while b >= '0' && b <= '9' { let x = told ?? 0; if x < 1 << 40 { told = .Some(x * 10 + (b - '0').to_u64()) }; b = more_key(mut m) }
+            if m.over { break }
+            if b == '.' && last == 0 && m.hints { m.screen.out.push_str("\r\x1b[K\x1b[7m[Press 'h' for instructions.]\x1b[m"); m.screen.send(); let k = more_key(mut m); m.screen.keys.insert(0, k) ?? (); continue }
+            if b == '.' { b = last; told = last_n } else { last = b; last_n = told }
+            let n2 = told ?? 1
+            m.screen.out.push_str("\r\x1b[K")
+            if b == 'q' || b == 'Q' { m.over = true; break }
+            if (b == 'z' || b == '\r' || b == '\n') && told is .Some(x) && x > 0 { step = x }
+            if (b == 'd' || b == 4) && told is .Some(x) && x > 0 { m.half = x }
+            // How many rows it shows. As many as fit begin at the top with -c.
+            let rows = match b { '\r' | '\n' => n2, 'd' | 4 => m.half, ' ' => told ?? step, 'z' | 's' | 'f' => step, _ => 0 }
+            let clears = m.clears && rows == step && !titled
+            let left_out = if b == 's' { n2 } else if b == 'f' { n2 * step } else { 0 }
+            if left_out > 0 && !titled { more_skips(mut m, left_out) }
+            if rows > most { rows = most }
+            if end && (b == ' ' || b == '\r' || b == '\n' || b == 'z' || b == 'd' || b == 4 || b == 'f' || b == 's') {
+                if m.clears { m.screen.out.push_str("\x1b[H\x1b[J") }
+                m.which += 1
+                kept = .Some((b, told))
+                break
+            }
+            match b {
+                ' ' | 'z' | '\r' | '\n' | 'd' | 4 | 's' | 'f' => {
+                    for _k in 0..left_out { let e = m.text.line_end(m.at); if e < 0 || e.to_u64() == m.at { break }; m.at = e.to_u64() }
+                    if clears && m.text.get(m.at) >= 0 { m.screen.out.push_str("\x1b[H\x1b[J") }
+                    m.top = m.at
+                    more_rows(mut m, rows)
+                }
+                'b' | 2 => {
+                    if m.text.pipe { m.screen.out.push_byte(7) } else {
+                        let p = m.at
+                        for _k in 0..(n2 + 1) * m.page + 1 { let shape = m.shape; if m.text.before(p, shape) is .Some(x) { p = x } else { break } }
+                        more_from(mut m, p)
+                    }
+                }
+                12 => { let p = m.at; for _k in 0..m.page { let shape = m.shape; if m.text.before(p, shape) is .Some(x) { p = x } else { break } }; more_from(mut m, p) }
+                '\'' => { let p = m.was; m.was = m.top; more_from(mut m, p) }
+                '=' => { if m.text.lines_before(m.at) is .Some(x) { m.screen.out.push_u64(x) }; m.screen.send(); let k = more_key(mut m); m.screen.keys.insert(0, k) ?? () }
+                '/' | 'n' => {
+                    if b == '/' {
+                        let d = std.bytes.Bytes.new()
+                        loop {
+                            m.screen.out.push_str("\r\x1b[K/")
+                            m.screen.out.push_bytes(d)
+                            m.screen.send()
+                            let k = more_key(mut m)
+                            if m.over || k == '\r' || k == '\n' { break }
+                            if k == 127 || k == 8 { if d.len() == 0 { break }; d.truncate(d.len() - 1) } else if k >= 32 { d.push_byte(k) }
+                        }
+                        if d.len() > 0 { m.search = pager_search(d, false, false, false, m.shape.utf8) }
+                    }
+                    if !more_find(mut m, n2) { m.screen.out.push_str("\r\x1b[K"); m.screen.out.push_str(if m.search is .None { "No previous regular expression" } else { "Pattern not found" }); m.screen.send(); let k = more_key(mut m); m.screen.keys.insert(0, k) ?? () }
+                }
+                'h' | '?' => { m.screen.out.push_str("\x1b[H\x1b[J"); let help: [u8] = MORE_HELP; for x in help { if x == '\n' { m.screen.out.push_str("\r\n") } else { m.screen.out.push_byte(x) } }; m.screen.send() }
+                ':' => {
+                    m.screen.out.push_byte(':')
+                    m.screen.send()
+                    let k = more_key(mut m)
+                    m.screen.out.push_str("\r\x1b[K")
+                    if k == 'q' || k == 'Q' { m.over = true; break }
+                    if k == 'n' || k == 'p' {
+                        if k == 'n' { if m.which + n2 >= m.names.len() { m.over = true; m.screen.out.push_str("\r\n"); break }; m.which += n2 } else { m.which = if m.which > n2 { m.which - n2 } else { 0 } }
+                        m.screen.out.push_str("\x1b[H\x1b[J")
+                        break
+                    }
+                    if k == 'f' {
+                        m.screen.out.push_byte('"')
+                        m.screen.out.push_bytes(m.names[m.which])
+                        m.screen.out.push_str("\" line ")
+                        if m.text.lines_before(m.at) is .Some(x) { m.screen.out.push_u64(x) }
+                        m.screen.send()
+                        let x = more_key(mut m)
+                        m.screen.keys.insert(0, x) ?? ()
+                    }
+                }
+                _ => { m.screen.out.push_byte(7) }
+            }
+            continue()
+        }
+    }
+    m.screen.send()
+    Sys.sys_pager_leave()
+    true
+}

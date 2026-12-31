@@ -1,0 +1,567 @@
+/// What `less` and `more` share: a text that is read as far as it is needed, its lines as rows of the screen, and the terminal.
+namespace bcore
+
+priv const PAGER_BLOCK: u64 = 65536
+/// How many blocks are kept: of a file few, for it can be read again, and of a pipe more. Of a longer one the beginning is given up.
+priv const PAGER_OF_FILE: u64 = 64
+priv const PAGER_OF_PIPE: u64 = 1024
+/// A line is searched in pieces of this size.
+priv const PAGER_LINE: u64 = 1 << 20
+/// There is no byte: behind the end, or not yet.
+priv const PAGER_END: i32 = -1
+priv const PAGER_LATER: i32 = -2
+
+pub struct PagerBlock { number: u64, data: std.bytes.Bytes, used: u64 = 0 }
+
+pub struct PagerText {
+    fd: i32 = -1, name: std.bytes.Bytes = std.bytes.Bytes.new(), pipe: bool = false, blocks: Vec<PagerBlock> = [], last: u64 = 0, clock: u64 = 0
+    /// Where the kept text begins and how many lines were before it, how far a pipe was read, whether that was all, and whether anybody asked for more than all.
+    start: u64 = 0, lost: u64 = 0, end: u64 = 0, ended: bool = false, met: bool = false
+    /// Whether reading waits for a pipe, and whether an interrupt ended that.
+    waits: bool = false, broke: bool = false
+    /// Places and the number of lines before them, every so often.
+    marks: Vec<(u64, u64)>
+    /// The rows of a very long line, one of every thousand.
+    long_line: u64 = 0, long_rows: Vec<u64> = []
+}
+
+priv fn pager_text() -> PagerText { PagerText { marks: [(0, 0)] } }
+
+pub fn PagerText.close(mut t: PagerText) needs { Sys, std.os.Libc } { if t.fd > 0 { let _ = Sys.sys_close(t.fd) }; t.fd = -1 }
+
+/// Reads the block at hand. 0 if it is there, else why there is no byte.
+pub fn PagerText.load(mut t: PagerText, number: u64, offset: u64) -> i32 needs { Sys, std.os.Libc } {
+    if t.fd < 0 { return PAGER_END }
+    let at: Option<u64> = .None
+    for i in 0..t.blocks.len() { if t.blocks[i].number == number { at = .Some(i) } }
+    if t.pipe {
+        while t.end <= number * PAGER_BLOCK + offset {
+            if t.ended { return PAGER_END }
+            let came = Sys.sys_pager_wait(t.fd, -1, if t.waits { -1 } else { 0 })
+            if came & 4 != 0 && t.waits { if Sys.sys_pager_came() & 1 != 0 { t.broke = true; return PAGER_END }; continue }
+            if came == 0 { return PAGER_LATER }
+            let n = t.end / PAGER_BLOCK
+            if t.end % PAGER_BLOCK == 0 {
+                if t.blocks.len() >= PAGER_OF_PIPE {
+                    let gone = t.blocks[0].data.len()
+                    t.lost += std.bytes.count_byte(t.blocks[0].data, '\n')
+                    t.start += gone
+                    t.blocks.drop_front(1)
+                    t.last = 0
+                    if t.marks.len() > 1 && t.marks[1].0 <= t.start { t.marks.drop_front(1) }
+                    if t.marks[0].0 < t.start { t.marks[0] = (t.start, t.lost) }
+                }
+                t.blocks.push(PagerBlock { number: n, data: std.bytes.Bytes.new() })
+            }
+            let k = t.blocks.len() - 1
+            let got: u64 = try { fill_more(mut t.blocks[k].data, t.fd, PAGER_BLOCK - t.end % PAGER_BLOCK)? } catch { std.os.Errno { .. } => 0 }
+            if got == 0 { t.ended = true; return PAGER_END }
+            t.end += got
+        }
+        if number * PAGER_BLOCK < t.start { return PAGER_END }
+        for i in 0..t.blocks.len() { if t.blocks[i].number == number { t.last = i } }
+        return 0
+    }
+    if at is .None {
+        if t.blocks.len() >= PAGER_OF_FILE {
+            let old: u64 = 0
+            for i in 0..t.blocks.len() { if t.blocks[i].used < t.blocks[old].used { old = i } }
+            let room = std.mem.take(mut t.blocks[old].data)
+            room.clear()
+            t.blocks[old] = PagerBlock { number, data: move room }
+            at = .Some(old)
+        } else { t.blocks.push(PagerBlock { number, data: std.bytes.Bytes.new() }); at = .Some(t.blocks.len() - 1) }
+    }
+    let k = at ?? 0
+    t.last = k
+    t.clock += 1
+    t.blocks[k].used = t.clock
+    while t.blocks[k].data.len() <= offset {
+        let had = t.blocks[k].data.len()
+        if had == PAGER_BLOCK || seek(t.fd, (number * PAGER_BLOCK + had).to_i64(), std.os.SEEK_SET) is .None { return PAGER_END }
+        let got: u64 = try { fill_more(mut t.blocks[k].data, t.fd, PAGER_BLOCK - had)? } catch { std.os.Errno { .. } => 0 }
+        if got == 0 { t.ended = true; return PAGER_END }
+        let to = number * PAGER_BLOCK + had + got
+        if to > t.end { t.end = to }
+    }
+    0
+}
+
+/// The byte at a place, or why there is none.
+@inline
+pub fn PagerText.get(mut t: PagerText, p: u64) -> i32 needs { Sys, std.os.Libc } {
+    let n = p / PAGER_BLOCK
+    let k = p % PAGER_BLOCK
+    if t.last >= t.blocks.len() || t.blocks[t.last].number != n || k >= t.blocks[t.last].data.len() { let why = t.load(n, k); if why != 0 { if why == PAGER_END { t.met = true }; return why } }
+    t.blocks[t.last].data.byte(k).to_i32()
+}
+
+/// The size, if it is known.
+pub fn PagerText.size(mut t: PagerText) -> Option<u64> needs { Sys, std.os.Libc } {
+    // Of standard input nobody knows it before the end.
+    if t.pipe || t.fd == 0 { return if t.ended && t.met { .Some(t.end) } else { .None } }
+    if file_info(t.fd) is .Some(i) && i.regular() && i.size > 0 { return .Some(i.size) }
+    if t.ended { .Some(t.end) } else { .None }
+}
+
+/// The place behind the next line end from `p` on, or the end of the text. Below 0 if that isn't known yet.
+pub fn PagerText.line_end(mut t: PagerText, p: u64) -> i64 needs { Sys, std.os.Libc } {
+    let at = p
+    loop {
+        let b = t.get(at)
+        if b == PAGER_LATER { return -1 }
+        if b < 0 { return at.to_i64() }
+        let size = t.blocks[t.last].data.len()
+        let from = at % PAGER_BLOCK
+        let k = std.bytes.find_byte(t.blocks[t.last].data, from, size, '\n')
+        if k < size { return (at + k - from + 1).to_i64() }
+        at += size - from
+        if Sys.sys_pager_came() & 1 != 0 { t.broke = true; return at.to_i64() }
+    }
+}
+
+/// Where the line with the byte before `p` begins.
+pub fn PagerText.line_start(mut t: PagerText, p: u64) -> u64 needs { Sys, std.os.Libc } {
+    if p <= t.start { return t.start }
+    let at = p - 1
+    while at > t.start {
+        // The byte in front of `at` decides whether a line begins there.
+        if t.get(at - 1) < 0 { return at }
+        let from = (at - 1) % PAGER_BLOCK
+        let k = from + 1
+        while k > 0 && t.blocks[t.last].data.byte(k - 1) != '\n' { k -= 1 }
+        if k > 0 { return at - 1 - from + k }
+        at -= from + 1
+    }
+    t.start
+}
+
+/// How many lines end before `p`. `None` after an interrupt.
+pub fn PagerText.lines_before(mut t: PagerText, p: u64) -> Option<u64> needs { Sys, std.os.Libc } {
+    let k = t.marks.len()
+    while k > 1 && t.marks[k - 1].0 > p { k -= 1 }
+    let (at, n) = t.marks[k - 1]
+    let tail = k == t.marks.len()
+    while at < p {
+        if t.get(at) < 0 { break }
+        let from = at % PAGER_BLOCK
+        let to = t.blocks[t.last].data.len()
+        if to - from > p - at { to = from + p - at }
+        n += std.bytes.count_byte(t.blocks[t.last].data.view_range(from, to), '\n')
+        at += to - from
+        if tail && at - t.marks[t.marks.len() - 1].0 >= 1 << 20 { t.marks.push((at, n)) }
+        if Sys.sys_pager_came() & 1 != 0 { t.broke = true; return .None }
+    }
+    .Some(n)
+}
+
+/// Where line `n` begins, counted from 1.
+pub fn PagerText.line_at(mut t: PagerText, n: u64) -> Option<u64> needs { Sys, std.os.Libc } {
+    let k = t.marks.len()
+    while k > 1 && t.marks[k - 1].1 >= n { k -= 1 }
+    let (at, have) = t.marks[k - 1]
+    if have >= n { return .None }
+    while have + 1 < n {
+        let next = t.line_end(at)
+        if next < 0 || next.to_u64() == at || t.broke { return .None }
+        at = next.to_u64()
+        if t.get(at - 1) != 10 { return .None }
+        have += 1
+        if at >= t.marks[t.marks.len() - 1].0 + (1 << 20) { t.marks.push((at, have)) }
+    }
+    if t.get(at) < 0 { .None } else { .Some(at) }
+}
+
+/// A letter as it stands on the screen: its bytes in the row's text, how wide it is, its place in the file, and how it is shown:
+/// 1 turned round, 2 bold, 4 underlined, and from 8 on which of the row's colors, plus one.
+@derive(Copy)
+pub struct PagerCell { from: u32, size: u32, wide: u32, look: u32, at: u64 }
+
+pub struct PagerRow { text: std.bytes.Bytes = std.bytes.Bytes.new(), cells: Vec<PagerCell> = [], colors: Vec<std.bytes.Bytes> = [], next: u64 = 0, wide: u64 = 0, later: bool = false, cut: bool = false }
+
+/// How rows are made: `chop` cuts lines instead of going on below, `shift` leaves out columns, `colors` lets sequences for colors through.
+pub struct PagerShape { cols: u64 = 80, chop: bool = false, shift: u64 = 0, tab: u64 = 8, colors: bool = false, plain: bool = false, utf8: bool = true, squeeze: bool = false }
+
+/// The length of the escape sequence at `p`: how many bytes to go past, and whether it sets colors. 0 if it isn't one yet.
+pub fn PagerText.escape(mut t: PagerText, p: u64) -> (u64, bool) needs { Sys, std.os.Libc } {
+    let k = p + 1
+    let first = t.get(k)
+    if first < 0 { return (1, false) }
+    if first != 91 {
+        // Those with a text go to its end, others to the first letter that isn't in between.
+        if first == 93 || first == 80 || first == 88 || first == 94 || first == 95 {
+            k += 1
+            while k - p < 4096 {
+                let b = t.get(k)
+                if b < 0 || b == 10 { return (k - p, false) }
+                if b == 7 { return (k + 1 - p, false) }
+                if b == 27 { return (if t.get(k + 1) == 92 { k + 2 - p } else { k - p }, false) }
+                k += 1
+            }
+            return (2, false)
+        }
+        while k - p < 32 && t.get(k) >= 32 && t.get(k) < 48 { k += 1 }
+        return (if t.get(k) >= 48 { k + 1 - p } else { k - p }, false)
+    }
+    k += 1
+    while k - p < 256 {
+        let b = t.get(k)
+        if b < 0 || b == 10 { return (k - p, false) }
+        if b >= 64 && b < 127 {
+            // Only plain numbers in front of the m: other letters there make it something else.
+            if b != 109 { return (k + 1 - p, false) }
+            for i in p + 2..k { let x = t.get(i); if !(x >= 48 && x <= 59) { return (k + 1 - p, false) } }
+            return (k + 1 - p, true)
+        }
+        if b < 32 { return (k - p, false) }
+        k += 1
+    }
+    (2, false)
+}
+
+/// The number of bytes of the letter at `p`, 1 for a byte that is part of none, and its code.
+pub fn PagerText.letter(mut t: PagerText, p: u64, first: i32, mut whole: std.bytes.Bytes, utf8: bool) -> u64 needs { Sys, std.os.Libc } {
+    whole.clear()
+    whole.push_byte(first.to_u8())
+    if first < 0xc2 || first > 0xf4 || !utf8 { return if first < 128 { 1 } else { 0 } }
+    let want: u64 = if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+    for k in 1..want { let b = t.get(p + k); if b < 0x80 || b > 0xbf { break }; whole.push_byte(b.to_u8()) }
+    let n = utf8_len(whole, 0)
+    if n == whole.len() { n } else { whole.truncate(1); 0 }
+}
+
+/// Whether a letter would steer the terminal or end a line there: U+0080 to U+009F, U+2028 and U+2029.
+priv fn pager_hidden(d: std.bytes.Bytes) -> bool {
+    if d.len() == 2 { return d.byte(0) == 0xc2 && d.byte(1) < 0xa0 }
+    d.len() == 3 && d.byte(0) == 0xe2 && d.byte(1) == 0x80 && (d.byte(2) == 0xa8 || d.byte(2) == 0xa9)
+}
+
+/// Lays out the row that begins at `p`. With `build` the letters are kept, else only its end counts.
+pub fn PagerText.row(mut t: PagerText, p: u64, s: PagerShape, build: bool) -> PagerRow needs { Sys, std.os.Libc } {
+    let r = PagerRow {}
+    let at = p
+    // Of a line that goes on from the row above, the colors go on as well.
+    let color: u32 = 0
+    if build && s.colors && p > t.start && t.get(p - 1) != 10 {
+        let line = t.line_start(p)
+        if p - line > 65536 { line = p - 65536 }
+        let set = std.bytes.Bytes.new()
+        while line < p { if t.get(line) == 27 { let e = t.escape(line); if e.1 { pager_color(mut t, line, e.0, mut set) }; line += if e.0 > 0 { e.0 } else { 1 } } else { line += 1 } }
+        if set.len() > 0 { r.colors.push(move set); color = 1 }
+    }
+    let col: u64 = 0
+    // The column in the line counts, not that on the screen.
+    let skip = if s.chop { s.shift } else { 0 }
+    let limit = s.cols + skip
+    let whole = std.bytes.Bytes.new()
+    let over = false
+    loop {
+        let b = t.get(at)
+        if b == PAGER_LATER { r.later = true; break }
+        if b < 0 { break }
+        if b == 10 { at += 1; break }
+        if over { let e = t.line_end(at); if e < 0 { r.later = true } else { at = e.to_u64() }; break }
+        let from = at
+        let size: u64 = 1
+        let wide: u64 = 1
+        let look: u32 = color << 3
+        let shown = std.bytes.Bytes.new()
+        if b == 13 && (t.get(at + 1) == 10 || t.get(at + 1) == PAGER_END) { at += 1; continue }
+        if b == 27 && s.colors {
+            let e = t.escape(at)
+            if e.1 && build {
+                let set = if color > 0 { r.colors[color.to_u64() - 1].clone() } else { std.bytes.Bytes.new() }
+                pager_color(mut t, at, e.0, mut set)
+                if set.len() == 0 { color = 0 } else { r.colors.push(move set); color = r.colors.len().to_u32() }
+            }
+            at += e.0
+            continue
+        }
+        if b == 8 && at > p && col > 0 && !s.plain {
+            // A letter over another: the same twice is bold, with a line it is underlined.
+            let next = t.get(at + 1)
+            let n = if next > 32 && next != 127 { t.letter(at + 1, next, mut whole, s.utf8) } else { 0 }
+            // Only what can be printed as it is.
+            if n > 0 && !pager_hidden(whole) {
+                if build && r.cells.len() > 0 {
+                    let c = r.cells[r.cells.len() - 1]
+                    let old = own(r.text.view_range(c.from.to_u64(), (c.from + c.size).to_u64()))
+                    let bold = std.bytes.eq(old, whole)
+                    let line = !bold && (std.bytes.eq(old, b"_") || std.bytes.eq(whole, b"_"))
+                    if !std.bytes.eq(whole, b"_") || bold {
+                        c.from = r.text.len().to_u32()
+                        c.size = whole.len().to_u32()
+                        r.text.push_bytes(whole)
+                    }
+                    if bold { c.look |= 2 } else if line { c.look |= 4 }
+                    r.cells[r.cells.len() - 1] = c
+                }
+                at += 1 + n
+                continue
+            }
+        }
+        if b == 9 { wide = s.tab - col % s.tab; for _k in 0..wide { shown.push_byte(' ') } }
+        else if b < 32 || b == 127 {
+            look |= if s.plain { 0 } else { 1 }
+            if b == 27 && !s.plain { shown.push_str("ESC") } else { shown.push_byte('^'); shown.push_byte((b ^ 64).to_u8()) }
+            wide = shown.len()
+        } else if b < 128 { shown.push_byte(b.to_u8()) } else {
+            size = t.letter(at, b, mut whole, s.utf8)
+            // What steers a terminal is shown by its number as well.
+            if size == 0 || pager_hidden(whole) {
+                let code = if size == 0 { b.to_u64() } else { if size == 2 { whole.byte(1).to_u64() } else { 0x2028 + (whole.byte(2) - 0xa8).to_u64() } }
+                if size == 0 { size = 1 }
+                look |= if s.plain { 0 } else { 1 }
+                shown.push_str(if size > 1 { "<U+" } else { "<" })
+                shown.push_hex(code, if size > 1 { 4 } else { 2 }, .Upper)
+                shown.push_byte('>')
+                wide = shown.len()
+            } else { shown.push_bytes(whole); wide = text_width(whole, true) }
+        }
+        if col + wide > limit && wide > 0 {
+            if s.chop { over = true; r.cut = true; continue }
+            if b == 9 { shown.truncate(limit - col); wide = limit - col; if wide == 0 { break } } else if col > 0 { break }
+        }
+        if build && (col + wide > skip || wide == 0 && r.cells.len() > 0) {
+            // Of a letter that the left edge cuts, blanks are left.
+            let cut = if col < skip { skip - col } else { 0 }
+            if cut > 0 { if b == 9 || shown.len() == wide { let rest = own(shown.view_range(cut, shown.len())); shown = move rest } else { shown.clear(); for _k in 0..wide - cut { shown.push_byte(' ') } } }
+            r.cells.push(PagerCell { from: r.text.len().to_u32(), size: shown.len().to_u32(), wide: (wide - cut).to_u32(), look, at: from })
+            r.text.push_bytes(shown)
+        }
+        col += wide
+        at += size
+        // A line that ends right at the edge needs no empty row.
+        if col == limit && !s.chop {
+            let e = t.get(at)
+            if e == 10 { at += 1; break }
+            if e == 13 && t.get(at + 1) == 10 { at += 2; break }
+            if e == 27 && s.colors || e == 8 { continue }
+            if wide > 0 && e >= 0 { let probe = t.letter(at, e, mut whole, s.utf8); if e < 128 || probe == 0 || text_width(whole, true) > 0 { break } }
+        }
+        continue()
+    }
+    r.next = at
+    r.wide = col
+    r
+}
+
+/// Adds a sequence to those in force. One that begins with a reset, or is nothing else, takes the ones before back.
+priv fn pager_color(mut t: PagerText, p: u64, size: u64, mut set: std.bytes.Bytes) needs { Sys, std.os.Libc } {
+    let seq = std.bytes.Bytes.new()
+    for k in 0..size { seq.push_byte(t.get(p + k).to_u8()) }
+    let body = own(seq.view_range(2, seq.len() - 1))
+    if body.len() == 0 || std.bytes.eq(body, b"0") || std.bytes.eq(body, b"00") { set.clear(); return }
+    if std.bytes.starts_with(body, b"0;") || set.len() > 200 { set.clear() }
+    set.push_bytes(seq)
+}
+
+/// The row after the one that begins at `p`: without letters, for counting.
+pub fn PagerText.after(mut t: PagerText, p: u64, s: PagerShape) -> Option<u64> needs { Sys, std.os.Libc } {
+    let next: u64 = 0
+    if s.chop { let e = t.line_end(p); if e < 0 || e.to_u64() == p { return .None }; next = e.to_u64() }
+    else { let r = t.row(p, s, false); if r.later || r.next == p { return .None }; next = r.next }
+    if s.squeeze && next == p + 1 && t.get(p) == 10 { while t.get(next) == 10 { next += 1 } }
+    .Some(next)
+}
+
+/// The row before the one that begins at `p`.
+pub fn PagerText.before(mut t: PagerText, p: u64, s: PagerShape) -> Option<u64> needs { Sys, std.os.Libc } {
+    if p <= t.start { return .None }
+    let line = t.line_start(p)
+    if s.squeeze && p == line + 1 && t.get(line) == 10 { while line > t.start && t.get(line - 1) == 10 && (line == t.start + 1 || t.get(line - 2) == 10) { line -= 1 }; return .Some(line) }
+    if s.chop { return .Some(line) }
+    if t.long_line != line || t.long_rows.len() == 0 { t.long_line = line; t.long_rows = [line] }
+    let k = t.long_rows.len() - 1
+    while k > 0 && t.long_rows[k] >= p { k -= 1 }
+    let at = t.long_rows[k]
+    let count: u64 = 0
+    loop {
+        let r = t.row(at, s, false)
+        if r.next >= p || r.next == at { return .Some(at) }
+        at = r.next
+        count += 1
+        if count % 1000 == 0 {
+            if k + count / 1000 == t.long_rows.len() { t.long_rows.push(at) }
+            if Sys.sys_pager_came() & 1 != 0 { t.broke = true; return .Some(at) }
+        }
+    }
+}
+
+/// An extended pattern in the form of a basic one: what is special with a \ in one is so without in the other.
+priv fn pager_pattern(d: [u8]) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    let k: u64 = 0
+    let first = true
+    while k < d.len() {
+        let b = d[k]
+        k += 1
+        if b == '\\' && k < d.len() {
+            let x = d[k]
+            k += 1
+            if std.bytes.find_byte("(){}|+?", 0, 7, x) == 7 { o.push_byte('\\') }
+            o.push_byte(x)
+            first = false
+            continue
+        }
+        if b == '[' {
+            // A set stays as it is, up to its end.
+            let e = k
+            if e < d.len() && d[e] == '^' { e += 1 }
+            if e < d.len() && d[e] == ']' { e += 1 }
+            while e < d.len() && d[e] != ']' { if d[e] == '[' && e + 1 < d.len() && (d[e + 1] == ':' || d[e + 1] == '.' || d[e + 1] == '=') { let c = d[e + 1]; e += 2; while e + 1 < d.len() && !(d[e] == c && d[e + 1] == ']') { e += 1 }; e += 1 }; e += 1 }
+            if e >= d.len() { o.push_bytes(d[k - 1..]); return o }
+            o.push_bytes(d[k - 1..e + 1])
+            k = e + 1
+            first = false
+            continue
+        }
+        if std.bytes.find_byte("(){}|+?", 0, 7, b) < 7 && !(first && (b == '+' || b == '?' || b == '{')) { o.push_byte('\\') }
+        o.push_byte(b)
+        first = b == '(' || b == '|'
+    }
+    o
+}
+
+/// A search: the pattern, whether letters count as large, and whether lines without a match are wanted.
+pub struct PagerSearch { regex: Regex, fold: bool = false, not: bool = false }
+
+priv fn pager_search(text: [u8], fold: bool, literal: bool, not: bool, utf8: bool) -> Option<PagerSearch> {
+    let p = std.bytes.Bytes.new()
+    if literal { for b in text { if std.bytes.find_byte(".*[]^$\\", 0, 7, b) < 7 { p.push_byte('\\') }; p.push_byte(b) } } else { p = pager_pattern(text) }
+    if fold { p = ptx_upper_pattern(p) }
+    try { .Some(PagerSearch { regex: Regex.read(p, utf8)?, fold, not }) } catch { ReWrong { .. } => .None }
+}
+
+/// The text of a line from `p` to its end as a search sees it, without colors and double letters, and where each of its bytes is.
+pub fn PagerText.plain(mut t: PagerText, p: u64, colors: bool, mut at: Vec<u64>) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let d = std.bytes.Bytes.new()
+    at.clear()
+    let k = p
+    while k - p < PAGER_LINE {
+        let b = t.get(k)
+        if b < 0 || b == 10 { break }
+        if b == 27 && colors { let e = t.escape(k); k += e.0; continue }
+        if b == 13 && t.get(k + 1) == 10 { k += 1; continue }
+        if b == 8 && d.len() > 0 && t.get(k + 1) > 32 {
+            let n = d.len() - 1
+            while n > 0 && d.byte(n) & 0xc0 == 0x80 { n -= 1 }
+            let keep = own(d.view_range(n, d.len()))
+            // An underline over a letter leaves the letter.
+            if t.get(k + 1) == 95 && !std.bytes.eq(keep, b"_") { k += 2; continue }
+            d.truncate(n)
+            at.truncate(n)
+            k += 1
+            continue
+        }
+        d.push_byte(b.to_u8())
+        at.push(k)
+        k += 1
+    }
+    at.push(k)
+    d
+}
+
+/// Where the matches in the line at `p` are, as places from and to. With `one`, the first is enough, and none is needed behind `to`.
+pub fn PagerText.matches(mut t: PagerText, p: u64, s: PagerSearch, colors: bool, one: bool, to: u64) -> Vec<(u64, u64)> needs { Sys, std.os.Libc } {
+    let all: Vec<(u64, u64)> = []
+    let at: Vec<u64> = []
+    let from = p
+    loop {
+        let d = t.plain(from, colors, mut at)
+        if s.fold { let up = ptx_upper(d); d = move up }
+        let first = s.regex.steps[0]
+        // Without its first letter a line needs no closer look.
+        if first.what != 'c' || first.a > 127 || std.bytes.find_byte(d, 0, d.len(), first.a.to_u8()) < d.len() {
+            let scan = ReScan.new(s.regex, d)
+            scan.tidy = true
+            let k: u64 = 0
+            while k <= d.len() {
+                let .Some(m) = ptx_find(s.regex, mut scan, d, k, d.len()) else { break }
+                if m.1 > m.0 || one { all.push((at[m.0], at[m.1])) }
+                if one || at[m.0] >= to { return all }
+                k = if m.1 > m.0 { m.1 } else { m.1 + 1 }
+            }
+        }
+        let end = at[at.len() - 1]
+        if t.get(end) < 0 || t.get(end) == 10 || end == from || end >= to { return all }
+        from = end
+    }
+}
+
+pub fn PagerText.fits(mut t: PagerText, p: u64, s: PagerSearch, colors: bool) -> bool needs { Sys, std.os.Libc } { (t.matches(p, s, colors, true, std.u64.MAX).len() > 0) != s.not }
+
+/// The terminal: where keys come from, its size, and what is on the way to it.
+pub struct PagerScreen { tty: i32 = -1, rows: u64 = 24, cols: u64 = 80, out: std.bytes.Bytes = std.bytes.Bytes.new(), keys: Vec<u8> = [], taken: bool = false, had: Vec<u32> = [], raw: Vec<u32> = [], gone: bool = false }
+
+pub fn PagerScreen.measure(mut s: PagerScreen) needs { Sys, std.os.Libc } {
+    let size: [u16; 4] = [0; 4]
+    s.rows = 24
+    s.cols = 80
+    if Sys.sys_winsize(1, 0x5413, mut size) == 0 || Sys.sys_winsize(s.tty, 0x5413, mut size) == 0 { if size[0] > 0 { s.rows = size[0].to_u64() }; if size[1] > 0 { s.cols = size[1].to_u64() } }
+    if s.rows < 2 { s.rows = 2 }
+    if s.cols < 2 { s.cols = 2 }
+}
+
+/// Takes the terminal for single keys. False if there is none.
+pub fn PagerScreen.take(mut s: PagerScreen, begin: str, end: str, quits: i32) -> bool needs { Sys, std.os.Libc } {
+    if s.tty < 0 { s.tty = files_open(HERE, b"/dev/tty", O_RDWR, 0) }
+    if s.tty < 0 { if Sys.sys_isatty(2) == 1 { s.tty = 2 } else { return false } }
+    let had: [u32; 12] = [0; 12]
+    let code: i32 = try { let _ = Sys.sys_termios(s.tty, 0x5401, mut had)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 { return false }
+    let raw = had
+    // No lines, no echo, and Enter stays what it is. Signals from keys remain.
+    raw[3] = raw[3] & ~(2u32 | 8 | 16 | 32 | 64)
+    raw[0] = raw[0] & ~256u32
+    // The keys stand behind the line discipline: the least number of letters, the longest wait and the literal next.
+    raw[5] = pager_byte(had[5], 2, 0)
+    raw[5] = pager_byte(raw[5], 3, 1)
+    raw[8] = pager_byte(had[8], 0, 0)
+    Sys.sys_pager_take(s.tty, had, raw, begin, begin.len().to_i64(), end, end.len().to_i64(), quits)
+    s.taken = true
+    s.measure()
+    true
+}
+
+priv fn pager_byte(w: u32, k: u32, v: u32) -> u32 { w & ~(0xffu32 << k * 8) | v << k * 8 }
+
+pub fn PagerScreen.send(mut s: PagerScreen) needs { Sys, std.os.Libc } {
+    if s.out.len() == 0 { return }
+    let code: i32 = try { write_all(1, s.out)?; 0 } catch { std.os.Errno { code } => code }
+    s.out.clear()
+    if code != 0 && code != EINTR { s.gone = true }
+}
+
+/// Reads keys that are there, after `came` said so.
+pub fn PagerScreen.fill(mut s: PagerScreen) needs { Sys, std.os.Libc } {
+    let b = std.bytes.Bytes.zeroed(256)
+    let n: i64 = try { Sys.sys_read(s.tty, mut b.slice_mut(0, 256))? } catch { std.os.Errno { code } => if code == EINTR { -1 } else { 0 } }
+    if n == 0 { s.gone = true }
+    for k in 0..(if n > 0 { n.to_u64() } else { 0 }) { s.keys.push(b.byte(k)) }
+}
+
+/// Puts a row on the screen, with `marks` turned round. `edge` shows that the line goes on.
+pub fn PagerScreen.row(mut s: PagerScreen, r: PagerRow, marks: Vec<(u64, u64)>, chop: bool, wide: u64) {
+    let now: u32 = 0
+    let col: u64 = 0
+    let cut = chop && r.cut
+    for c in r.cells {
+        if cut && col + c.wide.to_u64() >= wide { break }
+        let look = c.look
+        for m in marks { if c.at >= m.0 && c.at < m.1 { look |= 1 } }
+        if look != now { s.look(r, look); now = look }
+        s.out.push_bytes(r.text.view_range(c.from.to_u64(), (c.from + c.size).to_u64()))
+        col += c.wide.to_u64()
+    }
+    if now != 0 { s.out.push_str("\x1b[m") }
+    if cut { while col + 1 < wide { s.out.push_byte(' '); col += 1 }; s.out.push_str("\x1b[7m>\x1b[m") }
+}
+
+pub fn PagerScreen.look(mut s: PagerScreen, r: PagerRow, look: u32) {
+    s.out.push_str("\x1b[m")
+    if look >> 3 > 0 { s.out.push_bytes(r.colors[(look >> 3).to_u64() - 1]) }
+    if look & 2 != 0 { s.out.push_str("\x1b[1m") }
+    if look & 4 != 0 { s.out.push_str("\x1b[4m") }
+    if look & 1 != 0 { s.out.push_str("\x1b[7m") }
+}

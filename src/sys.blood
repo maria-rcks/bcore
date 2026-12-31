@@ -180,6 +180,11 @@ pub shareable extern service Sys {
     @target(os: "linux") fn sys_termios(fd: i32, op: u64, ...@ptr mut t: [u32]) -> i32 fails { std.os.Errno } = "ioctl";
     /// Ours, in `signals.c`: which signal came since the last call, for `dd`.
     @target(os: "linux") fn sys_signals_hear() = "signals_hear";
+    @target(os: "linux") fn sys_pager_take(tty: i32, @ptr had: [u32], @ptr raw: [u32], @ptr begin: [u8], nb: i64, @ptr end: [u8], ne: i64, quits: i32) = "pager_take";
+    @target(os: "linux") fn sys_pager_leave() = "pager_leave";
+    @target(os: "linux") fn sys_pager_quit_on_int(quits: i32) = "pager_quit_on_int";
+    @target(os: "linux") fn sys_pager_came() -> i32 = "pager_came";
+    @target(os: "linux") fn sys_pager_wait(a: i32, b: i32, ms: i64) -> i32 = "pager_wait";
     @target(os: "linux") fn sys_dd_signals() = "dd_signals";
     @target(os: "linux") fn sys_dd_signal() -> i32 = "dd_signal";
     @target(os: "linux") fn sys_dd_end() = "dd_end";
