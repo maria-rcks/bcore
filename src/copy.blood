@@ -61,6 +61,8 @@ priv struct CpHow {
     xattr_must: bool = false, mode_new: bool = false
     bare: bool = false, one_disk: bool = false, follow_folders: bool = false, no_copy: bool = false, swap: bool = false
     say: bool = false, debug: bool = false
+    /// For `install`: a copy is for its owner alone until it gets its mode, and naming a file twice is an error like any other.
+    install: bool = false
     update: CpUpdate = .All, backup: CpBackup = .Off, clone: CpWhen = .Auto, sparse: CpWhen = .Auto
 }
 
@@ -98,7 +100,7 @@ priv struct CpJob {
 
 priv fn cp_job(how: CpHow) -> CpJob {
     CpJob {
-        how, suffix: own(b"~"), links: Map.new(), made: Set.new(), trees: Map.new(), given: Set.new(), placed: Set.new(), took: Set.new()
+        how, suffix: std.bytes.Bytes.new(), links: Map.new(), made: Set.new(), trees: Map.new(), given: Set.new(), placed: Set.new(), took: Set.new()
         answers: Answers { had: std.bytes.Bytes.new() }, batch: std.bytes.Bytes.new(), from: std.bytes.Bytes.new(), to: std.bytes.Bytes.new()
     }
 }
@@ -549,7 +551,7 @@ priv fn cp_item(mut c: Ctx, mut j: CpJob, s: CpSpot, mut from: std.bytes.Bytes, 
         return true
     }
     // Of several operands, one that was given before.
-    if s.top && j.many && !h.move_ && (h.backup == .Off || a.folder()) {
+    if s.top && j.many && !h.move_ && !h.install && (h.backup == .Off || a.folder()) {
         if !j.given.insert(cp_key(s.to, a.id)) {
             c.warn(ending(named(if a.folder() { "warning: source directory " } else { "warning: source file " }, from), " specified more than once"))
             return true
@@ -847,7 +849,7 @@ priv fn cp_file(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, b: CpLook, there
         return false
     }
     // Until it has its owner, nobody else may look into the copy.
-    let mode = if h.mode_new { 0x1b6 } else { now.mode & ALL & ~(if h.owner { 0x3f } else { 0 }) }
+    let mode = if h.install { 0x180 } else if h.mode_new { 0x1b6 } else { now.mode & ALL & ~(if h.owner { 0x3f } else { 0 }) }
     let open: i32 = 0
     let fresh = !there
     if there {
@@ -874,6 +876,7 @@ priv fn cp_file(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, b: CpLook, there
         if open == -EISDIR && s.to.len() > 1 && s.to.view_of()[s.to.len() - 2] == '/' { open = -ENOTDIR }
     }
     if open < 0 {
+        if h.debug { c.out.push_str("copy offload: unknown, reflink: unknown, sparse detection: unknown\n") }
         c.complain(named("cannot create regular file ", to), -open)
         let _ = cp_close(src)
         return false
@@ -895,7 +898,7 @@ priv fn cp_file(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, b: CpLook, there
     if closed != 0 { c.complain(named("failed to close ", to), closed); good = false }
     closed = cp_close(src)
     if closed != 0 { c.complain(named("failed to close ", from), closed); good = false }
-    if h.debug && good { c.out.push_str(if h.clone == .Never { "copy offload: avoided, reflink: no, sparse detection: " } else { "copy offload: yes, reflink: unsupported, sparse detection: " }); c.out.push_str(if h.sparse == .Always { "zeros\n" } else if now.i.full { "no\n" } else { "SEEK_HOLE\n" }) }
+    if h.debug && good { c.out.push_str(if h.clone == .Never { "copy offload: avoided, reflink: no, sparse detection: " } else if !now.plain() { "copy offload: unsupported, reflink: unsupported, sparse detection: " } else if now.i.size == 0 { "copy offload: unknown, reflink: unsupported, sparse detection: " } else { "copy offload: yes, reflink: unsupported, sparse detection: " }); c.out.push_str(if h.sparse == .Always { "zeros\n" } else if now.i.full { "no\n" } else { "SEEK_HOLE\n" }) }
     good
 }
 
@@ -1160,7 +1163,7 @@ priv const CP_HELP: str = "Usage: cp [OPTION]... [-T] SOURCE DEST\n       cp [OP
 priv const MV_HELP: str = "Usage: mv [OPTION]... [-T] SOURCE DEST\n       mv [OPTION]... SOURCE... DIRECTORY\n       mv [OPTION]... -t DIRECTORY SOURCE...\nRename SOURCE to DEST, or move several of them into DIRECTORY. On another disk they are copied and then removed.\n\n  -f, --force  never ask\n  -i, --interactive  ask before overwriting\n  -n, --no-clobber  skip what is there\n  -u, --update[=all|none|none-fail|older]  older ones only, or as said\n  -b, --backup[=none|simple|existing|numbered], -S, --suffix=TEXT  keep what was there\n      --exchange  let both change places\n      --no-copy  fail where renaming isn't possible\n      --strip-trailing-slashes\n  -t, --target-directory=DIRECTORY, -T, --no-target-directory\n  -v, --verbose, --debug  say what is done\n"
 
 /// What the command line says beside `CpHow`.
-priv struct CpWords { target: Option<std.bytes.Bytes> = .None, exact: bool = false, unslash: bool = false, backup: Option<std.bytes.Bytes> = .None }
+priv struct CpWords { target: Option<std.bytes.Bytes> = .None, exact: bool = false, unslash: bool = false, backup: Option<std.bytes.Bytes> = .None, suffix: Option<std.bytes.Bytes> = .None }
 
 priv fn cp_update(mut c: Ctx, mut h: CpHow, value: Option<std.bytes.Bytes>) -> bool needs { Sys, std.os.Libc } {
     let .Some(v) = value else { h.update = .Older; return true }
@@ -1203,6 +1206,9 @@ priv fn cp_backup_kind(mut c: Ctx, mut j: CpJob, w: CpWords) -> bool needs { Sys
         let .Some(n) = choice(mut c, value, ["none|off", "simple|never", "existing|nil", "numbered|t"], what, 1) else { return false }
         k = n
     }
+    // What a backup's name ends with: as said, or else as the environment has it.
+    j.suffix = w.suffix.clone() ?? env_get("SIMPLE_BACKUP_SUFFIX\0") ?? own(b"~")
+    if j.suffix.len() == 0 || std.bytes.rfind_byte(j.suffix, '/') is .Some(_) { j.suffix = own(b"~") }
     j.how.backup = if k == 0 { .Off } else if k == 1 { .Simple } else if k == 2 { .Existing } else { .Numbered }
     true
 }
@@ -1262,7 +1268,7 @@ priv fn cp_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             }
             '#' => w.unslash = true
             's' => h.soft = true
-            'S' => { backs = true; if x.value is .Some(v) { j.suffix = v.clone() } }
+            'S' => { backs = true; w.suffix = x.value.clone() }
             't' => { if w.target is .Some(_) { c.complain("multiple target directories specified", 0); return true }; w.target = x.value.clone() }
             'T' => w.exact = true
             'u' => { h.update = .Older }
@@ -1310,7 +1316,7 @@ priv fn mv_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             'n' => { h.quiet = true; h.ask = false; h.force = false }
             '7' => h.no_copy = true
             '#' => w.unslash = true
-            'S' => { backs = true; if x.value is .Some(v) { j.suffix = v.clone() } }
+            'S' => { backs = true; w.suffix = x.value.clone() }
             't' => { if w.target is .Some(_) { c.complain("multiple target directories specified", 0); return true }; w.target = x.value.clone() }
             'T' => w.exact = true
             'u' => { h.update = .Older }
@@ -1343,8 +1349,6 @@ priv fn cp_operands(mut c: Ctx, mut j: CpJob, w: CpWords, rest: Vec<std.bytes.By
     }
     j.mask = files_umask()
     j.root = Sys.sys_identity(107, 0) == 0
-    if j.suffix.len() == 0 && env_get("SIMPLE_BACKUP_SUFFIX\0") is .Some(v) { j.suffix = v.clone() }
-    if j.suffix.len() == 0 || std.bytes.rfind_byte(j.suffix, '/') is .Some(_) { j.suffix = own(b"~") }
     let dir = HERE
     let place = std.bytes.Bytes.new()
     let count = n
