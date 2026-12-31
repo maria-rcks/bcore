@@ -54,6 +54,8 @@ if [ -n "$base" ]; then
     done
   done
 fi
+# Texts and tables of 300 bytes and more, see the layout below. Every call reads the names of the tools.
+sed -i -E '/^@[^ ]+ = [a-z_ ]*constant \[([3-9][0-9]{2}|[0-9]{4,}) x i8\] c"/{/ section "|c" ?\[ arch /!{s/(, align [0-9]+)?$/, section ".blood_cold"\1/}}' "$w"/ir/*.ll
 mkdir "$w/o"
 ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'clang -c '"$cflags"' -flto=full "$1" -o "$2/$(basename "$1").o"' _ {} "$w/o"
 # Runs first, and says so on a processor that the rest isn't for.
@@ -76,8 +78,9 @@ grep -h '^define ' "$w"/ir/*.ll | grep -o '@"\{0,1\}[^"(]*' | tr -d '@"' |
   sed -E 'h; s/\$[0-9a-f]{16,}$//; /^__blood_drop/!s/_[0-9a-f]{16,}$//; s/^blood\$bcore_bcore\./bcore./; s/^blood\$//; G; s/\n/ /' > "$w/names"
 awk 'NR == FNR { all[$1] = all[$1] $2 "\n"; next } $1 in all { printf "%s", all[$1]; next } { print $1 }' "$w/names" "$here/src/order.txt" > "$w/order"
 echo 'unsigned char room[512 << 10] __attribute__((aligned(64)));' | clang -c -O2 -fno-pic -flto=full --target=x86_64-unknown-linux-gnu -x c - -o "$w/room.o"
-# What a crash prints is never needed at the start, so it goes behind the code instead of in front of it.
-echo 'SECTIONS { .blood_blame : { *(.blood_blame) } } INSERT AFTER .text;' > "$w/layout.ld"
+# In front of the code stands only what small calls read. What a crash prints, long texts such as those of --help, and the
+# tables of single tools go behind it: each 64 KB in between would cost every call a page fault.
+echo 'SECTIONS { .blood_blame : { *(.blood_blame) } .blood_cold : { *(.blood_cold) *(.rodata.blood$bcore_bcore.[!m]*) *(.rodata.blood$bcore_bcore.m[!a]*) } } INSERT AFTER .text;' > "$w/layout.ld"
 m=${MUSL:-/usr/lib/x86_64-linux-musl}
 clang -O2 -march=$arch -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections -Wl,-O2 -Wl,-s -Wl,--build-id=none \
   -Wl,-z,norelro -Wl,-z,noseparate-code -Wl,--no-rosegment -Wl,-e,core_start -Wl,-T,"$w/layout.ld" \
