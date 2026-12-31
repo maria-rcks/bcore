@@ -191,6 +191,8 @@ def g_rev(r): return some(r, ["-0", "--zero", "-x"], 1) + files(r)
 def g_fmt(r): return flat(some(r, ["-c", "-t", "-s", "-u", lambda: ["-w", g_number(r, 90)], lambda: ["-g", g_number(r, 60)], lambda: "-p" + r.choice(["#", " a", "> ", ""])], 3)) + files(r)
 def g_pr(r): return flat(some(r, ["-t", "-T", "-a", "-m", "-d", "-J", "-c", "-v", "-f", "-F", "-r", lambda: "-" + r.choice("2347"), lambda: "-l" + r.choice(["5", "11", "20", "x"]), lambda: "-w" + g_number(r, 99), lambda: "-W" + g_number(r, 99), lambda: "-n" + r.choice(["", ":", "3", ":2"]), lambda: "-s" + r.choice(["", ":", "ab"]), lambda: "-S" + r.choice(["", ":", " | "]), lambda: "-e" + r.choice(["", "4", ":"]), lambda: "-i" + r.choice(["", "4"]), lambda: "-o" + r.choice("05"), lambda: "+" + r.choice(["1", "2", "2:3"]), lambda: "-N" + r.choice(["5", "-3"])], 5)) + ["-hx", "-D%Y"] + files(r)
 def g_ptx(r): return flat(some(r, ["-A", "-r", "-R", "-f", "-O", "-T", lambda: ["-w", r.choice(["20", "40", "100", "x"])], lambda: ["-g", r.choice(["1", "5", "0"])], lambda: "-F" + r.choice(["", "..."]), lambda: "-W" + r.choice(["[a-z]+", "\\w+", "o"]), lambda: "-S" + r.choice(["\\n", "[.]", "", "x*"])], 3)) + [r.choice(["f1", "f2", "f3", "empty", "-", "missing", "dir"])]
+def g_xxd(r): return flat(some(r, ["-a", "-b", "-e", "-i", "-p", "-u", "-E", "-d", "-C", lambda: ["-c", r.choice(["1", "4", "16", "20", "300", "x"])], lambda: "-g" + r.choice("0124"), lambda: ["-l", g_number(r, 99)], lambda: ["-s", r.choice(["", "+", "-"]) + g_number(r, 40)], lambda: "-o" + g_number(r)], 4)) + [r.choice(["f1", "f2", "f3", "empty", "-", "missing", "dir"])]
+def g_column(r): return flat(some(r, [lambda: ["-c", r.choice(["10", "40", "100", "x"])], "-x", lambda: "-S" + r.choice("0125"), "-L"], 2) if r.random() < .5 else ["-t"] + some(r, [lambda: ["-s", r.choice([":", ",", " "])], lambda: ["-o", r.choice(["|", " "])], lambda: ["-N", r.choice(["A,B", "A"])], lambda: ["-R", r.choice(["1", "0", "-1", "9"])], lambda: ["-H", "2"], lambda: ["-O", "2"], lambda: ["-l", "2"], "-d", "-L"], 3) + ["-c0"]) + files(r)
 def g_whoami(r): return some(r, ["x", "--", "-x", "--foo"], 2)
 def g_tty(r): return some(r, ["-s", "--silent", "--quiet", "x", "-x"], 2)
 def g_nohup(r): return some(r, ["--", "-x"], 1) + r.choice([[], ["nosuch"], ["./f1"], ["./dir"], [""], ["sh", "-c", "echo a; echo b >&2; exit 5"], ["cat"], ["./scr", "x"]])
@@ -259,7 +261,7 @@ def work(a):
                 if t in ("nl", "comm", "join", "tac") and full and len(g) > 2 and isinstance(g[2], bytes): g, o = ((x[0], x[1], x[2].replace(b": No space left on device", b"")) for x in (g, o))
                 # util-linux joins a line of 8191 letters, or twice that and so on, with the next. How far some read before they failed shows nothing.
                 if t == "rev" and any(len(x) >= 8191 for x in b"\n".join([*data.values(), inp]).replace(b"\0", b"\n").split(b"\n")): continue
-                if t in ("rev", "tac", "join", "comm", "shuf"): g, o = g[:3], o[:3]
+                if t in ("rev", "tac", "join", "comm", "shuf", "xxd"): g, o = g[:3], o[:3]
                 # The original can't take a line of 64 KB.
                 if t == "tac" and isinstance(g[2], bytes) and b"memory exhausted" in g[2]: continue
                 # The signal reaches a command twice, by itself and with its group. Whether a trap runs once or twice is a matter of luck.

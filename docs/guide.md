@@ -1,6 +1,6 @@
 # bcore in detail
 
-`cat`, `sort`, `cp` and 112 more everyday utilities, written in [Blood](https://blood-lang.org). One static file answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs`, and Debian 13's own `which`, `rev` and `hostname`.
+`cat`, `sort`, `cp` and 114 more everyday utilities, written in [Blood](https://blood-lang.org). One static file answers to all of the names. The tests compare it with GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs`, and Debian 13's own `which`, `rev` and `hostname`.
 
 ## How much faster
 
@@ -212,6 +212,10 @@ A copy is readable for its owner alone until it has its mode. If it can't be fin
 `csplit` cuts a file at lines that a pattern finds, `fmt` fills the lines of paragraphs, `pr` makes pages with headers or columns, and `ptx` an index of all words in their context. Each has every option of GNU 9.7.
 
 `shred` writes over a file with the same passes as GNU's, and with `-u` gives it shorter and shorter names before it removes it. That only helps on disks and file systems that write new data in the place of the old.
+
+## Bytes and tables
+
+`xxd` prints a file as numbers and letters, in the forms of the `xxd` that comes with vim, and `xxd -r` turns that back into bytes. `column` puts lines side by side, and `column -t` makes a table of them; it can name, hide, order, cut and wrap columns, draw a tree and print JSON.
 
 ## Known differences
 

@@ -1,0 +1,587 @@
+/// `column`: lines side by side, or as a table.
+namespace bcore
+
+priv const COLUMN_HELP: str = "Usage: column [OPTION]... [FILE]...\nPut the lines of the FILEs, or of standard input for none or -, side by side, or with -t their words in the columns of a table.\n\n  -c, --output-width=N  letters in a line (80), or unlimited; -x, --fillrows  fill lines first, not columns; -S, --use-spaces=N  N blanks between columns, no tabs\n  -t, --table  a table; -s, --separator=LETTERS  what stands between its columns; -o, --output-separator=TEXT  and what is put there (two blanks)\n  -L, --keep-empty-lines  empty lines count\n\nFor tables. COLUMNS is a list of names and numbers, such as 1,3-5,SIZE; 0 is all of them, -1 the last one, - those without a name.\n  -N, --table-columns=NAMES; -C, --table-column=ATTRIBUTES  name=, right, trunc, wrap, hidden, noextremes, tree, json=, one -C for each column\n  -l, --table-columns-limit=N  the last of N columns takes the rest; -O, --table-order=COLUMNS; -H, --table-hide=COLUMNS\n  -R, --table-right=COLUMNS; -T, --table-truncate=COLUMNS; -W, --table-wrap=COLUMNS; -E, --table-noextreme=COLUMNS  long cells don't count\n  -d, --table-noheadings; -e, --table-header-repeat; -m, --table-maxout  fill the line\n  -r, --tree=COLUMN, -i, --tree-id=COLUMN, -p, --tree-parent=COLUMN  a tree of lines; -J, --json; -n, --table-name=NAME\n"
+
+/// A column. `least` is as wide as its name, `most` as its widest cell or that; `mean` and `spread` are of the widths of its cells.
+priv struct ColumnOf {
+    name: Option<std.bytes.Bytes> = .None, right: bool = false, hidden: bool = false, cuts: bool = false, wraps: bool = false, loose: bool = false, tree: bool = false, json: u8 = 's'
+    width: u64 = 0, least: u64 = 0, most: u64 = 0, mean: f64 = 0.0, spread: f64 = 0.0
+}
+
+priv struct Column {
+    wide: Option<u64> = .Some(80), across: bool = false, blanks: Option<u64> = .None, empties: bool = false, utf8: bool = false
+    table: bool = false, split: Option<std.bytes.Bytes> = .None, between: std.bytes.Bytes, limit: u64 = 0, heads: bool = true, fills: bool = false
+    json: bool = false, title: std.bytes.Bytes
+    cols: Vec<ColumnOf> = [], rows: Vec<Vec<std.bytes.Bytes>> = []
+    /// The columns in the order they are printed in.
+    order: Vec<u64> = []
+    /// What stands in front of the cell of a tree in each row.
+    twigs: Vec<std.bytes.Bytes> = []
+}
+
+/// Letters that are none become \x and their number.
+priv fn column_text(d: [u8], utf8: bool) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(d.len())
+    let k: u64 = 0
+    while k < d.len() {
+        if d[k] < 128 { o.push_byte(d[k]); k += 1; continue }
+        let n = if utf8 { utf8_len(d, k) } else { 0 }
+        if n == 0 { o.push_str("\\x"); o.push_hex(d[k].to_u64(), 2, .Lower); k += 1; continue }
+        o.push_bytes(d[k..k + n])
+        k += n
+    }
+    o
+}
+
+/// How long the letter at `k` is, and how wide. A sequence that sets a color takes no place.
+priv fn column_letter(d: [u8], k: u64) -> (u64, u64) {
+    if d[k] == 27 && k + 1 < d.len() && d[k + 1] == '[' {
+        let e = k + 2
+        while e < d.len() && !(d[e] >= 64 && d[e] < 127) { e += 1 }
+        return (if e < d.len() { e + 1 - k } else { e - k }, 0)
+    }
+    let n = utf8_len(d, k)
+    if n == 0 { n = 1 }
+    // Nor do the letters that steer a terminal.
+    (n, if n == 2 && d[k] == 0xc2 && d[k + 1] < 0xa0 { 0 } else { text_width(d[k..k + n], true) })
+}
+
+priv fn column_width(d: [u8]) -> u64 {
+    let w: u64 = 0
+    let k: u64 = 0
+    while k < d.len() { let l = column_letter(d, k); w += l.1; k += l.0 }
+    w
+}
+
+/// How many bytes fit into `wide`.
+priv fn column_fit(d: [u8], wide: u64) -> u64 {
+    let w: u64 = 0
+    let k: u64 = 0
+    while k < d.len() {
+        let l = column_letter(d, k)
+        if w + l.1 > wide { break }
+        w += l.1
+        k += l.0
+    }
+    k
+}
+
+priv fn column_blanks(mut c: Ctx, n: u64) { for _k in 0..n { c.out.push_byte(' ') } }
+
+/// Lines side by side.
+priv fn column_plain(mut c: Ctx, p: Column, lines: Vec<std.bytes.Bytes>) needs { Sys, std.os.Libc } {
+    let most: u64 = 0
+    for l in lines { let w = column_width(l); if w > most { most = w } }
+    let cell = if p.blanks is .Some(n) { most + n } else { (most + 8) / 8 * 8 }
+    let count = lines.len()
+    let wide = p.wide ?? 0
+    // Behind the last column no blanks are needed.
+    let cols = if cell == 0 { 1 } else { (wide + (p.blanks ?? 0)) / cell }
+    // Where a line has room for the longest one but not for the blanks behind it, the original comes to odd numbers.
+    if most >= wide { cols = 1 } else if wide < cell { cols = if p.blanks.is_some() { if p.across { 1 } else { 2 } } else if p.across { count } else { 1 } }
+    if cols == 0 { cols = 1 }
+    let rows = (count + cols - 1) / cols
+    let lines_out = rows
+    for r in 0..lines_out {
+        let at: u64 = 0
+        for k in 0..cols {
+            let i = if p.across { r * cols + k } else { k * rows + r }
+            if i >= count { break }
+            if k > 0 {
+                let to = k * cell
+                if p.blanks.is_some() { if to > at { column_blanks(mut c, to - at); at = to } } else { while (at + 8) / 8 * 8 <= to { c.out.push_byte('\t'); at = (at + 8) / 8 * 8 } }
+            }
+            c.out.push_bytes(lines[i])
+            at += column_width(lines[i])
+        }
+        if !(p.across && r + 1 == lines_out && at == 0) { c.out.push_byte('\n') }
+        c.room()
+    }
+}
+
+/// The columns that a list names, each as a place. `None` after a complaint.
+priv fn column_which(mut c: Ctx, p: Column, list: [u8], plain: bool) -> Option<Vec<u64>> needs { Sys, std.os.Libc } {
+    let all: Vec<u64> = []
+    let at: u64 = 0
+    let count = p.cols.len()
+    while at <= list.len() {
+        let end = std.bytes.find_byte(list, at, list.len(), ',')
+        let w = list[at..end]
+        at = end + 1
+        // The order takes only names and numbers.
+        if plain && !std.bytes.eq(w, b"-1") && lines_digits(w, 0) < w.len() && (w.len() == 0 || w[0] == '-' || lines_digits(w, 0) > 0) || plain && std.bytes.eq(w, b"0") { c.complain(named("undefined column name ", w), 0); return .None }
+        if std.bytes.eq(w, b"0") { for k in 0..count { all.push(k) }; continue }
+        if std.bytes.eq(w, b"-1") { let k = p.order.len(); while k > 0 { k -= 1; if !p.cols[p.order[k]].hidden { all.push(p.order[k]); break } }; continue }
+        if std.bytes.eq(w, b"-") { for k in 0..count { if p.cols[k].name is .None { all.push(k) } }; continue }
+        let known = false
+        for k in 0..count { if p.cols[k].name is .Some(n) && std.bytes.eq(n, w) { all.push(k); known = true; break } }
+        if known { continue }
+        let digits = lines_digits(w, 0)
+        if digits > 0 && digits == w.len() {
+            let n = count_of(w) ?? 0
+            if n > 0 && n <= count { all.push(n - 1); continue }
+        } else if digits > 0 && digits + 1 < w.len() && w[digits] == '-' && lines_digits(w[digits + 1..], 0) == w.len() - digits - 1 {
+            let a = count_of(w[..digits]) ?? 0
+            let b = count_of(w[digits + 1..]) ?? 0
+            if a > 0 { let k = a; while k <= b && k <= count { all.push(k - 1); k += 1 }; continue }
+        } else if w.len() > 1 && w[0] == '-' && lines_digits(w[1..], 0) == w.len() - 1 { continue }
+        c.complain(named("undefined column name ", w), 0)
+        return .None
+    }
+    .Some(move all)
+}
+
+/// Whether a column may become narrower than its widest cell.
+priv fn ColumnOf.gives(x: ColumnOf) -> bool { !x.hidden && (x.cuts || x.wraps || x.loose) }
+
+/// Finds the widths, and makes the columns fit into the line where they may.
+priv fn column_sizes(mut p: Column) {
+    let count = p.cols.len()
+    for k in 0..count {
+        if p.heads && p.cols[k].name is .Some(n) { p.cols[k].least = column_width(n) }
+        let sum: f64 = 0.0
+        let squares: f64 = 0.0
+        let some: f64 = 0.0
+        for r in 0..p.rows.len() {
+            let w = (if k < p.rows[r].len() { column_width(p.rows[r][k]) } else { 0 }) + (if p.cols[k].tree && p.twigs.len() > 0 { column_width(p.twigs[r]) } else { 0 })
+            if w > p.cols[k].most { p.cols[k].most = w }
+            let f = w.to_f64()
+            sum += f
+            squares += f * f
+            some += 1.0
+        }
+        if some > 0.0 { p.cols[k].mean = sum / some }
+        if some > 1.0 { let v = (squares - sum * sum / some) / (some - 1.0); p.cols[k].spread = if v > 0.0 { v.sqrt() } else { 0.0 } }
+        let least = p.cols[k].least
+        if p.cols[k].most < least { p.cols[k].most = least }
+        p.cols[k].width = p.cols[k].most
+        if least == 0 { p.cols[k].least = 1 }
+    }
+    let shown: Vec<u64> = []
+    for k in p.order { if !p.cols[k].hidden { shown.push(k) } }
+    let .Some(wide) = p.wide else { return }
+    if shown.len() == 0 { return }
+    let gaps = column_width(p.between) * (shown.len() - 1)
+    let total = gaps
+    for k in shown { total += p.cols[k].width }
+    // Those whose cells are the longest and differ most in width come first: by the mean and three times the standard deviation.
+    let turns: Vec<u64> = []
+    for k in shown {
+        let at: u64 = 0
+        let far = p.cols[k].mean + 3.0 * p.cols[k].spread
+        while at < turns.len() && far < p.cols[turns[at]].mean + 3.0 * p.cols[turns[at]].spread { at += 1 }
+        let _done: u64 = try { turns.insert(at, k)?; 0 } catch { std.NotFound { .. } => 0 }
+    }
+    let stage: u64 = 0
+    while total > wide && stage < 3 {
+        let before = total
+        for i in 0..turns.len() {
+            if total <= wide { break }
+            let k = turns[i]
+            let x = p.cols[k]
+            if !x.gives() || x.width <= x.least { continue }
+            // First what is far above the mean, then what varies much, then all.
+            if stage == 0 && !((x.cuts || x.wraps) && x.spread > 0.0 && x.width.to_f64() > x.mean + x.spread) { continue }
+            if stage == 1 && x.spread < x.mean / 2.0 && p.rows.len() > 1 { continue }
+            let step: u64 = if stage > 0 && i == 0 { 3 } else { 1 }
+            if step > x.width - x.least { step = x.width - x.least }
+            p.cols[k].width -= step
+            total -= step
+        }
+        if total == before { stage += 1 }
+    }
+    // What is left over goes back to columns whose long cells don't count.
+    for k in turns {
+        if total >= wide { break }
+        let x = p.cols[k]
+        if !x.loose || x.width >= x.most { continue }
+        let more = if x.most - x.width < wide - total { x.most - x.width } else { wide - total }
+        p.cols[k].width += more
+        total += more
+    }
+    if p.fills { while total < wide { for k in turns { if total >= wide { break }; p.cols[k].width += 1; total += 1 } } }
+}
+
+/// Prints a line of the table. `row` is none for the names.
+priv fn column_row(mut c: Ctx, p: Column, row: Option<u64>) needs { Sys, std.os.Libc } {
+    let shown: Vec<u64> = []
+    for k in p.order { if !p.cols[k].hidden { shown.push(k) } }
+    // What of each cell isn't printed yet.
+    let left: Vec<std.bytes.Bytes> = []
+    let twig = std.bytes.Bytes.new()
+    for k in shown {
+        let t = std.bytes.Bytes.new()
+        if row is .Some(r) {
+            if p.cols[k].tree && p.twigs.len() > 0 { t.push_bytes(p.twigs[r]) }
+            if k < p.rows[r].len() { t.push_bytes(p.rows[r][k]) }
+        } else if p.cols[k].name is .Some(n) { t.push_bytes(n) }
+        left.push(move t)
+    }
+    let first = true
+    loop {
+        let more = false
+        for i in 0..shown.len() {
+            let x = p.cols[shown[i]]
+            let last = i + 1 == shown.len() && !p.fills
+            let text = std.mem.take(mut left[i])
+            let w = column_width(text)
+            if w > x.width && row.is_some() {
+                // A letter that is wider than its column isn't printed at all.
+                if (x.wraps || x.cuts) && column_fit(text, x.width) == 0 { text.clear(); w = 0 }
+                else if x.wraps && !x.cuts {
+                    let n = column_fit(text, x.width)
+                    left[i] = own(text.view_range(n, text.len()))
+                    text.truncate(n)
+                    w = column_width(text)
+                    more = true
+                } else if x.cuts {
+                    text.truncate(column_fit(text, x.width))
+                    w = column_width(text)
+                } else if !last {
+                    // It is printed whole, and the next column goes on in a new line.
+                    c.out.push_bytes(text)
+                    c.out.push_byte('\n')
+                    for k in p.order { if k == shown[i] { break }; if !p.cols[k].hidden { column_blanks(mut c, p.cols[k].width) }; c.out.push_bytes(p.between) }
+                    text.clear()
+                    w = 0
+                }
+            }
+            let pad = if x.width > w { x.width - w } else { 0 }
+            // Nothing at the end of a line needs no place.
+            if x.right && !(last && text.len() == 0) { column_blanks(mut c, pad) }
+            c.out.push_bytes(text)
+            if !x.right && !last { column_blanks(mut c, pad) }
+            if i + 1 < shown.len() { c.out.push_bytes(p.between) }
+        }
+        c.out.push_byte('\n')
+        c.room()
+        first = false
+        if !more { return }
+        continue()
+    }
+}
+
+/// Puts the rows below their parents. Answers their order.
+priv fn column_grow(mut p: Column, id: u64, parent: u64) -> Vec<(u64, u64)> {
+    let count = p.rows.len()
+    let below: Vec<Vec<u64>> = []
+    let above: Vec<Option<u64>> = []
+    for _r in 0..count { below.push([]); above.push(.None) }
+    for q in 0..count {
+        if id >= p.rows[q].len() || p.rows[q][id].len() == 0 { continue }
+        for r in 0..count {
+            if r == q || above[r].is_some() || parent >= p.rows[r].len() || !std.bytes.eq(p.rows[r][parent], p.rows[q][id]) { continue }
+            // Nobody goes below what is below them.
+            let up: Option<u64> = .Some(q)
+            let round = false
+            while up is .Some(u) { if u == r { round = true }; up = above[u].clone() }
+            if !round { above[r] = .Some(q); below[q].push(r) }
+        }
+    }
+    let tops: Vec<u64> = []
+    for r in 0..count { if above[r] is .None { tops.push(r) } }
+    let all: Vec<(u64, u64)> = []
+    p.twigs = []
+    for _r in 0..count { p.twigs.push(std.bytes.Bytes.new()) }
+    for t in tops { column_below(mut p, below, t, 0, own(b""), mut all) }
+    all
+}
+
+priv fn column_below(mut p: Column, below: Vec<Vec<u64>>, r: u64, deep: u64, stem: [u8], mut all: Vec<(u64, u64)>) {
+    all.push((r, deep))
+    let count = below[r].len()
+    for i in 0..count {
+        let last = i + 1 == count
+        let twig = own(stem)
+        twig.push_str(if last { if p.utf8 { "└─" } else { "`-" } } else if p.utf8 { "├─" } else { "|-" })
+        let next = own(stem)
+        next.push_str(if last { "  " } else if p.utf8 { "│ " } else { "| " })
+        let q = below[r][i]
+        p.twigs[q] = move twig
+        column_below(mut p, below, q, deep + 1, next, mut all)
+    }
+}
+
+priv fn column_string(mut c: Ctx, d: [u8], small: bool) {
+    c.out.push_byte('"')
+    for b in d {
+        match b {
+            '"' => { c.out.push_str("\\\"") }
+            '\\' => { c.out.push_str("\\\\") }
+            8 => { c.out.push_str("\\b") }
+            9 => { c.out.push_str("\\t") }
+            10 => { c.out.push_str("\\n") }
+            12 => { c.out.push_str("\\f") }
+            13 => { c.out.push_str("\\r") }
+            _ => { if b < 32 { c.out.push_str("\\u"); c.out.push_hex(b.to_u64(), 4, .Lower) } else { c.out.push_byte(if small && b >= 'A' && b <= 'Z' { b + 32 } else { b }) } }
+        }
+    }
+    c.out.push_byte('"')
+}
+
+/// The table as JSON. `rows` has each row with its depth in the tree.
+priv fn column_json(mut c: Ctx, p: Column, rows: Vec<(u64, u64)>) needs { Sys, std.os.Libc } {
+    c.out.push_str("{\n   ")
+    column_string(mut c, p.title, true)
+    c.out.push_str(": [")
+    let shown: Vec<u64> = []
+    for k in p.order { if !p.cols[k].hidden { shown.push(k) } }
+    for i in 0..rows.len() {
+        let (r, deep) = rows[i]
+        let edge = 6 + deep * 6
+        if i == 0 || rows[i - 1].1 < deep { c.out.push_byte('\n'); column_blanks(mut c, edge) }
+        c.out.push_str("{\n")
+        for j in 0..shown.len() {
+            let k = shown[j]
+            if j > 0 { c.out.push_str(",\n") }
+            column_blanks(mut c, edge + 3)
+            if p.cols[k].name is .Some(n) { column_string(mut c, n, true); c.out.push_byte(':') }
+            c.out.push_byte(' ')
+            let cell = if k < p.rows[r].len() { p.rows[r][k].clone() } else { own(b"") }
+            if cell.len() == 0 { c.out.push_str(if p.cols[k].json == 'b' { "false" } else { "null" }) }
+            else if p.cols[k].json == 'n' { c.out.push_bytes(cell) }
+            else if p.cols[k].json == 'b' { let b = cell.byte(0); c.out.push_str(if b == '0' || b == 'N' || b == 'n' { "false" } else { "true" }) }
+            else { column_string(mut c, cell, false) }
+        }
+        if i + 1 < rows.len() && rows[i + 1].1 > deep {
+            c.out.push_str(",\n")
+            column_blanks(mut c, edge + 3)
+            c.out.push_str("\"children\": [")
+            continue
+        }
+        c.out.push_byte('\n')
+        column_blanks(mut c, edge)
+        c.out.push_byte('}')
+        let next = if i + 1 < rows.len() { rows[i + 1].1 } else { 0 }
+        let d = deep
+        while d > next || i + 1 == rows.len() && d > 0 {
+            c.out.push_byte('\n')
+            column_blanks(mut c, d * 6 + 3)
+            c.out.push_str("]\n")
+            column_blanks(mut c, d * 6)
+            c.out.push_byte('}')
+            d -= 1
+        }
+        if i + 1 < rows.len() { c.out.push_byte(',') }
+        c.room()
+    }
+    c.out.push_str("\n   ]\n}\n")
+}
+
+/// Cuts a line into cells. `None` for the letters between them means blanks, of which several count once.
+priv fn column_cells(d: [u8], split: Option<std.bytes.Bytes>, limit: u64) -> Vec<std.bytes.Bytes> {
+    let all: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    if split is .None { while at < d.len() && (d[at] == ' ' || d[at] == '\t') { at += 1 } }
+    loop {
+        if split is .None && at >= d.len() { break }
+        if limit > 0 && all.len() + 1 == limit { all.push(own(d[at..])); break }
+        let end = at
+        if split is .Some(s) { while end < d.len() && std.bytes.find_byte(s, 0, s.len(), d[end]) == s.len() { end += 1 } }
+        else { while end < d.len() && d[end] != ' ' && d[end] != '\t' { end += 1 } }
+        all.push(own(d[at..end]))
+        if end == d.len() { break }
+        at = end + 1
+        if split is .None { while at < d.len() && (d[at] == ' ' || d[at] == '\t') { at += 1 } }
+        continue()
+    }
+    all
+}
+
+/// One `-C`: what a column is.
+priv fn column_attributes(d: [u8]) -> ColumnOf {
+    let x = ColumnOf {}
+    let at: u64 = 0
+    while at <= d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), ',')
+        let w = d[at..end]
+        at = end + 1
+        if std.bytes.starts_with(w, b"name=") { x.name = .Some(own(w[5..])) }
+        else if std.bytes.eq(w, b"right") { x.right = true }
+        else if std.bytes.eq(w, b"trunc") { x.cuts = true }
+        else if std.bytes.eq(w, b"wrap") { x.wraps = true }
+        else if std.bytes.eq(w, b"hidden") || std.bytes.eq(w, b"hide") { x.hidden = true }
+        else if std.bytes.eq(w, b"noextremes") { x.loose = true }
+        else if std.bytes.eq(w, b"tree") { x.tree = true }
+        else if std.bytes.eq(w, b"json=number") || std.bytes.eq(w, b"json=float") { x.json = 'n' }
+        else if std.bytes.eq(w, b"json=boolean") { x.json = 'b' }
+    }
+    x
+}
+
+pub fn column(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "columns", takes: .Value, id: 'c' }, Long { name: "fillrows", takes: .Nothing, id: 'x' }, Long { name: "json", takes: .Nothing, id: 'J' }, Long { name: "keep-empty-lines", takes: .Nothing, id: 'L' },
+        Long { name: "output-separator", takes: .Value, id: 'o' }, Long { name: "output-width", takes: .Value, id: 'c' }, Long { name: "separator", takes: .Value, id: 's' }, Long { name: "table", takes: .Nothing, id: 't' },
+        Long { name: "table-columns", takes: .Value, id: 'N' }, Long { name: "table-column", takes: .Value, id: 'C' }, Long { name: "table-columns-limit", takes: .Value, id: 'l' }, Long { name: "table-hide", takes: .Value, id: 'H' },
+        Long { name: "table-name", takes: .Value, id: 'n' }, Long { name: "table-maxout", takes: .Nothing, id: 'm' }, Long { name: "table-noextreme", takes: .Value, id: 'E' }, Long { name: "table-noheadings", takes: .Nothing, id: 'd' },
+        Long { name: "table-order", takes: .Value, id: 'O' }, Long { name: "table-right", takes: .Value, id: 'R' }, Long { name: "table-truncate", takes: .Value, id: 'T' }, Long { name: "table-wrap", takes: .Value, id: 'W' },
+        Long { name: "table-empty-lines", takes: .Nothing, id: 'L' }, Long { name: "table-header-repeat", takes: .Nothing, id: 'e' }, Long { name: "tree", takes: .Value, id: 'r' }, Long { name: "tree-id", takes: .Value, id: 'i' },
+        Long { name: "tree-parent", takes: .Value, id: 'p' }, Long { name: "use-spaces", takes: .Value, id: 'S' },
+    ]
+    let shorts: [u8] = b"C:c:dE:eH:hi:Jl:LN:n:mO:o:p:R:r:S:s:T:tVW:x"
+    let q = demand_part(c, 1, shorts, longs)
+    let p = Column { between: own(b"  "), title: own(b"table"), utf8: utf8_locale() ?? false }
+    // The lists of columns: E, H, O, R, T, W, tree, id and parent.
+    let lists: Vec<Option<std.bytes.Bytes>> = [.None, .None, .None, .None, .None, .None, .None, .None, .None]
+    let names: Option<std.bytes.Bytes> = .None
+    let given: Vec<ColumnOf> = []
+    let title = false
+    if Sys.sys_isatty(1) == 1 { let size: [u16; 4] = [0; 4]; if Sys.sys_winsize(1, 0x5413, mut size) == 0 && size[1] > 0 { p.wide = .Some(size[1].to_u64()) } }
+    if env_get("COLUMNS\0") is .Some(v) { let n = count_of(v) ?? 0; if n > 0 { p.wide = .Some(n) } }
+    for h in q.hits {
+        let v = h.value.clone() ?? own(b"")
+        match h.id {
+            'h' => { c.put(COLUMN_HELP); return true }
+            'V' => { c.put(b"column (bcore)\n"); return true }
+            'c' => {
+                if std.bytes.eq(v, b"unlimited") { p.wide = .None; continue() }
+                let a = amount_of(v, "")
+                if !a.good || a.minus || a.far || a.n > 0xffff_ffff { return misread_plain(mut c, "invalid columns argument: ", v, if a.good { 34 } else { 0 }) }
+                p.wide = if a.n == 0 { .None } else { .Some(a.n) }
+            }
+            'l' => {
+                let a = amount_of(v, "")
+                if !a.good || a.minus || a.far { return misread_plain(mut c, "invalid columns limit argument: ", v, if a.good { 34 } else { 0 }) }
+                if a.n == 0 { c.complain("columns limit must be greater than zero", 0); return true }
+                p.limit = a.n
+            }
+            'S' => {
+                let a = amount_of(v, "")
+                if !a.good || a.minus || a.far { return misread_plain(mut c, "invalid spaces argument: ", v, if a.good { 34 } else { 0 }) }
+                p.blanks = .Some(a.n)
+            }
+            'x' => {
+                if p.json { c.complain("mutually exclusive arguments: --json --fillrows", 0); return true }
+                if p.table { c.complain("mutually exclusive arguments: --table --fillrows", 0); return true }
+                p.across = true
+            }
+            'J' => { if p.across { c.complain("mutually exclusive arguments: --json --fillrows", 0); return true }; p.json = true }
+            'L' => { p.empties = true }
+            'o' => { p.between = move v }
+            's' => { p.split = .Some(move v) }
+            't' => { if p.across { c.complain("mutually exclusive arguments: --table --fillrows", 0); return true }; p.table = true }
+            'N' => { if given.len() > 0 { c.complain("mutually exclusive arguments: --table-column --table-columns", 0); return true }; names = .Some(move v) }
+            'C' => { if names.is_some() { c.complain("mutually exclusive arguments: --table-column --table-columns", 0); return true }; given.push(column_attributes(v)) }
+            'n' => { p.title = move v; title = true }
+            'm' => { p.fills = true }
+            'd' => { p.heads = false }
+            'E' => { lists[0] = .Some(move v) }
+            'H' => { lists[1] = .Some(move v) }
+            'O' => { lists[2] = .Some(move v) }
+            'R' => { lists[3] = .Some(move v) }
+            'T' => { lists[4] = .Some(move v) }
+            'W' => { lists[5] = .Some(move v) }
+            'r' => { lists[6] = .Some(move v) }
+            'i' => { lists[7] = .Some(move v) }
+            'p' => { lists[8] = .Some(move v) }
+            _ => {}
+        }
+        continue()
+    }
+    if q.broken { return refuse(mut c, 1, shorts, longs, COLUMN_HELP, 1) }
+    if p.json { p.table = true }
+    if lists[6].is_some() {
+        p.table = true
+        if lists[7] is .None || lists[8] is .None { c.complain("options --tree-id and --tree-parent are required for tree formatting", 0); return true }
+    }
+    if !p.table && (names.is_some() || given.len() > 0 || title || lists[0].is_some() || lists[1].is_some() || lists[2].is_some() || lists[3].is_some() || lists[4].is_some() || lists[5].is_some()) {
+        c.complain("option --table required for all --table-*", 0)
+        return true
+    }
+    if p.json && names is .None && given.len() == 0 { c.complain("option --table-columns or --table-column required for --json", 0); return true }
+    // Unlike elsewhere, - is a file's name here, and only no name at all is standard input.
+    let files = q.rest.clone()
+    if files.len() == 0 { files.push(own(b"")) }
+    // The status is the number of files that couldn't be read.
+    let lost: u8 = 0
+    let lines: Vec<std.bytes.Bytes> = []
+    for f in files {
+        let fd: i32 = 0
+        if q.rest.len() > 0 {
+            fd = files_open(HERE, f, O_RDONLY, 0)
+            if fd < 0 { c.complain(f, -fd); lost += 1; continue }
+        }
+        let d = std.bytes.Bytes.new()
+        let code: i32 = try { while fill_more(mut d, fd, 1 << 20)? > 0 {}; 0 } catch { std.os.Errno { code } => code }
+        if fd > 0 { c.close(fd) }
+        let at: u64 = 0
+        while at < d.len() {
+            let next = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+            // A NUL ends a line as well, but what is behind it is lost.
+            let end = std.bytes.find_byte(d, at, next - 1, 0)
+            let blank = true
+            for b in d.view_range(at, end) { if !std.bytes.is_space(b) { blank = false; break } }
+            if blank { if p.empties { lines.push(own(b"")) } } else { lines.push(column_text(d.view_range(at, end), p.utf8)) }
+            at = next
+        }
+        if code != 0 { c.complain("read failed", code); return true }
+    }
+    if lost > 0 { c.status = lost }
+    if !p.table { if lines.len() > 0 { column_plain(mut c, p, lines) }; return true }
+    let count: u64 = 0
+    if names is .Some(n) {
+        let at: u64 = 0
+        while at <= n.len() { let end = std.bytes.find_byte(n, at, n.len(), ','); if end > at { p.cols.push(ColumnOf { name: .Some(own(n.view_range(at, end))) }) }; at = end + 1 }
+    }
+    for x in given { p.cols.push(x.clone()) }
+    for l in lines {
+        let cells = column_cells(l, p.split, p.limit)
+        p.rows.push(move cells)
+        let some = p.rows[p.rows.len() - 1].len()
+        if some > p.cols.len() && p.json {
+            let m = own(b"line ")
+            m.push_u64(p.rows.len() + 1)
+            m.push_str(": for JSON the name of the column ")
+            m.push_u64(p.cols.len() + 1)
+            m.push_str(" is required")
+            c.complain(m, 0)
+            return true
+        }
+        while p.cols.len() < some { p.cols.push(ColumnOf {}) }
+    }
+    if p.rows.len() == 0 { return true }
+    if p.cols.len() == 0 { c.status = 1; return true }
+    for k in 0..p.cols.len() { p.order.push(k) }
+    if names is .None { let any = false; for x in p.cols { if x.name.is_some() { any = true } }; if !any && given.len() == 0 { p.heads = false } }
+    for i in [1u64, 3, 4, 0, 5, 6] {
+        if lists[i] is .Some(l) {
+            let .Some(which) = column_which(mut c, p, l, false) else { return true }
+            for k in which { match i { 0 => { p.cols[k].loose = true }, 1 => { p.cols[k].hidden = true }, 3 => { p.cols[k].right = true }, 4 => { p.cols[k].cuts = true }, 5 => { p.cols[k].wraps = true }, _ => { p.cols[k].tree = true } } }
+        }
+    }
+    // Long cells of the last column never count, as nothing stands behind them.
+    if lists[0] is .None {
+        let k = p.order.len()
+        while k > 0 { k -= 1; if !p.cols[p.order[k]].hidden { p.cols[p.order[k]].loose = true; break } }
+    }
+    if lists[2] is .Some(l) {
+        let .Some(first) = column_which(mut c, p, l, true) else { return true }
+        let all = first.clone()
+        for k in 0..p.cols.len() { let there = false; for f in first { if f == k { there = true } }; if !there { all.push(k) } }
+        p.order = []
+        for i in 0..p.cols.len() { let there = false; for k in p.order { if k == all[i] { there = true } }; if !there { p.order.push(all[i]) } }
+    }
+    let rows: Vec<(u64, u64)> = []
+    if lists[6].is_some() {
+        let said_id = lists[7].clone() ?? own(b"")
+        let said_parent = lists[8].clone() ?? own(b"")
+        let .Some(id) = column_which(mut c, p, said_id, true) else { return true }
+        let .Some(parent) = column_which(mut c, p, said_parent, true) else { return true }
+        rows = column_grow(mut p, id[0], parent[0])
+    } else { for r in 0..p.rows.len() { rows.push((r, 0)) } }
+    if p.json { column_json(mut c, p, rows); return true }
+    column_sizes(mut p)
+    if p.heads { column_row(mut c, p, .None) }
+    for r in rows { column_row(mut c, p, .Some(r.0)) }
+    true
+}
+
+/// `invalid N argument: 'x'`, without the word about --help.
+priv fn misread_plain(mut c: Ctx, what: str, v: [u8], code: i32) -> bool needs { Sys, std.os.Libc } {
+    let m = own(what)
+    m.push_bytes(quoted(v, true))
+    c.complain(m, code)
+    true
+}

@@ -38,7 +38,7 @@ All files share one namespace, so names of your own begin with the tool's: `head
 
 ## Testing
 
-The tests compare with GNU coreutils **9.7**, GNU diffutils **3.10** for `cmp`, GNU findutils 4.10.0 for `xargs`, debianutils **5.23.2** for `which`, util-linux **2.41** for `rev` and hostname **3.25**. Debian 13 has those versions, so there the folder with the originals is `/usr/bin`. They need `python3`, `strace` and room in `/dev/shm`, and work only in folders they make themselves.
+The tests compare with GNU coreutils **9.7**, GNU diffutils **3.10** for `cmp`, GNU findutils 4.10.0 for `xargs`, debianutils **5.23.2** for `which`, util-linux **2.41** for `rev` and `column`, xxd **2024-12-07** and hostname **3.25**. Debian 13 has those versions, so there the folder with the originals is `/usr/bin`. They need `python3`, `strace` and room in `/dev/shm`, and work only in folders they make themselves.
 
     ./build.sh ./bcore
     python3 test/native.py ./bcore /usr/bin                  # the calls in forms.txt: right, and answered by bcore itself

@@ -648,3 +648,15 @@ ptx -w 40 f1
 ptx -G -O empty
 shred -n1 -v missing
 shred -n1 -s 0 empty
+xxd f1
+xxd -b -c 4 f1
+xxd -i -n x f1
+xxd -p -l 20 f1
+xxd -e -g 4 f1
+xxd -r -p f1
+column f1
+column -t f1
+column -c 40 -x f1
+column -t -s : -o , -R 1 f1
+column -t -N A,B -J empty
+column -t -N A,B missing
