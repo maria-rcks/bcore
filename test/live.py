@@ -12,6 +12,8 @@ res = {}
 def one(c): a = c.split(); res[c] = (run(f"{sys.argv[2]}/{a[0]}", a), run(sys.argv[1], a))
 ts = [threading.Thread(target=one, args=(c,)) for c in C]; [t.start() for t in ts]; [t.join() for t in ts]
 for c in C: print(f"{c:16} gnu {res[c][0]:7} ours {res[c][1]:7}{'' if res[c][1] >= res[c][0] else '   LATE'}")
+# In memory: on some disks, such as a container's, the original isn't told of changes and looks only once a second.
+BASE = os.environ.get("BCORE_TMP", "/dev/shm")
 # Arguments, and what happens one after another. Where the original looks away for a moment, it isn't asked.
 SCENES = [("-f f", ["echo a>>f", "echo b>>f; echo c>>f", "printf x>>f"]), ("-f f g", ["echo a>>f", "echo b>>g", "echo c>>g", "echo d>>f"]), ("-qf f g", ["echo a>>f", "echo b>>g"]),
           ("-f f", [": > f", "echo new>>f", "echo more>>f"]), ("-f f", ["rm f", "echo x>f"]), ("-F f", ["rm f", "echo x>f", "echo y>>f"]), ("-F f", ["mv f f2", "echo old>>f2", "echo x>f", "echo y>>f"]),
@@ -19,7 +21,7 @@ SCENES = [("-f f", ["echo a>>f", "echo b>>f; echo c>>f", "printf x>>f"]), ("-f f
           ("--retry -f missing", ["echo x>missing"]), ("-f missing f", ["echo a>>f"]), ("-f missing", []), ("-f p", ["echo a > p", "echo b > p"]), ("-f p f", ["echo a > p", "echo b >> f", "echo c > p"]), ("-n0 -f f", ["echo abc>>f"]),
           ("-c3 -f f", ["echo abc>>f"]), ("-vF f", ["echo a>>f"]), ("-F f", ["truncate -s 0 f", "seq 20 >> f"]), ("--pid=$PID -f f", ["echo a>>f", "kill $PID"]), ("-zf f", ["printf 'a\\0b\\0' >> f"]), ("-F 'a b'", ["rm 'a b'", "echo 1 > 'a b'"])]
 def follow(path, args, steps):
-    d = tempfile.mkdtemp(prefix="bt-live-"); subprocess.run(["bash", "-c", "seq 5 > f; seq 2 > g; mkfifo p; echo w > 'a b'"], cwd=d); other = subprocess.Popen(["sleep", "60"]); fill = lambda x: x.replace("$PID", str(other.pid))
+    d = tempfile.mkdtemp(prefix="bt-live-", dir=BASE); subprocess.run(["bash", "-c", "seq 5 > f; seq 2 > g; mkfifo p; echo w > 'a b'"], cwd=d); other = subprocess.Popen(["sleep", "60"]); fill = lambda x: x.replace("$PID", str(other.pid))
     with open(d + "/.log", "wb") as log: p = subprocess.Popen(["bash", "-c", f"exec -a tail {path} {fill(args)}"], cwd=d, stdout=log, stderr=log, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
     time.sleep(.4)
     for s in steps:
