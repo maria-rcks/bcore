@@ -1,0 +1,314 @@
+/// `csplit`: a file in pieces, cut at lines that are named by number or by what is in them.
+namespace bcore
+
+priv const CSPLIT_HELP: str = "Usage: csplit [OPTION]... FILE PATTERN...\nCut FILE, or standard input for -, in front of the lines that the PATTERNs name. The pieces are xx00, xx01 and so on, and their sizes are printed.\n\n  -f, --prefix=TEXT  names begin with TEXT; -n, --digits=N  and have N digits (2)\n  -b, --suffix-format=FORMAT  the number as printf writes it, such as %03x\n  -k, --keep-files  keep the pieces after an error; -z, --elide-empty-files  no empty ones\n      --suppress-matched  leave out the lines that are named; -s, --quiet, --silent  don't print sizes\n\nA PATTERN is a line's number, /REGEX/ for the next line that matches, or %REGEX% to leave out everything up to it; +N or -N behind that means N lines\nfurther on or before. {N} repeats the PATTERN in front of it N times, and {*} as often as it can.\n"
+
+/// One place to cut. `find` is none for the number of a line. `times` counts the repetitions, all there can be with `ever`.
+priv struct CsplitCut { text: std.bytes.Bytes, find: Option<Regex> = .None, line: u64 = 0, plus: i64 = 0, skips: bool = false, times: u64 = 0, ever: bool = false }
+
+/// How a number is written, as `printf` says it.
+priv struct CsplitForm { before: std.bytes.Bytes, after: std.bytes.Bytes, left: bool = false, zero: bool = false, sharp: bool = false, wide: u64 = 0, exact: Option<u64> = .None, kind: u8 = 'd' }
+
+priv struct Csplit {
+    /// The input, and where each line begins, with its end behind them.
+    text: std.bytes.Bytes = std.bytes.Bytes.new(), starts: Vec<u64> = []
+    /// The lines that are done with, and the last line that a pattern found.
+    at: u64 = 0, found: u64 = 0
+    prefix: std.bytes.Bytes, digits: u64 = 2, form: Option<CsplitForm> = .None
+    keep: bool = false, quiet: bool = false, no_empty: bool = false, drop: bool = false
+    /// How many pieces there are.
+    made: u64 = 0, fd: i32 = -1
+}
+
+/// A number the way `form` has it.
+priv fn csplit_number(f: CsplitForm, n: u64) -> std.bytes.Bytes {
+    let digits = std.bytes.Bytes.new()
+    let base: u64 = if f.kind == 'o' { 8 } else if f.kind == 'x' || f.kind == 'X' { 16 } else { 10 }
+    let back: Vec<u8> = []
+    let left = n
+    while left > 0 { let d = (left % base).to_u8(); back.push(if d < 10 { '0' + d } else if f.kind == 'X' { 'A' + d - 10 } else { 'a' + d - 10 }); left /= base }
+    let least = f.exact ?? 1
+    while back.len() < least { back.push('0') }
+    if f.sharp && f.kind == 'o' && (back.len() == 0 || back[back.len() - 1] != '0') { back.push('0') }
+    let lead = if f.sharp && base == 16 && n > 0 { if f.kind == 'x' { "0x" } else { "0X" } } else { "" }
+    let size = back.len() + lead.len()
+    let o = own(f.before)
+    let zeros = f.zero && !f.left && f.exact is .None
+    if !f.left && !zeros { for _k in size..(if f.wide > size { f.wide } else { size }) { o.push_byte(' ') } }
+    o.push_str(lead)
+    if zeros { for _k in size..(if f.wide > size { f.wide } else { size }) { o.push_byte('0') } }
+    let k = back.len()
+    while k > 0 { k -= 1; o.push_byte(back[k]) }
+    if f.left { for _k in size..(if f.wide > size { f.wide } else { size }) { o.push_byte(' ') } }
+    o.push_bytes(f.after)
+    o
+}
+
+/// Reads the format of the names. `None` after a complaint.
+priv fn csplit_form(mut c: Ctx, d: [u8]) -> Option<CsplitForm> needs { Sys, std.os.Libc } {
+    let f = CsplitForm { before: std.bytes.Bytes.new(), after: std.bytes.Bytes.new() }
+    let seen = false
+    let k: u64 = 0
+    while k < d.len() {
+        let b = d[k]
+        k += 1
+        if b != '%' || k < d.len() && d[k] == '%' {
+            if b == '%' { k += 1 }
+            if seen { f.after.push_byte(b) } else { f.before.push_byte(b) }
+            continue
+        }
+        if seen { c.complain("too many % conversion specifications in suffix", 0); return .None }
+        seen = true
+        let from = k - 1
+        while k < d.len() {
+            if d[k] == '-' { f.left = true } else if d[k] == '0' { f.zero = true } else if d[k] == '#' { f.sharp = true } else if d[k] != '\'' { break }
+            k += 1
+        }
+        while k < d.len() && d[k] >= '0' && d[k] <= '9' { if f.wide < 1 << 24 { f.wide = f.wide * 10 + (d[k] - '0').to_u64() }; k += 1 }
+        if k < d.len() && d[k] == '.' {
+            let n: u64 = 0
+            k += 1
+            while k < d.len() && d[k] >= '0' && d[k] <= '9' { if n < 1 << 24 { n = n * 10 + (d[k] - '0').to_u64() }; k += 1 }
+            f.exact = .Some(n)
+        }
+        if k == d.len() { c.complain("missing conversion specifier in suffix", 0); return .None }
+        f.kind = d[k]
+        k += 1
+        if std.bytes.find_byte("diuoxX", 0, 6, f.kind) == 6 {
+            let m = own(b"invalid conversion specifier in suffix: ")
+            if f.kind >= 32 && f.kind < 127 { m.push_byte(f.kind) } else { m.push_byte('\\'); for s in [64u8, 8, 1] { m.push_byte('0' + f.kind / s % 8) } }
+            c.complain(m, 0)
+            return .None
+        }
+        if f.sharp && (f.kind == 'd' || f.kind == 'i' || f.kind == 'u') || false {
+            let m = own(b"invalid flags in conversion specification: ")
+            m.push_bytes(d[from..k])
+            c.complain(m, 0)
+            return .None
+        }
+    }
+    if !seen { c.complain("missing % conversion specification in suffix", 0); return .None }
+    .Some(move f)
+}
+
+/// Reads one pattern. `None` after a complaint.
+priv fn csplit_cut(mut c: Ctx, w: [u8], utf8: bool) -> Option<CsplitCut> needs { Sys, std.os.Libc } {
+    let cut = CsplitCut { text: own(w) }
+    if w.len() > 0 && (w[0] == '/' || w[0] == '%') {
+        cut.skips = w[0] == '%'
+        let .Some(end) = std.bytes.rfind_byte(w, w[0]) else { return .None }
+        if end == 0 {
+            let m = own(w)
+            m.push_str(": closing delimiter '")
+            m.push_byte(w[0])
+            m.push_str("' missing")
+            c.complain(m, 0)
+            return .None
+        }
+        let g = try { Regex.read(w[1..end], utf8)? } catch { ReWrong { text } => {
+            let m = said(w)
+            m.push_str(": invalid regular expression: ")
+            m.push_str(if end == 2 && w[1] == '[' { "Invalid regular expression" } else { text })
+            c.complain(m, 0)
+            return .None
+        } }
+        cut.find = .Some(move g)
+        if end + 1 < w.len() {
+            let a = amount_of(w[end + 1..], "")
+            let last = w[w.len() - 1]
+            if !a.good || a.n > std.i64.MAX.to_u64() || last < '0' || last > '9' { c.complain(ending(said(w), ": integer expected after delimiter"), 0); return .None }
+            cut.plus = if a.minus { 0 - a.n.to_i64() } else { a.n.to_i64() }
+        }
+        return .Some(move cut)
+    }
+    let a = amount_of(w, "")
+    if !a.good || a.minus || a.far { c.complain(ending(said(w), ": invalid pattern"), 0); return .None }
+    cut.line = a.n
+    .Some(move cut)
+}
+
+/// Reads `{N}` or `{*}` for the pattern in front of it.
+priv fn csplit_times(mut c: Ctx, w: [u8], mut cut: CsplitCut) -> bool needs { Sys, std.os.Libc } {
+    if w[w.len() - 1] != '}' { c.complain(ending(said(w), ": '}' is required in repeat count"), 0); return false }
+    let inner = w[1..w.len() - 1]
+    if std.bytes.eq(inner, b"*") { cut.ever = true; return true }
+    let a = amount_of(inner, "")
+    if !a.good || a.minus || a.far {
+        let m = said(w[..w.len() - 1])
+        m.push_str("}: integer required between '{' and '}'")
+        c.complain(m, 0)
+        return false
+    }
+    cut.times = a.n
+    true
+}
+
+/// Ends early: without -k, no piece stays.
+priv fn csplit_stop(mut c: Ctx, mut s: Csplit) needs { Sys, std.os.Libc } {
+    if !s.keep { csplit_remove(s, s.made) }
+    c.status = 1
+    c.finish()
+    Sys.sys_exit(1)
+}
+
+priv fn csplit_remove(s: Csplit, count: u64) needs { Sys, std.os.Libc } {
+    let k = count
+    while k > 0 { k -= 1; let _ = try { let _ = Sys.sys_unlinkat(HERE, cpath(csplit_name(s, k)), 0)?; 0 } catch { std.os.Errno { code } => code } }
+}
+
+priv fn csplit_name(s: Csplit, n: u64) -> std.bytes.Bytes {
+    let b = own(s.prefix)
+    if s.form is .Some(f) { b.push_bytes(csplit_number(f, n)) } else { b.push_bytes(csplit_number(CsplitForm { before: std.bytes.Bytes.new(), after: std.bytes.Bytes.new(), zero: true, wide: s.digits }, n)) }
+    b
+}
+
+/// Makes the file for the next piece, if that isn't done yet.
+priv fn csplit_begin(mut c: Ctx, mut s: Csplit) needs { Sys, std.os.Libc } {
+    if s.fd >= 0 { return }
+    let name = csplit_name(s, s.made)
+    s.fd = files_open(HERE, name, O_WRONLY | O_CREAT | O_TRUNC, 0x1b6)
+    if s.fd < 0 { c.complain(quoted(name, false), -s.fd); csplit_stop(mut c, mut s) }
+    s.made += 1
+}
+
+/// Writes the lines up to `to` as a piece.
+priv fn csplit_piece(mut c: Ctx, mut s: Csplit, to: u64) needs { Sys, std.os.Libc } {
+    csplit_begin(mut c, mut s)
+    let from = s.at
+    let end = if to > s.at { to } else { s.at }
+    s.at = end
+    let data = own(s.text.view_range(s.starts[from], s.starts[end]))
+    let name = csplit_name(s, s.made - 1)
+    let fd = s.fd
+    s.fd = -1
+    let code: i32 = try { write_all(fd, data)?; 0 } catch { std.os.Errno { code } => code }
+    let shut = files_close(fd)
+    if code == 0 { code = shut }
+    if code != 0 { c.complain(quoted(name, false), code); csplit_stop(mut c, mut s) }
+    if data.len() == 0 && s.no_empty { s.made -= 1; let _ = try { let _ = Sys.sys_unlinkat(HERE, cpath(name), 0)?; 0 } catch { std.os.Errno { code } => code }; return }
+    let sig = Sys.sys_dd_signal()
+    if sig != 0 { if !s.keep { csplit_remove(s, s.made) }; let _ = Sys.sys_signal(sig, 0); let _ = Sys.sys_raise(sig) }
+    if !s.quiet { c.out.push_u64(data.len()); c.out.push_byte('\n'); c.room() }
+}
+
+/// A line that isn't there, or no line that matches. What is left becomes a last piece, except where it was to be left out.
+priv fn csplit_missed(mut c: Ctx, mut s: Csplit, cut: CsplitCut, round: u64, what: str, writes: bool) needs { Sys, std.os.Libc } {
+    if writes { csplit_begin(mut c, mut s) }
+    let m = said(cut.text)
+    m.push_str(what)
+    if round > 0 { m.push_str(" on repetition "); m.push_u64(round) }
+    c.complain(m, 0)
+    if writes { let all = s.starts.len() - 1; csplit_piece(mut c, mut s, all) }
+    csplit_stop(mut c, mut s)
+}
+
+/// Cuts at one place. False if everything is done.
+priv fn csplit_at(mut c: Ctx, mut s: Csplit, cut: CsplitCut, round: u64) -> bool needs { Sys, std.os.Libc } {
+    let count = s.starts.len() - 1
+    let .Some(g) = cut.find else {
+        let to = if cut.line > std.u64.MAX / (round + 1) { std.u64.MAX } else { cut.line * (round + 1) } - 1
+        // Behind the last line that was looked at there has to be another one.
+        if s.drop && s.found >= count { let here = s.at; csplit_piece(mut c, mut s, here); csplit_missed(mut c, mut s, cut, round, ": line number out of range", false) }
+        if to > count { csplit_missed(mut c, mut s, cut, round, ": line number out of range", true) }
+        csplit_piece(mut c, mut s, to)
+        if to > s.found { s.found = to }
+        if !s.drop && s.found >= count { csplit_missed(mut c, mut s, cut, round, ": line number out of range", false) }
+        if s.drop && s.at < count { s.at += 1 }
+        if s.at > s.found { s.found = s.at }
+        return true
+    }
+    let k = if s.found > s.at { s.found } else { s.at }
+    while k < count {
+        let end = s.starts[k + 1]
+        if end > s.starts[k] && s.text.byte(end - 1) == '\n' { end -= 1 }
+        if g.match_(s.text.view_range(s.starts[k], end), true).found { break }
+        k += 1
+    }
+    if k >= count {
+        if cut.ever { if !cut.skips { csplit_piece(mut c, mut s, count) }; return false }
+        csplit_missed(mut c, mut s, cut, round, ": match not found", !cut.skips)
+    }
+    let to = k.to_i64() + cut.plus
+    s.found = if cut.plus > 0 { to.to_u64() } else { k } + 1
+    if to < s.at.to_i64() || to > count.to_i64() {
+        if to > count.to_i64() { csplit_missed(mut c, mut s, cut, 0, ": line number out of range", !cut.skips) }
+        if !cut.skips { let here = s.at; csplit_piece(mut c, mut s, here) }
+        csplit_missed(mut c, mut s, cut, 0, ": line number out of range", false)
+    }
+    if cut.skips { s.at = to.to_u64() } else { csplit_piece(mut c, mut s, to.to_u64()) }
+    if s.drop && s.at < count { s.at += 1 }
+    true
+}
+
+pub fn csplit(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "digits", takes: .Value, id: 'n' }, Long { name: "quiet", takes: .Nothing, id: 's' }, Long { name: "silent", takes: .Nothing, id: 's' }, Long { name: "keep-files", takes: .Nothing, id: 'k' },
+        Long { name: "elide-empty-files", takes: .Nothing, id: 'z' }, Long { name: "prefix", takes: .Value, id: 'f' }, Long { name: "suffix-format", takes: .Value, id: 'b' }, Long { name: "suppress-matched", takes: .Nothing, id: 1 },
+    ]
+    let shorts: [u8] = b"f:b:kn:sqz"
+    let p = demand_part(c, 1, shorts, longs)
+    c.unseen = true
+    let s = Csplit { prefix: own(b"xx") }
+    let form: Option<std.bytes.Bytes> = .None
+    for h in p.hits {
+        let v = h.value.clone() ?? own(b"")
+        match h.id {
+            'f' => { s.prefix = move v }
+            'b' => { form = .Some(move v) }
+            'k' => { s.keep = true }
+            'n' => {
+                let a = amount_of(v, "")
+                if !a.good { return misread(mut c, "invalid number: ", v, 0) }
+                if a.minus && a.n > 0 || a.n > 0x7fff_ffff { return misread(mut c, "invalid number: ", v, 75) }
+                s.digits = a.n
+            }
+            1 => { s.drop = true }
+            'z' => { s.no_empty = true }
+            _ => { s.quiet = true }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, CSPLIT_HELP, 1) }
+    if p.rest.len() < 2 { return usage(mut c, if p.rest.len() == 0 { own(b"missing operand") } else { named_text("missing operand after ", p.rest[0]) }, 1) }
+    if form is .Some(f) { s.form = csplit_form(mut c, f); if s.form is .None { return true } }
+    let utf8 = utf8_locale() ?? false
+    let name = p.rest[0].clone()
+    let fd: i32 = 0
+    if !std.bytes.eq(name, b"-") { let .Open(f) = c.open(name, .ForReading) else { return true }; fd = f }
+    let cuts: Vec<CsplitCut> = []
+    let last: u64 = 0
+    let fresh = false
+    for w in p.rest[1..] {
+        if fresh && w.len() > 0 && w.byte(0) == '{' {
+            let k = cuts.len() - 1
+            if !csplit_times(mut c, w, mut cuts[k]) { return true }
+            fresh = false
+            continue
+        }
+        let .Some(cut) = csplit_cut(mut c, w, utf8) else { return true }
+        fresh = true
+        if cut.find is .None {
+            if cut.line == 0 { c.complain(ending(own(w), ": line number must be greater than zero"), 0); return true }
+            if cut.line < last { let m = own(b"line number "); m.push_bytes(said(w)); m.push_str(" is smaller than preceding line number, "); m.push_u64(last); c.complain(m, 0); return true }
+            if cut.line == last { let m = own(b"warning: line number "); m.push_bytes(said(w)); m.push_str(" is the same as preceding line number"); c.warn(m) }
+            last = cut.line
+        }
+        cuts.push(move cut)
+    }
+    let failed: i32 = try { while fill_more(mut s.text, fd, 1 << 20)? > 0 {}; 0 } catch { std.os.Errno { code } => code }
+    if failed != 0 { s.text.clear(); s.starts.push(0); if !cuts[0].skips { csplit_begin(mut c, mut s) }; c.complain("read error", failed); if !cuts[0].skips { csplit_piece(mut c, mut s, 0) }; csplit_stop(mut c, mut s) }
+    let at: u64 = 0
+    while at < s.text.len() { s.starts.push(at); at = std.bytes.find_byte(s.text, at, s.text.len(), '\n') + 1 }
+    s.starts.push(s.text.len())
+    // From here on there are pieces to remove when somebody ends it.
+    Sys.sys_signals_hear()
+    for cut in cuts {
+        let round: u64 = 0
+        while cut.ever || round <= cut.times {
+            if !csplit_at(mut c, mut s, cut, round) { return true }
+            round += 1
+        }
+    }
+    let all = s.starts.len() - 1
+    csplit_piece(mut c, mut s, all)
+    true
+}

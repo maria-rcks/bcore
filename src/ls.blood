@@ -671,14 +671,17 @@ priv fn ls_measured(o: Ls, name: [u8]) -> i64 {
 }
 
 /// How many cells of a terminal a text takes.
-priv fn ls_width(o: Ls, name: [u8]) -> u64 {
+priv fn ls_width(o: Ls, name: [u8]) -> u64 { text_width(name, o.utf8) }
+
+/// The same for any text.
+priv fn text_width(name: [u8], utf8: bool) -> u64 {
     let width: u64 = 0
     let at: u64 = 0
     while at < name.len() {
         let b = name[at]
         if b < 128 { at += 1; if b >= 32 && b != 127 { width += 1 }; continue }
-        let n = if o.utf8 { utf8_len(name, at) } else { 0 }
-        if n == 0 { at += 1; if o.utf8 { width += 1 }; continue }
+        let n = if utf8 { utf8_len(name, at) } else { 0 }
+        if n == 0 { at += 1; if utf8 { width += 1 }; continue }
         let cp = (b & (0x7f >> n.to_u8())).to_u32()
         for i in 1..n { cp = cp << 6 | (name[at + i] & 63).to_u32() }
         at += n

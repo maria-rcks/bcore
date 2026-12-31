@@ -179,6 +179,7 @@ pub shareable extern service Sys {
     @target(os: "linux") fn sys_advise(nr: i64, ...fd: i64, from: u64, size: u64, what: i64) -> i64 fails { std.os.Errno } = "syscall";
     @target(os: "linux") fn sys_termios(fd: i32, op: u64, ...@ptr mut t: [u32]) -> i32 fails { std.os.Errno } = "ioctl";
     /// Ours, in `signals.c`: which signal came since the last call, for `dd`.
+    @target(os: "linux") fn sys_signals_hear() = "signals_hear";
     @target(os: "linux") fn sys_dd_signals() = "dd_signals";
     @target(os: "linux") fn sys_dd_signal() -> i32 = "dd_signal";
     @target(os: "linux") fn sys_dd_end() = "dd_end";

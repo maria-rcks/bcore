@@ -11,7 +11,7 @@ change.py crash OURS ORIGINALS [DIR]           kills both at every file operatio
 """
 import collections, hashlib, multiprocessing as mp, os, pty, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 STRACE = shutil.which("strace") or "strace"
-TOOLS = ["mkdir", "rmdir", "touch", "tee", "ln", "chmod", "chown", "cp", "mv", "rm", "install", "truncate", "split"]
+TOOLS = ["mkdir", "rmdir", "touch", "tee", "ln", "chmod", "chown", "cp", "mv", "rm", "install", "truncate", "split", "csplit", "shred", "dd"]
 
 def setup(d, r):
     os.makedirs(d + "/dir/sub/deep"); os.makedirs(d + "/full/x"); os.mkdir(d + "/shut"); os.mkdir(d + "/other")
@@ -104,6 +104,12 @@ def gen(t, r):
         # With more pieces than bytes the original goes on past the last one, or for ever.
         how = r.choice([["-l", many()], ["-b", r.choice(["7", "1k", "1KB", "0", "x"])], ["-C", many()], ["-n", r.choice(["", "", "r/", "l/"]) + r.choice(["", "", "1/", "2/"]) + str(r.randrange(1, 6))], ["-n", r.choice(["r/", "", "1/"]) + r.choice(["12", "30", "0", "x", "", "1k", "010"])], ["-3"]])
         return how + mix("-d", "-x", "-a 3", "-a 1", "-e", "-u", "--verbose", "-t a", "-t \\0", "--additional-suffix=.t", "--numeric-suffixes=7", "--hex-suffixes=10", "--numeric-suffixes=99", "--filter=cat>$FILE.f", "--bogus") + [r.choice(["a", "b", "x", "empty", "-", "none", "dir", "ro"])] + r.choice([[], [], ["y"], ["other/"], ["gone/x"], ["y", "z"]])
+    if t == "csplit":
+        cut = lambda: r.choice([[str(r.randrange(1, 9))], [r.choice("//%") + r.choice(["a", "e", "^$", "x", "."]) + "@" + r.choice(["", "", "+1", "-1"])]])
+        cuts = [c.replace("@", c[0]) for _ in range(r.choice([1, 1, 2, 3])) for c in cut() + r.choice([[], [], ["{*}"], ["{2}"], ["{"]])]
+        return mix("-k", "-s", "-z", "--suppress-matched", "-n 3", "-f dir/", "-f y", "-f gone/x", "-b %d", "-b %03x", "-b %s", "--bogus") + [r.choice(["a", "b", "big", "x", "empty", "none", "dir", "-"])] + cuts
+    if t == "shred": return ["--random-source=/dev/zero"] + mix("-u", "-z", "-v", "-x", "-f", "-n1", "-n7", "-n x", "-s 10", "-s 1K", "--remove=wipe", "--remove=unlink", "--remove=x", "--bogus") + [x for x in some() if x != "pipe"]
+    if t == "dd": return ["status=" + r.choice(["none", "noxfer", "x"])] + mix("bs=3", "ibs=2", "obs=5", "count=2", "skip=1", "seek=2", "seek=3B", "conv=notrunc", "conv=excl", "conv=nocreat", "conv=sync", "conv=swab,ucase", "conv=sparse", "conv=fsync", "oflag=append", "iflag=fullblock", "bs=x", "bogus") + ["if=" + r.choice(["big", "empty", "dir"])] + ["of=" + x for x in some()[:1] if x != "pipe" and "big" not in x]
     return opt("-f", "-f", "-rf", "-rf", "-r", "-R", "-fr", "-d", "-v", "-i", "-rfv", "-rv", "-dv", "-I", "-rI", "-ri", "--interactive=never", "--one-file-system", "--dir", "--bogus") + some()
 
 def limited(command, seconds, inp, **how):

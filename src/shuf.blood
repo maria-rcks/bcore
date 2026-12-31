@@ -7,11 +7,11 @@ priv const SHUF_HELP: str = "Usage: shuf [OPTION]... [FILE]\n       shuf -e [OPT
 priv const SHUF_MOST: u64 = 8 << 20
 
 /// Where random numbers come from. What is left of one is used for the next: `value` is random below or at `top`.
-priv struct Dice { fd: i32, name: std.bytes.Bytes, buf: std.bytes.Bytes, at: u64 = 0, value: u64 = 0, top: u64 = 0 }
+pub struct Dice { fd: i32, name: std.bytes.Bytes, buf: std.bytes.Bytes, at: u64 = 0, value: u64 = 0, top: u64 = 0 }
 
-priv fn Dice.new(fd: i32, name: [u8]) -> Dice { Dice { fd, name: own(name), buf: std.bytes.Bytes.new() } }
+pub fn Dice.new(fd: i32, name: [u8]) -> Dice { Dice { fd, name: own(name), buf: std.bytes.Bytes.new() } }
 
-priv fn Dice.byte(mut d: Dice, mut c: Ctx) -> u64 needs { Sys, std.os.Libc } {
+pub fn Dice.byte(mut d: Dice, mut c: Ctx) -> u64 needs { Sys, std.os.Libc } {
     if d.at == d.buf.len() {
         d.at = 0
         if d.fd < 0 {
@@ -31,7 +31,7 @@ priv fn Dice.byte(mut d: Dice, mut c: Ctx) -> u64 needs { Sys, std.os.Libc } {
 }
 
 /// A random number from 0 to `most`, each as likely as the others.
-priv fn Dice.up_to(mut d: Dice, mut c: Ctx, most: u64) -> u64 needs { Sys, std.os.Libc } {
+pub fn Dice.up_to(mut d: Dice, mut c: Ctx, most: u64) -> u64 needs { Sys, std.os.Libc } {
     if most == std.u64.MAX {
         let v: u64 = 0
         for _k in 0..8 { v = v << 8 | d.byte(mut c) }

@@ -1,6 +1,6 @@
 # What bcore answers
 
-Every call of its 110 names: `arch` `b2sum` `base32` `base64` `basename` `basenc` `cat` `chcon` `chgrp` `chmod` `chown` `chroot` `cksum` `cmp` `comm` `cp` `cut` `date` `dd` `df` `dir` `dircolors` `dirname` `dnsdomainname` `domainname` `du` `echo` `env` `expand` `expr` `factor` `false` `fold` `groups` `head` `hostid` `hostname` `id` `install` `join` `link` `ln` `logname` `ls` `md5sum` `mkdir` `mkfifo` `mknod` `mktemp` `mv` `nice` `nisdomainname` `nl` `nohup` `nproc` `numfmt` `od` `paste` `pathchk` `pinky` `printenv` `printf` `pwd` `readlink` `realpath` `rev` `rm` `rmdir` `runcon` `seq` `sha1sum` `sha224sum` `sha256sum` `sha384sum` `sha512sum` `shasum` `shuf` `sleep` `sort` `split` `stat` `stdbuf` `stty` `sum` `sync` `tac` `tail` `tee` `test` `timeout` `touch` `tr` `true` `truncate` `tsort` `tty` `uname` `unexpand` `uniq` `unlink` `users` `vdir` `wc` `which` `who` `whoami` `xargs` `yes` `ypdomainname` and `[`. It never starts another program in their place, whatever is or isn't in `/usr/bin`. What a tool is there to start, such as the command of `xargs`, the program of `sort --compress-program`, `strip` for `install -s` or the filter of `split`, it does start.
+Every call of its 115 names: `arch` `b2sum` `base32` `base64` `basename` `basenc` `cat` `chcon` `chgrp` `chmod` `chown` `chroot` `cksum` `cmp` `comm` `cp` `csplit` `cut` `date` `dd` `df` `dir` `dircolors` `dirname` `dnsdomainname` `domainname` `du` `echo` `env` `expand` `expr` `factor` `false` `fmt` `fold` `groups` `head` `hostid` `hostname` `id` `install` `join` `link` `ln` `logname` `ls` `md5sum` `mkdir` `mkfifo` `mknod` `mktemp` `mv` `nice` `nisdomainname` `nl` `nohup` `nproc` `numfmt` `od` `paste` `pathchk` `pinky` `pr` `printenv` `printf` `ptx` `pwd` `readlink` `realpath` `rev` `rm` `rmdir` `runcon` `seq` `sha1sum` `sha224sum` `sha256sum` `sha384sum` `sha512sum` `shasum` `shred` `shuf` `sleep` `sort` `split` `stat` `stdbuf` `stty` `sum` `sync` `tac` `tail` `tee` `test` `timeout` `touch` `tr` `true` `truncate` `tsort` `tty` `uname` `unexpand` `uniq` `unlink` `users` `vdir` `wc` `which` `who` `whoami` `xargs` `yes` `ypdomainname` and `[`. It never starts another program in their place, whatever is or isn't in `/usr/bin`. What a tool is there to start, such as the command of `xargs`, the program of `sort --compress-program`, `strip` for `install -s` or the filter of `split`, it does start.
 
 **Texts.** Messages are in English, in the words of GNU 9.7, and `--help` is a short text of bcore's own. Texts are in the order of their bytes in every locale, as in `C` and `C.UTF-8`. Of the locale only its character set counts: whether its name ends in `UTF-8`.
 
@@ -29,6 +29,10 @@ Every call of its 110 names: `arch` `b2sum` `base32` `base64` `basename` `basenc
 A blank behind a number that `numfmt` may not scale makes GNU's read on past the end of the word. bcore stops there.
 
 `stdbuf` works through coreutils' `libstdbuf.so`, which the command loads when it starts. That takes a command that uses the C library as a shared library, and Debian's package `coreutils`, which has the file. A static program keeps its own buffering, and so do bcore's own tools. Where the library is missing, `stdbuf` says so and starts the command all the same.
+
+`ptx` prints equal words of several files in the order of the files. In GNU's it depends on where in memory the files are.
+
+`csplit` reads all of its input before it writes the first piece.
 
 `dircolors -p` prints the same entries as GNU's with other remarks.
 

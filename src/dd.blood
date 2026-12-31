@@ -164,14 +164,16 @@ pub fn dd(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     } else if s.iflag & 0xffff_ffff != 0 { if !dd_flags(mut c, 0, s.iflag, s.from) { return true } }
     let unit = if s.oflag & DD_SEEK != 0 { 1 } else { s.obs }
     let begin = seek_ * unit
+    // Less than a block of what is there isn't kept.
+    let blocks = begin / s.obs
     if output is .Some(name) {
-        let how = (s.oflag & 0xffff_ffff).to_i32() | (if s.conv & 0x8000 != 0 { 0 } else { O_CREAT }) | (if s.conv & 0x4000 != 0 { O_EXCL } else { 0 }) | (if seek_ > 0 || s.conv & 0x2000 != 0 { 0 } else { O_TRUNC })
+        let how = (s.oflag & 0xffff_ffff).to_i32() | (if s.conv & 0x8000 != 0 { 0 } else { O_CREAT }) | (if s.conv & 0x4000 != 0 { O_EXCL } else { 0 }) | (if blocks > 0 || s.conv & 0x2000 != 0 { 0 } else { O_TRUNC })
         // Where some of what is there stays, it may be needed to be read as well.
         let fd: i32 = -1
-        if seek_ > 0 { fd = try { Sys.sys_openat(HERE, cpath(name), O_RDWR | how, 0x1b6)? } catch { std.os.Errno { .. } => -1 } }
+        if blocks > 0 { fd = try { Sys.sys_openat(HERE, cpath(name), O_RDWR | how, 0x1b6)? } catch { std.os.Errno { .. } => -1 } }
         if fd < 0 { fd = try { Sys.sys_openat(HERE, cpath(name), O_WRONLY | how, 0x1b6)? } catch { std.os.Errno { code } => -code } }
         if fd < 0 { c.complain(named("failed to open ", name), -fd); return true }
-        if seek_ > 0 && s.conv & 0x2000 == 0 {
+        if blocks > 0 && s.conv & 0x2000 == 0 {
             let code: i32 = try { let _ = Sys.sys_ftruncate(fd, begin.to_i64())?; 0 } catch { std.os.Errno { code } => code }
             if code != 0 && file_info(fd) is .Some(i) && (i.regular() || i.mode & 0xf000 == 0x4000) {
                 let m = own(b"failed to truncate to ")

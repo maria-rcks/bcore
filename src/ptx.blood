@@ -1,0 +1,532 @@
+/// `ptx`: every word of a text in its context, in the order of the words.
+namespace bcore
+
+priv const PTX_HELP: str = "Usage: ptx [OPTION]... [INPUT]...\n       ptx -G [OPTION]... [INPUT [OUTPUT]]\nPrint an index: a line for each word of the INPUTs, or of standard input for none or -, with what stands around it.\n\n  -A, --auto-reference  file and line in front; -r, --references  or the first field of each line; -R, --right-side-refs  behind instead\n  -w, --width=N  letters in a line (72); -g, --gap-size=N  blanks between its parts (3)\n  -F, --flag-truncation=TEXT  what marks a cut (/); -M, --macro-name=NAME  instead of xx\n  -O, --format=roff; -T, --format=tex  as calls of a macro\n  -i, --ignore-file=FILE  leave out the words in FILE; -o, --only-file=FILE  print only those; -f, --ignore-case  small letters count as large\n  -W, --word-regexp=REGEX  what a word is; -b, --break-file=FILE  or the letters that are in none\n  -S, --sentence-regexp=REGEX  what ends a context; -G, --traditional  like System V; -t, --typeset-mode  nothing\n"
+
+/// A word: where it is and how long, where its context begins and ends, and its line or where its reference begins.
+@derive(Copy)
+priv struct PtxWord { file: u32, at: u64, size: u64, from: u64, to: u64, line: u64 = 0 }
+
+/// A piece of the text.
+@derive(Copy)
+priv struct PtxPart { from: u64 = 0, to: u64 = 0, cut: bool = false }
+
+priv fn PtxPart.size(x: PtxPart) -> i64 { x.to.to_i64() - x.from.to_i64() }
+priv fn PtxPart.mark(x: PtxPart, p: Ptx) -> i64 { if x.cut { p.flag.len().to_i64() } else { 0 } }
+
+priv struct Ptx {
+    words: Vec<PtxWord> = [], texts: Vec<std.bytes.Bytes> = [], names: Vec<std.bytes.Bytes> = []
+    /// The number of lines in all files up to the last word of each.
+    lines: Vec<u64> = [], count: u64 = 0
+    own_refs: bool = false, first_refs: bool = false, right: bool = false, fold: bool = false, old: bool = false, kind: u8 = 'd'
+    width: i64 = 72, gap: i64 = 3, flag: std.bytes.Bytes, macro_: std.bytes.Bytes
+    word: Option<Regex> = .None, stop: Option<Regex> = .None, stop_text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Which letters are in words, without a pattern for them.
+    letters: Vec<bool> = []
+    only: Option<Vec<std.bytes.Bytes>> = .None, never: Option<Vec<std.bytes.Bytes>> = .None
+    /// The longest word and the longest reference.
+    longest: u64 = 0, ref_wide: i64 = 0
+    half: i64 = 0, before_most: i64 = 0, after_most: i64 = 0
+}
+
+priv fn ptx_white(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
+
+/// The escapes in the texts of options.
+priv fn ptx_plain(d: [u8]) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < d.len() {
+        if d[k] != '\\' { o.push_byte(d[k]); k += 1; continue }
+        k += 1
+        if k == d.len() { break }
+        let b = d[k]
+        k += 1
+        match b {
+            'x' => {
+                let v: u64 = 0
+                let n: u64 = 0
+                while n < 3 && k < d.len() && say_hex(d[k]) < 16 { v = v * 16 + say_hex(d[k]).to_u64(); n += 1; k += 1 }
+                if n == 0 { o.push_str("\\x") } else { o.push_byte((v & 255).to_u8()) }
+            }
+            '0' => {
+                let v: u64 = 0
+                let n: u64 = 0
+                while n < 3 && k < d.len() && d[k] >= '0' && d[k] <= '7' { v = v * 8 + (d[k] - '0').to_u64(); n += 1; k += 1 }
+                o.push_byte((v & 255).to_u8())
+            }
+            'a' => { o.push_byte(7) }
+            'b' => { o.push_byte(8) }
+            'c' => { return o }
+            'f' => { o.push_byte(12) }
+            'n' => { o.push_byte(10) }
+            'r' => { o.push_byte(13) }
+            't' => { o.push_byte(9) }
+            'v' => { o.push_byte(11) }
+            _ => { o.push_byte('\\'); o.push_byte(b) }
+        }
+    }
+    // A text ends where its first NUL is.
+    let end = std.bytes.find_byte(o, 0, o.len(), 0)
+    o.truncate(end)
+    o
+}
+
+priv fn ptx_upper(d: [u8]) -> std.bytes.Bytes { let o = std.bytes.Bytes.with_capacity(d.len()); for b in d { o.push_byte(join_capital(b)) }; o }
+
+/// A pattern with large letters, but for those that mean something behind a \ or as the name of a class.
+priv fn ptx_upper_pattern(d: [u8]) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < d.len() {
+        if d[k] == '\\' && k + 1 < d.len() { o.push_bytes(d[k..k + 2]); k += 2; continue }
+        if d[k] == '[' && k + 1 < d.len() && d[k + 1] == ':' {
+            let end = k + 2
+            while end + 1 < d.len() && !(d[end] == ':' && d[end + 1] == ']') { end += 1 }
+            if end + 1 < d.len() { let name = d[k..end + 2]; o.push_bytes(if std.bytes.eq(name, b"[:lower:]") { own(b"[:upper:]") } else { own(name) }); k = end + 2; continue }
+        }
+        o.push_byte(join_capital(d[k]))
+        k += 1
+    }
+    o
+}
+
+priv fn ptx_regex(mut c: Ctx, p: Ptx, text: [u8]) -> Option<Regex> needs { Sys, std.os.Libc } {
+    let from = own(text)
+    if p.fold { from = ptx_upper_pattern(text) }
+    try { .Some(Regex.read_as(from, utf8_locale() ?? false, true)?) } catch { ReWrong { text: why } => {
+        let m = own(why)
+        m.push_str(" (for regexp ")
+        m.push_bytes(said(text))
+        m.push_byte(')')
+        c.complain(m, 0)
+        .None
+    } }
+}
+
+/// Prepares a text for a pattern, if there is one.
+priv fn ptx_scan(g: Option<Regex>, d: [u8]) -> Vec<ReScan> {
+    let all: Vec<ReScan> = []
+    if g is .Some(x) { let s = ReScan.new(x, d); s.tidy = true; all.push(move s) }
+    all
+}
+
+/// The first match in `d` from `from` on: where it begins and ends.
+priv fn ptx_find(g: Regex, mut s: ReScan, d: [u8], from: u64, to: u64) -> Option<(u64, u64)> {
+    let at = from
+    while at <= to {
+        if g.steps[0].what == 'c' { while at < to && s.t[at].to_u64() != g.steps[0].a { at += 1 }; if at == to { return .None } }
+        if at < to && s.t[at] >= RE_INSIDE { at += 1; continue }
+        let m = re_try(g, mut s, at, to, false)
+        if m.found { return .Some((at, m.end)) }
+        at += 1
+    }
+    .None
+}
+
+/// Goes past a word, or past one letter where none begins.
+priv fn ptx_step(p: Ptx, mut scan: Vec<ReScan>, d: [u8], at: u64, to: u64) -> u64 {
+    if at >= to { return at + 1 }
+    if p.word is .Some(g) {
+        let m = re_try(g, mut scan[0], at, to, false)
+        return if m.found && m.end > at { m.end } else { at + 1 }
+    }
+    if !p.letters[d[at].to_u64()] { return at + 1 }
+    let k = at
+    while k < to && p.letters[d[k].to_u64()] { k += 1 }
+    k
+}
+
+/// Steps from `from` on come by the answer, which is close to `to`. After a long word that saves most of them.
+priv fn ptx_near(p: Ptx, d: [u8], from: u64, to: i64) -> u64 {
+    if p.word.is_some() || to <= from.to_i64() || to.to_u64() >= d.len() { return from }
+    let k = to.to_u64()
+    while k > from && p.letters[d[k].to_u64()] && p.letters[d[k - 1].to_u64()] { k -= 1 }
+    k
+}
+
+/// A list of words from a file, one in each line, in order.
+priv fn ptx_list(mut c: Ctx, p: Ptx, name: [u8]) -> Option<Vec<std.bytes.Bytes>> needs { Sys, std.os.Libc } {
+    let .Some(d) = ptx_read(mut c, name) else { return .None }
+    let all: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if end > at { all.push(if p.fold { ptx_upper(d.view_range(at, end)) } else { own(d.view_range(at, end)) }) }
+        at = end + 1
+    }
+    all.sort_by { (a: std.bytes.Bytes, b: std.bytes.Bytes) -> Ordering => std.bytes.cmp(a, b) }
+    .Some(move all)
+}
+
+priv fn ptx_in(all: Vec<std.bytes.Bytes>, w: [u8]) -> bool {
+    let lo: u64 = 0
+    let hi = all.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.cmp(all[mid], w) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo < all.len() && std.bytes.eq(all[lo], w)
+}
+
+priv fn ptx_read(mut c: Ctx, name: [u8]) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let fd: i32 = 0
+    if name.len() > 0 && !std.bytes.eq(name, b"-") { fd = files_open(HERE, name, O_RDONLY, 0) }
+    let d = std.bytes.Bytes.new()
+    let code: i32 = if fd < 0 { -fd } else { 0 }
+    if code == 0 { code = try { while fill_more(mut d, fd, 1 << 20)? > 0 {}; 0 } catch { std.os.Errno { code: e } => e } }
+    if fd > 0 { let _ = Sys.sys_close(fd) }
+    if code != 0 { c.complain(quoted(if name.len() == 0 { "-" } else { name }, false), code); return .None }
+    .Some(move d)
+}
+
+/// Finds the words of a file. False after a complaint.
+priv fn ptx_words(mut c: Ctx, mut p: Ptx, file: u64) -> bool needs { Sys, std.os.Libc } {
+    let d = std.mem.take(mut p.texts[file])
+    let seen = if p.fold { ptx_upper(d) } else { own(d) }
+    let stops = ptx_scan(p.stop, seen)
+    let scan = ptx_scan(p.word, seen)
+    let end = d.len()
+    // Lines are counted on the way, and with -r the first field of each is no part of the text.
+    let line_from: u64 = 0
+    let look: u64 = 0
+    let field: u64 = 0
+    if p.first_refs { while look < end && !ptx_white(d.byte(look)) { look += 1 }; field = look; while look < end && ptx_white(d.byte(look)) { look += 1 } }
+    let at: u64 = 0
+    let next: u64 = 0
+    while at < end {
+        let from = at
+        next = end
+        if p.stop is .Some(g) {
+            if ptx_find(g, mut stops[0], seen, at, end) is .Some(m) {
+                // One right at the start of a context is an error too, such as an empty line with -r.
+                if m.0 == at { let e = own(b"error: regular expression has a match of length zero: "); e.push_bytes(said(p.stop_text)); c.complain(e, 0); return false }
+                next = m.1
+            }
+        }
+        let to = next
+        while to > from && ptx_white(d.byte(to - 1)) { to -= 1 }
+        loop {
+            let a = at
+            let b = at
+            if p.word is .Some(g) {
+                let .Some(m) = ptx_find(g, mut scan[0], seen, at, to) else { break }
+                a = m.0
+                b = m.1
+            } else {
+                while a < to && !p.letters[d.byte(a).to_u64()] { a += 1 }
+                if a >= to { break }
+                b = a
+                while b < to && p.letters[d.byte(b).to_u64()] { b += 1 }
+            }
+            at = a
+            if a == b { at += 1; if at > to { break }; continue() }
+            at = b
+            if b - a > p.longest { p.longest = b - a }
+            if p.first_refs {
+                while look < a {
+                    if d.byte(look) != '\n' { look += 1; continue }
+                    p.count += 1
+                    look += 1
+                    line_from = look
+                    while look < end && !ptx_white(d.byte(look)) { look += 1 }
+                    field = look - line_from
+                }
+                // The word is in a reference.
+                if look > a { continue() }
+            }
+            let w = if p.fold { ptx_upper(d.view_range(a, b)) } else { own(d.view_range(a, b)) }
+            if p.never is .Some(all) && ptx_in(all, w) { continue() }
+            if p.only is .Some(all) && !ptx_in(all, w) { continue() }
+            let one = PtxWord { file: file.to_u32(), at: a, size: b - a, from, to }
+            if p.own_refs {
+                while look < a {
+                    if d.byte(look) != '\n' { look += 1; continue }
+                    p.count += 1
+                    look += 1
+                    line_from = look
+                    while look < end && !ptx_white(d.byte(look)) { look += 1 }
+                }
+                one.line = p.count
+            } else if p.first_refs {
+                one.line = line_from
+                if field.to_i64() > p.ref_wide { p.ref_wide = field.to_i64() }
+            }
+            if p.first_refs && line_from == from {
+                while from < to && !ptx_white(d.byte(from)) { from += 1 }
+                while from < to && ptx_white(d.byte(from)) { from += 1 }
+                one.from = from
+            }
+            p.words.push(one)
+            continue()
+        }
+        at = next
+    }
+    // Lines behind the last word don't count, but the next file begins a new one.
+    p.count += 1
+    p.lines.push(p.count)
+    p.texts[file] = move d
+    true
+}
+
+/// How wide everything may be.
+priv fn ptx_plan(mut p: Ptx) {
+    if p.own_refs {
+        p.ref_wide = 0
+        for k in 0..p.names.len() {
+            let n = p.lines[k] + 1
+            if k > 0 { n -= p.lines[k - 1] }
+            let b = std.bytes.Bytes.new()
+            b.push_u64(n)
+            let size = (b.len() + p.names[k].len()).to_i64()
+            if size > p.ref_wide { p.ref_wide = size }
+        }
+        p.ref_wide += 1
+    }
+    if (p.own_refs || p.first_refs) && !p.right { p.width -= p.ref_wide + p.gap }
+    if p.width < 0 { p.width = 0 }
+    p.half = p.width / 2
+    let flags = 2 * p.flag.len().to_i64()
+    p.before_most = p.half - p.gap
+    p.after_most = p.half
+    if p.old { p.after_most -= flags + 1 } else {
+        p.before_most -= flags
+        if p.before_most < 0 { p.before_most = 0 }
+        p.after_most -= flags
+    }
+}
+
+priv fn ptx_blanks(mut c: Ctx, n: i64) { for _k in 0..n { c.out.push_byte(' ') } }
+
+/// Writes a piece of the text the way the format needs it.
+priv fn ptx_put(mut c: Ctx, p: Ptx, d: [u8], x: PtxPart) {
+    if x.from >= x.to { return }
+    for b in d[x.from..x.to] {
+        if ptx_white(b) { c.out.push_byte(' '); continue }
+        if p.kind == 'O' && b == '"' { c.out.push_str("\"\""); continue }
+        if p.kind == 'T' {
+            if b == '$' || b == '%' || b == '&' || b == '#' || b == '_' { c.out.push_byte('\\') }
+            else if b == '{' || b == '}' { c.out.push_str("$$\\"); c.out.push_byte(b); c.out.push_byte('$'); continue }
+            else if b == '\\' { c.out.push_str("\\backslash{}"); continue }
+        }
+        c.out.push_byte(b)
+    }
+}
+
+/// Prints the line for a word.
+priv fn ptx_line(mut c: Ctx, p: Ptx, w: PtxWord, d: [u8], mut scan: Vec<ReScan>) needs { Sys, std.os.Libc } {
+    let marks = p.flag.len() > 0
+    let after = PtxPart { from: w.at, to: w.at + w.size }
+    let most = after.from.to_i64() + p.after_most
+    let at = after.to
+    while at < w.to && at.to_i64() <= most { after.to = at; at = ptx_step(p, mut scan, d, at, w.to) }
+    if at.to_i64() <= most { after.to = at }
+    after.cut = marks && after.to < w.to
+    while after.to > after.from && ptx_white(d[after.to - 1]) { after.to -= 1 }
+    // Far from the start of the context it begins somewhere in front of the word, perhaps inside of another.
+    let left = w.from
+    let far = p.half.to_u64() + p.longest
+    if w.at - w.from > far { left = ptx_step(p, mut scan, d, w.at - far, w.at) }
+    let before = PtxPart { from: left, to: w.at }
+    while before.to > before.from && ptx_white(d[before.to - 1]) { before.to -= 1 }
+    before.from = ptx_near(p, d, before.from, before.to.to_i64() - p.before_most)
+    while before.from.to_i64() + p.before_most < before.to.to_i64() { before.from = ptx_step(p, mut scan, d, before.from, before.to) }
+    if marks {
+        let k = if before.from > d.len() { d.len() } else { before.from }
+        while k > 0 && ptx_white(d[k - 1]) { k -= 1 }
+        before.cut = k > w.from
+    }
+    while before.from < d.len() && ptx_white(d[before.from]) { before.from += 1 }
+    // What has no room on its side goes to the free place on the other.
+    let tail = PtxPart {}
+    let room = p.before_most - before.size() - p.gap
+    if room > 0 {
+        tail.from = after.to
+        while tail.from < d.len() && ptx_white(d[tail.from]) { tail.from += 1 }
+        tail.to = tail.from
+        let k = tail.to
+        let last = tail.from + room.to_u64()
+        while k < w.to && k < last { tail.to = k; k = ptx_step(p, mut scan, d, k, w.to) }
+        if k < last { tail.to = k }
+        if tail.to > tail.from { after.cut = false; tail.cut = marks && tail.to < w.to }
+        while tail.to > tail.from && ptx_white(d[tail.to - 1]) { tail.to -= 1 }
+    }
+    let head = PtxPart {}
+    room = p.after_most - after.size() - p.gap
+    if room > 0 {
+        head.to = before.from
+        while head.to > 0 && ptx_white(d[head.to - 1]) { head.to -= 1 }
+        head.from = ptx_near(p, d, left, head.to.to_i64() - room)
+        while head.from + room.to_u64() < head.to { head.from = ptx_step(p, mut scan, d, head.from, head.to) }
+        if head.to > head.from { before.cut = false; head.cut = marks && head.from > w.from }
+        while head.from < head.to && ptx_white(d[head.from]) { head.from += 1 }
+    }
+    let ref_ = std.bytes.Bytes.new()
+    if p.own_refs {
+        ref_.push_bytes(p.names[w.file.to_u64()])
+        ref_.push_byte(':')
+        ref_.push_u64(w.line + 1 - (if w.file > 0 { p.lines[w.file.to_u64() - 1] } else { 0 }))
+    } else if p.first_refs {
+        let k = w.line
+        while k < d.len() && !ptx_white(d[k]) { ref_.push_byte(d[k]); k += 1 }
+    }
+    let refs = p.own_refs || p.first_refs
+    if p.kind == 'O' {
+        c.out.push_byte('.')
+        c.out.push_bytes(p.macro_)
+        c.out.push_str(" \"")
+        ptx_put(mut c, p, d, tail)
+        if tail.cut { c.out.push_bytes(p.flag) }
+        c.out.push_str("\" \"")
+        if before.cut { c.out.push_bytes(p.flag) }
+        ptx_put(mut c, p, d, before)
+        c.out.push_str("\" \"")
+        ptx_put(mut c, p, d, after)
+        if after.cut { c.out.push_bytes(p.flag) }
+        c.out.push_str("\" \"")
+        if head.cut { c.out.push_bytes(p.flag) }
+        ptx_put(mut c, p, d, head)
+        c.out.push_byte('"')
+        if refs { c.out.push_str(" \""); ptx_put(mut c, p, ref_, PtxPart { to: ref_.len() }); c.out.push_byte('"') }
+        c.out.push_byte('\n')
+        return
+    }
+    if p.kind == 'T' {
+        c.out.push_byte('\\')
+        c.out.push_bytes(p.macro_)
+        c.out.push_str(" {")
+        ptx_put(mut c, p, d, tail)
+        c.out.push_str("}{")
+        ptx_put(mut c, p, d, before)
+        c.out.push_str("}{")
+        let k = ptx_step(p, mut scan, d, after.from, after.to)
+        ptx_put(mut c, p, d, PtxPart { from: after.from, to: k })
+        c.out.push_str("}{")
+        ptx_put(mut c, p, d, PtxPart { from: k, to: after.to })
+        c.out.push_str("}{")
+        ptx_put(mut c, p, d, head)
+        c.out.push_byte('}')
+        if refs { c.out.push_byte('{'); ptx_put(mut c, p, ref_, PtxPart { to: ref_.len() }); c.out.push_byte('}') }
+        c.out.push_byte('\n')
+        return
+    }
+    if !p.right {
+        ptx_put(mut c, p, ref_, PtxPart { to: ref_.len() })
+        if p.own_refs { c.out.push_byte(':') }
+        ptx_blanks(mut c, p.ref_wide + p.gap - ref_.len().to_i64() - (if p.own_refs { 1 } else { 0 }))
+    }
+    if tail.from < tail.to {
+        ptx_put(mut c, p, d, tail)
+        if tail.cut { c.out.push_bytes(p.flag) }
+        ptx_blanks(mut c, p.half - p.gap - before.size() - before.mark(p) - tail.size() - tail.mark(p))
+    } else { ptx_blanks(mut c, p.half - p.gap - before.size() - before.mark(p)) }
+    if before.cut { c.out.push_bytes(p.flag) }
+    ptx_put(mut c, p, d, before)
+    ptx_blanks(mut c, p.gap)
+    ptx_put(mut c, p, d, after)
+    if after.cut { c.out.push_bytes(p.flag) }
+    if head.from < head.to {
+        ptx_blanks(mut c, p.half - after.size() - after.mark(p) - head.size() - head.mark(p))
+        if head.cut { c.out.push_bytes(p.flag) }
+        ptx_put(mut c, p, d, head)
+    } else if refs && p.right { ptx_blanks(mut c, p.half - after.size() - after.mark(p)) }
+    if refs && p.right { ptx_blanks(mut c, p.gap); ptx_put(mut c, p, ref_, PtxPart { to: ref_.len() }) }
+    c.out.push_byte('\n')
+}
+
+pub fn ptx(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "auto-reference", takes: .Nothing, id: 'A' }, Long { name: "break-file", takes: .Value, id: 'b' }, Long { name: "flag-truncation", takes: .Value, id: 'F' }, Long { name: "ignore-case", takes: .Nothing, id: 'f' },
+        Long { name: "gap-size", takes: .Value, id: 'g' }, Long { name: "ignore-file", takes: .Value, id: 'i' }, Long { name: "macro-name", takes: .Value, id: 'M' }, Long { name: "only-file", takes: .Value, id: 'o' },
+        Long { name: "references", takes: .Nothing, id: 'r' }, Long { name: "right-side-refs", takes: .Nothing, id: 'R' }, Long { name: "format", takes: .Value, id: 1 }, Long { name: "sentence-regexp", takes: .Value, id: 'S' },
+        Long { name: "traditional", takes: .Nothing, id: 'G' }, Long { name: "typeset-mode", takes: .Nothing, id: 't' }, Long { name: "width", takes: .Value, id: 'w' }, Long { name: "word-regexp", takes: .Value, id: 'W' },
+    ]
+    let shorts: [u8] = b"AF:GM:ORS:TW:b:i:fg:o:trw:"
+    let q = demand_part(c, 1, shorts, longs)
+    let p = Ptx { flag: own(b"/"), macro_: own(b"xx") }
+    let word: Option<std.bytes.Bytes> = .None
+    let stop: Option<std.bytes.Bytes> = .None
+    let breaks: Option<std.bytes.Bytes> = .None
+    let only: Option<std.bytes.Bytes> = .None
+    let never: Option<std.bytes.Bytes> = .None
+    for h in q.hits {
+        let v = h.value.clone() ?? own(b"")
+        match h.id {
+            'A' => { p.own_refs = true }
+            'b' => { breaks = .Some(move v) }
+            'F' => { p.flag = ptx_plain(v) }
+            'f' => { p.fold = true }
+            'G' => { p.old = true }
+            'g' | 'w' => {
+                let a = amount_of(v, "")
+                if !a.good || a.minus || a.n == 0 || a.n > 1 << 62 { return misread(mut c, if h.id == 'g' { "invalid gap width: " } else { "invalid line width: " }, v, 0) }
+                if h.id == 'g' { p.gap = a.n.to_i64() } else { p.width = a.n.to_i64() }
+            }
+            'i' => { never = .Some(move v) }
+            'M' => { p.macro_ = move v }
+            'O' | 'T' => { p.kind = h.id }
+            'o' => { only = .Some(move v) }
+            'R' => { p.right = true }
+            'r' => { p.first_refs = true }
+            'S' => { stop = .Some(ptx_plain(v)) }
+            'W' => { word = .Some(ptx_plain(v)) }
+            1 => { let .Some(k) = choice(mut c, v, ["roff", "tex"], "--format", 1) else { return true }; p.kind = if k == 0 { 'O' } else { 'T' } }
+            _ => {}
+        }
+        continue()
+    }
+    if q.broken { return refuse(mut c, 1, shorts, longs, PTX_HELP, 1) }
+    let output: Option<std.bytes.Bytes> = .None
+    let names: Vec<std.bytes.Bytes> = []
+    if p.old {
+        if q.rest.len() > 2 { return extra(mut c, q.rest[2], 1) }
+        if q.rest.len() == 2 { output = .Some(q.rest[1].clone()) }
+        if q.rest.len() > 0 { names.push(q.rest[0].clone()) }
+        if p.kind == 'd' { p.kind = 'O' }
+    } else { for w in q.rest { names.push(w.clone()) } }
+    if names.len() == 0 { names.push(own(b"")) }
+    if output is .Some(o) {
+        let fd = files_open(HERE, o, O_WRONLY | O_CREAT | O_TRUNC, 0x1b6)
+        if fd < 0 { c.complain(quoted(o, false), -fd); return true }
+        let _ = try { Sys.sys_dup2(fd, 1)? } catch { std.os.Errno { code } => code }
+        if fd != 1 { let _ = Sys.sys_close(fd) }
+        c.shut = c.shut & ~2
+    }
+    if stop is .Some(s) && s.len() > 0 { p.stop_text = s.clone() }
+    else if stop is .None { p.stop_text = if p.old || p.first_refs { own(b"\n") } else { own(b"[.?!][]\"')}]*\\($\\|\t\\|  \\)[ \t\n]*") } }
+    if p.stop_text.len() > 0 { p.stop = ptx_regex(mut c, p, p.stop_text); if p.stop is .None { return true } }
+    if word is .Some(w) && w.len() > 0 { p.word = ptx_regex(mut c, p, w); if p.word is .None { return true } }
+    else if breaks is .None {
+        // Letters make a word, or for System V all but blanks.
+        for k in 0..256 { let b = k.to_u8(); p.letters.push(if p.old { b != ' ' && b != '\t' && b != '\n' } else { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }) }
+    }
+    if breaks is .Some(b) {
+        let .Some(d) = ptx_read(mut c, b) else { return true }
+        p.letters = Vec.filled(256, true)
+        for x in d.view_of() { p.letters[x.to_u64()] = false }
+        if p.old { p.letters[32] = false; p.letters[9] = false; p.letters[10] = false }
+    }
+    if never is .Some(f) { let .Some(all) = ptx_list(mut c, p, f) else { return true }; if all.len() > 0 { p.never = .Some(move all) } }
+    if only is .Some(f) { let .Some(all) = ptx_list(mut c, p, f) else { return true }; if all.len() > 0 { p.only = .Some(move all) } }
+    for k in 0..names.len() {
+        let .Some(d) = ptx_read(mut c, names[k]) else { return true }
+        p.texts.push(move d)
+        p.names.push(if std.bytes.eq(names[k], b"-") { own(b"") } else { names[k].clone() })
+        if !ptx_words(mut c, mut p, k) { return true }
+    }
+    ptx_plan(mut p)
+    // By the word, and where that is the same by the place.
+    let keys: Vec<std.bytes.Bytes> = []
+    for w in p.words { let d = p.texts[w.file.to_u64()].view_range(w.at, w.at + w.size); keys.push(if p.fold { ptx_upper(d) } else { own(d) }) }
+    let order: Vec<u64> = []
+    for k in 0..keys.len() { order.push(k) }
+    order.sort_by { (a: u64, b: u64) -> Ordering => { let x = std.bytes.cmp(keys[a], keys[b]); if x == .Equal { a.cmp(b) } else { x } } }
+    let scans: Vec<Vec<ReScan>> = []
+    for d in p.texts { scans.push(ptx_scan(p.word, if p.fold { ptx_upper(d) } else { own(d) })) }
+    for k in order {
+        let w = p.words[k]
+        let f = w.file.to_u64()
+        ptx_line(mut c, p, w, p.texts[f], mut scans[f])
+        c.room()
+    }
+    true
+}

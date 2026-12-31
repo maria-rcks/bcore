@@ -14,3 +14,10 @@ void dd_signals(void) {
 }
 int dd_signal(void) { const int sig = dd_came; dd_came = 0; return sig; }
 void dd_end(void) { struct dd_action act = { 0, 0, 0, 0 }; syscall(13, 2, &act, 0L, 8L); }
+/* The signals that end a program, for one that has files to remove before. */
+void signals_hear(void) {
+    static const unsigned char all[4] = { 1, 2, 3, 15 };
+    struct dd_action act = { dd_note, 0x04000000, dd_return, 0 }, had;
+    dd_came = 0;
+    for (int k = 0; k < 4; k++) if (!syscall(13, (long)all[k], 0L, &had, 8L) && had.call != (void (*)(int))1) syscall(13, (long)all[k], &act, 0L, 8L);
+}

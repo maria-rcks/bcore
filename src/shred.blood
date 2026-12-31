@@ -1,0 +1,365 @@
+/// `shred`: writes over a file so that what was in it is hard to get back, and can remove it then.
+namespace bcore
+
+priv const SHRED_HELP: str = "Usage: shred [OPTION]... FILE...\nWrite over each FILE several times, or over standard output for -.\n\n  -n, --iterations=N  N times (3); -z, --zero  and once more with zeros\n  -s, --size=N  only N bytes (K, M, G and so on); -x, --exact  don't round the size up to whole blocks\n  -u, --remove[=HOW]  remove the file afterwards. HOW is unlink; wipe, to give it other names first; or wipesync, to wait for the disk after each (the default)\n  -f, --force  make it writable if it isn't; -v, --verbose  tell what is done\n      --random-source=FILE  take what is random from FILE\n\nThis only helps where a disk writes new data in the place of the old. Many file systems and most flash memory don't, and copies elsewhere stay.\n"
+
+/// The patterns in groups: three bytes that repeat. From 0x1000000 on, the first bit of every 512 bytes is the other way round.
+priv const SHRED_PATTERNS: [u32; 44] = [
+    0x000000, 0xffffff, 0x555555, 0xaaaaaa, 0x249249, 0x492492, 0x6db6db, 0x924924, 0xb6db6d, 0xdb6db6,
+    0x111111, 0x222222, 0x333333, 0x444444, 0x666666, 0x777777, 0x888888, 0x999999, 0xbbbbbb, 0xcccccc, 0xdddddd, 0xeeeeee,
+    0x1000000, 0x1249249, 0x1492492, 0x16db6db, 0x1924924, 0x1b6db6d, 0x1db6db6, 0x1ffffff,
+    0x1111111, 0x1222222, 0x1333333, 0x1444444, 0x1555555, 0x1666666, 0x1777777, 0x1888888, 0x1999999, 0x1aaaaaa, 0x1bbbbbb, 0x1cccccc, 0x1dddddd, 0x1eeeeee,
+]
+/// How many patterns are taken together, and below 0 how many passes with random bytes stand between them.
+priv const SHRED_GROUPS: [i64; 10] = [-2, 2, 2, -1, 6, 12, -1, 8, 14, -1]
+priv const SHRED_RANDOM: u32 = 0xffff_ffff
+priv const SHRED_LETTERS: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_."
+
+priv struct Shred { passes: u64 = 3, zero: bool = false, size: Option<u64> = .None, exact: bool = false, remove: u64 = 0, force: bool = false, loud: bool = false }
+
+/// What each pass writes. Random ones come first and last and lie evenly between the others, whose order is random.
+priv fn shred_plan(mut c: Ctx, mut dice: Dice, count: u64) -> Vec<u32> needs { Sys, std.os.Libc } {
+    let all: Vec<u32> = []
+    if count == 0 { return all }
+    let random: u64 = 0
+    let left = count
+    let group: u64 = 0
+    let from: u64 = 0
+    while left > 0 {
+        let k = SHRED_GROUPS[group]
+        group += 1
+        if group == 10 { group = 0 }
+        if k < 0 {
+            let n = (0 - k).to_u64()
+            if n > left { n = left }
+            random += n
+            left -= n
+            continue
+        }
+        let size = k.to_u64()
+        if size <= left { for i in 0..size { all.push(SHRED_PATTERNS[from + i]) }; left -= size }
+        else if left < 2 || 3 * left < size { random += left; left = 0 }
+        else {
+            // Some of the group, each as likely as the others.
+            let i: u64 = 0
+            while left > 0 {
+                if left == size - i || dice.up_to(mut c, size - i - 1) < left { all.push(SHRED_PATTERNS[from + i]); left -= 1 }
+                i += 1
+            }
+        }
+        from += size
+        if from == 44 { from = 0 }
+    }
+    let top = all.len()
+    while all.len() < count { all.push(SHRED_RANDOM) }
+    let due = random - 1
+    for i in 0..count {
+        if due < random {
+            due += count - 1
+            if top < count { all[top] = all[i] }
+            top += 1
+            all[i] = SHRED_RANDOM
+        } else {
+            let k = i + dice.up_to(mut c, top - i - 1)
+            let one = all[i]
+            all[i] = all[k]
+            all[k] = one
+        }
+        due -= random - 1
+    }
+    all
+}
+
+priv fn shred_name(pattern: u32) -> str {
+    if pattern == SHRED_RANDOM { return "random" }
+    let v = if pattern >= 0x1000000 { (pattern & 0xffffff) ^ 0x800000 } else { pattern }
+    let b = std.bytes.Bytes.new()
+    b.push_hex(v.to_u64(), 6, .Lower)
+    std.bytes.to_str(b) ?? ""
+}
+
+priv fn shred_paint(mut d: [u8], pattern: u32) {
+    let three = [(pattern >> 16 & 255).to_u8(), (pattern >> 8 & 255).to_u8(), (pattern & 255).to_u8()]
+    for k in 0..d.len() { d[k] = three[k % 3] }
+    if pattern >= 0x1000000 { let k: u64 = 0; while k < d.len() { d[k] = d[k] ^ 128; k += 512 } }
+}
+
+/// Random bytes, from the same place as the numbers before.
+priv fn shred_random(mut c: Ctx, mut dice: Dice, mut buf: std.bytes.Bytes, size: u64) needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    if dice.fd < 0 {
+        while at < size {
+            let n = Sys.sys_getrandom(mut buf.slice_mut(at, size), 0)
+            if n < 0 { if date_errno() == EINTR { continue }; c.die("getrandom", date_errno()) }
+            at += n.to_u64()
+        }
+        return
+    }
+    while at < size {
+        if dice.at == dice.buf.len() {
+            let _ = dice.byte(mut c)
+            dice.at -= 1
+        }
+        let n = if dice.buf.len() - dice.at < size - at { dice.buf.len() - dice.at } else { size - at }
+        shred_place(mut buf.slice_mut(at, at + n), dice.buf.view_range(dice.at, dice.at + n))
+        dice.at += n
+        at += n
+    }
+}
+
+priv fn shred_place(mut to: [u8], from: [u8]) { for k in 0..to.len() { to[k] = from[k] } }
+
+priv fn shred_line(mut c: Ctx, name: [u8], text: [u8]) needs { Sys, std.os.Libc } {
+    let m = own(name)
+    m.push_str(": ")
+    m.push_bytes(text)
+    c.warn(m)
+}
+
+/// One pass over `size` bytes, or up to the end of a device without it. 0 is good, 1 is a part that couldn't be written, 2 is the end of it.
+priv fn shred_pass(mut c: Ctx, mut dice: Dice, name: [u8], fd: i32, until: Option<u64>, pattern: u32, told: [u8], mut end: Option<u64>) -> u64 needs { Sys, std.os.Libc } {
+    let size: Option<u64> = until
+    if seek(fd, 0, std.os.SEEK_SET) is .None { c.complain(ending(own(name), ": cannot rewind"), date_errno()); return 2 }
+    if told.len() > 0 { shred_line(mut c, name, told) }
+    // Whole patterns, so that no seam shows.
+    let block: u64 = if pattern == SHRED_RANDOM || pattern & 255 == pattern >> 8 & 255 && pattern & 255 == pattern >> 16 & 255 { 65536 } else { 61440 }
+    let buf = std.bytes.Bytes.zeroed(block)
+    if pattern != SHRED_RANDOM { shred_paint(mut buf.slice_mut(0, block), pattern) }
+    let at: u64 = 0
+    let bad: u64 = 0
+    let last = time_now()
+    let spoke = false
+    loop {
+        let want = block
+        if size is .Some(n) { if at >= n { break }; if n - at < want { want = n - at } }
+        if pattern == SHRED_RANDOM { shred_random(mut c, mut dice, mut buf, want) }
+        let done: u64 = 0
+        while done < want {
+            let code: i32 = 0
+            let n: i64 = try { Sys.sys_write(fd, buf.view_range(done, want))? } catch { std.os.Errno { code: e } => { code = e; 0 } }
+            if n > 0 { done += n.to_u64(); continue }
+            if size is .None && (code == 0 || code == 28) { end = .Some(at + done); size = .Some(at + done); want = done; break }
+            if code == EINTR { continue }
+            let m = own(name)
+            m.push_str(": error writing at offset ")
+            m.push_u64(at + done)
+            c.complain(m, code)
+            // A bad place on a disk is left out, and only that.
+            if code != 5 || !(size is .Some(_)) { return 2 }
+            let next = (done | 511) + 1
+            if next > want { next = want }
+            if seek(fd, (at + next).to_i64(), std.os.SEEK_SET) is .None { c.complain(ending(own(name), ": lseek failed"), date_errno()); return 2 }
+            done = next
+            bad = 1
+        }
+        at += want
+        if told.len() > 0 {
+            let over = size is .Some(n) && at >= n
+            let now = time_now()
+            if now - last >= 5 * SECOND || over && spoke {
+                shred_line(mut c, name, shred_far(told, at, size))
+                last = now
+                spoke = true
+            }
+        }
+    }
+    let code: i32 = shred_wait(fd)
+    if code != 0 { c.complain(ending(own(name), ": fdatasync failed"), code); return if code == 5 { 1 } else { 2 } }
+    bad
+}
+
+/// `pass 1/3 (random)...19GiB/300GiB 6%`
+priv fn shred_far(told: [u8], at: u64, size: Option<u64>) -> std.bytes.Bytes {
+    let b = own(told)
+    shred_size(mut b, at)
+    if size is .Some(n) {
+        b.push_byte('/')
+        shred_size(mut b, n)
+        b.push_byte(' ')
+        b.push_u64(if n == 0 { 100 } else if at < std.u64.MAX / 100 { at * 100 / n } else { at / (n / 100) })
+        b.push_byte('%')
+    }
+    b
+}
+
+priv fn shred_size(mut b: std.bytes.Bytes, n: u64) {
+    let unit: u64 = 0
+    let whole = n
+    let rest: u64 = 0
+    while whole >= 1024 { if whole % 1024 != 0 { rest = 1 }; whole /= 1024; unit += 1 }
+    if unit > 0 && whole < 10 {
+        let one: u64 = 1
+        for _k in 0..unit { one *= 1024 }
+        let tenths = n / one * 10 + n % one * 10 / one
+        b.push_u64(tenths / 10)
+        b.push_byte('.')
+        b.push_u64(tenths % 10)
+    } else { b.push_u64(whole) }
+    if unit > 0 { b.push_str("KMGTPE"[unit - 1..unit]); b.push_str("iB") } else { b.push_byte('B') }
+}
+
+/// Waits for the disk. What has no content of its own may take only the other call.
+priv fn shred_wait(fd: i32) -> i32 needs { Sys, std.os.Libc } {
+    let code: i32 = try { let _ = Sys.sys_close_call(75, fd.to_i64())?; 0 } catch { std.os.Errno { code } => code }
+    if code != 22 && code != 9 && code != 95 { return code }
+    code = try { let _ = Sys.sys_fsync(fd)?; 0 } catch { std.os.Errno { code } => code }
+    if code == 22 || code == 9 || code == 95 { 0 } else { code }
+}
+
+/// Writes over what `fd` is.
+priv fn shred_over(mut c: Ctx, mut dice: Dice, name: [u8], fd: i32, o: Shred) -> bool needs { Sys, std.os.Libc } {
+    let .Some(i) = file_info(fd) else { c.complain(ending(own(name), ": fstat failed"), date_errno()); return false }
+    let kind = i.mode & 0xf000
+    if kind == 0x2000 && Sys.sys_isatty(fd) == 1 || kind == 0x1000 || kind == 0xc000 { c.complain(ending(own(name), ": invalid file type"), 0); return false }
+    let size = o.size
+    let small: u64 = 0
+    if size is .None {
+        if i.regular() {
+            let block = i.block
+            size = .Some(i.size)
+            if !o.exact && block > 0 {
+                let over = i.size % block
+                if over > 0 { size = .Some(i.size + block - over) }
+            }
+        } else {
+            let end = seek(fd, 0, std.os.SEEK_END) ?? 0
+            size = if end > 0 { .Some(end) } else { .None }
+        }
+    }
+    // What a small file has in it may lie elsewhere than its block, so it is written over at its size first.
+    if i.regular() && i.size > 0 && i.size < i.block && size is .Some(n) && i.size < n { small = i.size }
+    let plan = shred_plan(mut c, mut dice, o.passes)
+    let total = o.passes + (if o.zero { 1 } else { 0 })
+    let good = true
+    for round in 0..2 {
+        if round == 0 && small == 0 { continue }
+        let now: Option<u64> = if round == 0 { .Some(small) } else { size }
+        if now is .Some(0) { continue }
+        for k in 0..total {
+            let pattern = if k < o.passes { plan[k] } else { 0 }
+            let told = std.bytes.Bytes.new()
+            if o.loud && round == 1 {
+                told.push_str("pass ")
+                told.push_u64(k + 1)
+                told.push_byte('/')
+                told.push_u64(total)
+                told.push_str(" (")
+                told.push_str(shred_name(pattern))
+                told.push_str(")...")
+            }
+            let end: Option<u64> = .None
+            let came = shred_pass(mut c, mut dice, name, fd, now, pattern, told, mut end)
+            if came != 0 { good = false; if came == 2 { return false } }
+            if end is .Some(n) { now = .Some(n); size = .Some(n) }
+        }
+    }
+    if o.remove > 0 && i.regular() {
+        let code: i32 = try { let _ = Sys.sys_ftruncate(fd, 0)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain(ending(own(name), ": error truncating"), code); return false }
+    }
+    good
+}
+
+/// Gives a file ever shorter names and removes it.
+priv fn shred_remove(mut c: Ctx, name: [u8], shown: [u8], how: u64, loud: bool) needs { Sys, std.os.Libc } {
+    let base: u64 = if std.bytes.rfind_byte(name, '/') is .Some(k) { k + 1 } else { 0 }
+    let dir = own(if base == 0 { "." } else { name[..base] })
+    let fd = if how == 3 { files_open(HERE, dir, O_RDONLY | O_NOCTTY | O_NONBLOCK | O_DIRECTORY, 0) } else { -1 }
+    if loud { shred_line(mut c, shown, "removing") }
+    let now = own(name)
+    if how > 1 {
+        let size = name.len() - base
+        while size > 0 {
+            let picks: Vec<u64> = Vec.filled(size, 0)
+            let moved = false
+            loop {
+                let next = own(name[..base])
+                for p in picks { next.push_byte(SHRED_LETTERS.byte(p)) }
+                let code = mv_rename(now, HERE, next, 1)
+                if code == 0 {
+                    if fd >= 0 { let w = shred_wait(fd); if w != 0 { c.complain(ending(own(dir), ": fdatasync failed"), w) } }
+                    if loud { let m = own(b"renamed to "); m.push_bytes(next); shred_line(mut c, quoted(now, false), m) }
+                    now = next.clone()
+                    moved = true
+                    break
+                }
+                if code != EEXIST { break }
+                let k = size
+                while k > 0 { k -= 1; picks[k] += 1; if picks[k] < 64 { break }; picks[k] = 0; if k == 0 { k = std.u64.MAX; break } }
+                if k == std.u64.MAX { break }
+            }
+            size -= 1
+        }
+    }
+    let code: i32 = try { let _ = Sys.sys_unlink(cpath(now))?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 { c.complain(ending(own(shown), ": failed to remove"), code) } else if loud { shred_line(mut c, shown, "removed") }
+    if fd >= 0 {
+        let w = shred_wait(fd)
+        if w != 0 { c.complain(ending(own(dir), ": fdatasync failed"), w) }
+        let _ = Sys.sys_close(fd)
+    }
+}
+
+pub fn shred(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "exact", takes: .Nothing, id: 'x' }, Long { name: "force", takes: .Nothing, id: 'f' }, Long { name: "iterations", takes: .Value, id: 'n' }, Long { name: "size", takes: .Value, id: 's' },
+        Long { name: "random-source", takes: .Value, id: 1 }, Long { name: "remove", takes: .Maybe, id: 'u' }, Long { name: "verbose", takes: .Nothing, id: 'v' }, Long { name: "zero", takes: .Nothing, id: 'z' },
+    ]
+    let shorts: [u8] = b"fn:s:uvxz"
+    let p = demand_part(c, 1, shorts, longs)
+    let o = Shred {}
+    let source: Option<std.bytes.Bytes> = .None
+    for h in p.hits {
+        let v = h.value.clone() ?? own(b"")
+        match h.id {
+            'f' => { o.force = true }
+            'n' => {
+                let a = amount_of(v, "")
+                if !a.good || a.minus || a.far || a.n > 0x3fff_ffff_ffff_ffff { return misread(mut c, "invalid number of passes: ", v, if a.good && !a.minus { 75 } else { 0 }) }
+                o.passes = a.n
+            }
+            1 => {
+                if source is .Some(s) && !std.bytes.eq(s, v) { c.complain("multiple random sources specified", 0); return true }
+                source = .Some(move v)
+            }
+            'u' => {
+                o.remove = 3
+                if h.value.is_some() { let .Some(k) = choice(mut c, v, ["unlink", "wipe", "wipesync"], "--remove", 1) else { return true }; o.remove = k + 1 }
+            }
+            's' => {
+                let a = amount_of(v, "cbBkKMGTPEZYRQ0")
+                if !a.good || a.minus || a.far || a.n > std.i64.MAX.to_u64() { return misread(mut c, "invalid file size: ", v, if a.good && !a.minus { 75 } else { 0 }) }
+                o.size = .Some(a.n)
+            }
+            'v' => { o.loud = true }
+            'x' => { o.exact = true }
+            _ => { o.zero = true }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, SHRED_HELP, 1) }
+    if p.rest.len() == 0 { return usage(mut c, "missing file operand", 1) }
+    let from: i32 = -1
+    if source is .Some(s) { from = try { open_read(s)? } catch { std.os.Errno { code } => -code }; if from < 0 { c.complain(quoted(s, false), -from); return true } }
+    let dice = Dice.new(from, source ?? own(b""))
+    for w in p.rest {
+        let name = quoted(w, false)
+        if std.bytes.eq(w, b"-") {
+            let flags = Sys.sys_fd_flags(1, 3)
+            if flags < 0 { c.complain(ending(move name, ": fcntl failed"), date_errno()); continue }
+            if flags & 0x400 != 0 { c.complain(ending(move name, ": cannot shred append-only file descriptor"), 0); continue }
+            let _ = shred_over(mut c, mut dice, name, 1, o)
+            continue
+        }
+        let fd = files_open(HERE, w, O_WRONLY | O_NOCTTY, 0)
+        if fd == -EACCES && o.force {
+            let code: i32 = try { let _ = Sys.sys_chmod(cpath(w), 0x80)?; 0 } catch { std.os.Errno { code } => code }
+            if code == 0 { fd = files_open(HERE, w, O_WRONLY | O_NOCTTY, 0) } else { fd = -code }
+        }
+        if fd < 0 { c.complain(ending(move name, ": failed to open for writing"), -fd); continue }
+        let good = shred_over(mut c, mut dice, name, fd, o)
+        let code = files_close(fd)
+        if code != 0 { c.complain(ending(name.clone(), ": failed to close"), code); good = false }
+        if good && o.remove > 0 { shred_remove(mut c, w, name, o.remove, o.loud) }
+    }
+    true
+}

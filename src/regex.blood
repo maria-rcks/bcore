@@ -377,7 +377,7 @@ priv fn re_try(g: Regex, mut r: ReScan, start: u64, n: u64, any: bool) -> ReMatc
             k += 1
             let good = match s.what {
                 'c' => { let more = at < n; if more { let (code, next) = r.letter(at, n); more = code.to_u64() == s.a; at = next }; more }
-                '.' => { let more = at < n; if more { let (code, next) = r.letter(at, n); more = code < 0x200000 && !(g.emacs && code == '\n'); at = next }; more }
+                '.' => { let more = at < n; if more { let (code, next) = r.letter(at, n); more = code < 0x200000 && code != (if g.emacs { 10u32 } else { 0 }); at = next }; more }
                 's' => { let more = at < n; if more { let (code, next) = r.letter(at, n); more = code < 0x200000 && g.sets[s.a].has(code, g.utf8); at = next }; more }
                 'x' => { r.todo.push(ReTry { step: s.b.to_u32(), at: at.to_u32() }); k = s.a; true }
                 'j' => { k = s.a; true }

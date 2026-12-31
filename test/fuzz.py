@@ -188,6 +188,9 @@ def g_tac(r):
     if r.random() < .3: return ["-r", "-s", r.choice(["a", "b", "X+", "XX*", "[ab]", "[^a]", ".", "a\\|b", "\\(a\\)\\1", "x*", "a?b", "[a-c][0-9]*", "\\(ab\\)*", "[a", "a\\", "\\(", "a\\{2\\}"])] + some(r, ["-b"]) + ["it's"]
     return flat(some(r, ["-b", "--before", lambda: ["-s", r.choice(["a", "", "\n\n", "aa", "b ", "é", ":", "ab"])]], 2)) + files(r)
 def g_rev(r): return some(r, ["-0", "--zero", "-x"], 1) + files(r)
+def g_fmt(r): return flat(some(r, ["-c", "-t", "-s", "-u", lambda: ["-w", g_number(r, 90)], lambda: ["-g", g_number(r, 60)], lambda: "-p" + r.choice(["#", " a", "> ", ""])], 3)) + files(r)
+def g_pr(r): return flat(some(r, ["-t", "-T", "-a", "-m", "-d", "-J", "-c", "-v", "-f", "-F", "-r", lambda: "-" + r.choice("2347"), lambda: "-l" + r.choice(["5", "11", "20", "x"]), lambda: "-w" + g_number(r, 99), lambda: "-W" + g_number(r, 99), lambda: "-n" + r.choice(["", ":", "3", ":2"]), lambda: "-s" + r.choice(["", ":", "ab"]), lambda: "-S" + r.choice(["", ":", " | "]), lambda: "-e" + r.choice(["", "4", ":"]), lambda: "-i" + r.choice(["", "4"]), lambda: "-o" + r.choice("05"), lambda: "+" + r.choice(["1", "2", "2:3"]), lambda: "-N" + r.choice(["5", "-3"])], 5)) + ["-hx", "-D%Y"] + files(r)
+def g_ptx(r): return flat(some(r, ["-A", "-r", "-R", "-f", "-O", "-T", lambda: ["-w", r.choice(["20", "40", "100", "x"])], lambda: ["-g", r.choice(["1", "5", "0"])], lambda: "-F" + r.choice(["", "..."]), lambda: "-W" + r.choice(["[a-z]+", "\\w+", "o"]), lambda: "-S" + r.choice(["\\n", "[.]", "", "x*"])], 3)) + [r.choice(["f1", "f2", "f3", "empty", "-", "missing", "dir"])]
 def g_whoami(r): return some(r, ["x", "--", "-x", "--foo"], 2)
 def g_tty(r): return some(r, ["-s", "--silent", "--quiet", "x", "-x"], 2)
 def g_nohup(r): return some(r, ["--", "-x"], 1) + r.choice([[], ["nosuch"], ["./f1"], ["./dir"], [""], ["sh", "-c", "echo a; echo b >&2; exit 5"], ["cat"], ["./scr", "x"]])

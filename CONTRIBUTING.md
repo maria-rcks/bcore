@@ -19,10 +19,10 @@ An answer has to be the original's, byte for byte: output, messages, exit status
 | `reader` | whole lines from a file or pipe |
 | `sort`, `sortargs`, `sortruns` | `sort` in memory, its options, and what doesn't fit into memory |
 | `tail`, `follow` | the end of a file, and what is added to it later |
-| `regex`, `big` | patterns for `expr`, `nl` and `tac`, and numbers of any length |
+| `regex`, `big` | patterns for `expr`, `nl`, `csplit`, `tac` and `ptx`, and numbers of any length |
 | `number.c` | numbers with a fraction |
 | `host.c` | what `hostname` asks the C library's resolver |
-| `signals.c` | how `dd` hears USR1 and an interrupt |
+| `signals.c` | how `dd` hears USR1 and an interrupt, and `csplit` what ends it |
 | `factor.c`, `scale.c` | the primes of a number, and the numbers of `numfmt` |
 | `fast` | engines that work on large blocks |
 | `sys` | the calls to the C library |

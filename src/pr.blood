@@ -1,0 +1,625 @@
+/// `pr`: text in pages, with a line on top of each, or in several columns.
+namespace bcore
+
+priv const PR_HELP: str = "Usage: pr [OPTION]... [FILE]...\nPut the FILEs, or standard input for none or -, into pages of 66 lines with a header each.\n\n  +FIRST[:LAST], --pages=FIRST[:LAST]  only these pages\n  -N, --columns=N  N columns, filled one after the other; -a, --across  or line by line; -m, --merge  a column for each FILE\n  -h, --header=TEXT  TEXT in the header instead of the name; -D, --date-format=FORMAT  its date\n  -l, --length=N  lines in a page; without header up to 10; -w, --width=N  letters in a line (72), for columns; -W, --page-width=N  always\n  -t, --omit-header  no headers; -T, --omit-pagination  and no form feeds; -f, -F, --form-feed  a form feed between pages\n  -n, --number-lines[=SEP[N]]  numbers of N digits (5) with SEP (a tab) behind; -N, --first-line-number=N  that begin with N\n  -s, --separator[=LETTER]  LETTER between columns, or a tab; -S, --sep-string[=TEXT]  TEXT; -J, --join-lines  whole lines, not aligned\n  -e, --expand-tabs[=LETTER[N]]  tabs become blanks; -i, --output-tabs[=LETTER[N]]  blanks become tabs, at every N columns (8)\n  -c, --show-control-chars  ^G and \\200; -v, --show-nonprinting  \\007; -d, --double-space  an empty line behind each\n  -o, --indent=N  a margin; -r, --no-file-warnings  don't complain about a FILE that can't be opened\n"
+
+/// Below every column.
+priv const PR_ANYWHERE: i64 = 0
+/// How a column stands: it is read, its page has ended, its page ended while it was stored, or there is no more.
+@derive(Copy, Eq)
+priv enum PrState { Open, Held, Cut, Closed }
+
+priv struct PrFile { fd: i32, name: std.bytes.Bytes, buf: std.bytes.Bytes = std.bytes.Bytes.new(), at: u64 = 0, over: bool = false, failed: i32 = 0 }
+
+/// `left` is the lines it still has on this page, `start` its first letter, `full` that its page before was full to the last line.
+/// Of a stored column, `stored` is the number of its lines and `line` the next of them.
+@derive(Copy)
+priv struct PrCol { file: u64 = 0, state: PrState = .Open, left: i64 = 0, start: i64 = 0, numbered: bool = false, full: bool = false, stored: i64 = 0, line: u64 = 0 }
+
+priv struct Pr {
+    files: Vec<PrFile> = [], cols: Vec<PrCol> = []
+    first: u64 = 0, last: u64 = std.u64.MAX, page: u64 = 0
+    columns: i64 = 1, said: bool = false, across: bool = false, merged: bool = false, storing: bool = false
+    header: Option<std.bytes.Bytes> = .None, title: std.bytes.Bytes = std.bytes.Bytes.new(), date: std.bytes.Bytes = std.bytes.Bytes.new(), shape: std.bytes.Bytes
+    length: i64 = 66, body: i64 = 56, wide: i64 = 72, room: i64 = 0, margin: i64 = 0
+    heads: bool = true, keeps: bool = false, feeds: bool = false, double: bool = false, quiet: bool = false
+    numbers: bool = false, digits: i64 = 5, mark: u8 = '\t', number_wide: i64 = 0, from: Option<i64> = .None, number: i64 = 1
+    cuts: bool = false, joins: bool = false, apart: bool = false, between: std.bytes.Bytes = std.bytes.Bytes.new()
+    old_w: bool = false, old_s: bool = false
+    /// Tabs in the input and output: the letter that stands for one, how far they reach, and whether they are replaced.
+    in_tab: u8 = '\t', in_size: i64 = 8, expands: bool = false, out_tab: u8 = '\t', out_size: i64 = 8, packs: bool = false
+    octal: bool = false, hats: bool = false, utf8: bool = false
+    /// Where a line is: the column in the input, the same before the last letter, the column in the output, blanks not yet written.
+    at_in: i64 = 0, at_before: i64 = 0, at_out: i64 = 0, blanks: i64 = 0
+    /// Column separators not yet written, the place that is still to be filled up to, and what is known of the line and the page.
+    apart_left: i64 = 0, fill: i64 = 0, only_feed: bool = false, empty: bool = false, aligns: bool = false
+    pads: bool = false, head_due: bool = false, feed_due: bool = false
+    /// How many files, or columns of one file, go on.
+    ready: i64 = 0
+    /// Stored lines: their letters, where each begins, and how wide each is.
+    store: std.bytes.Bytes = std.bytes.Bytes.new(), lines: Vec<u64> = [], ends: Vec<i64> = [], stores: bool = false
+}
+
+priv fn pr_next(mut p: Pr, k: u64) -> i32 needs { Sys, std.os.Libc } {
+    if p.files[k].at == p.files[k].buf.len() {
+        if p.files[k].over { return -1 }
+        p.files[k].buf.clear()
+        p.files[k].at = 0
+        let fd = p.files[k].fd
+        let n: u64 = try { fill_more(mut p.files[k].buf, fd, if fd == 0 { 4096 } else { 65536 })? } catch { std.os.Errno { code } => { p.files[k].failed = code; 0 } }
+        if n == 0 { p.files[k].over = true; return -1 }
+    }
+    p.files[k].at += 1
+    p.files[k].buf.byte(p.files[k].at - 1).to_i32()
+}
+
+/// Goes past a line end behind a form feed.
+priv fn pr_past(mut p: Pr, k: u64) needs { Sys, std.os.Libc } { let b = pr_next(mut p, k); if b >= 0 && b != 10 { p.files[k].at -= 1 } }
+
+priv fn pr_ready(p: Pr) -> i64 {
+    let n: i64 = 0
+    for q in p.cols { if q.state == .Open || q.state == .Cut || p.storing && q.stored > 0 && q.left > 0 { n += 1 } }
+    n
+}
+
+/// A form feed ends the page for a column, or for all if they are of one file.
+priv fn pr_hold(mut p: Pr, k: u64) {
+    if p.merged { p.cols[k].state = .Held } else { for i in 0..p.cols.len() { p.cols[i].state = if p.storing { .Cut } else { .Held } } }
+    p.cols[k].left = 0
+    p.ready -= 1
+}
+
+/// Whoever reads standard input next goes on behind the last page.
+priv fn pr_give_back(p: Pr) needs { Sys, std.os.Libc } {
+    for f in p.files { if f.fd == 0 && f.at < f.buf.len() { let _ = seek(0, 0 - (f.buf.len() - f.at).to_i64(), std.os.SEEK_CUR) } }
+}
+
+priv fn pr_close(mut c: Ctx, mut p: Pr, k: u64) needs { Sys, std.os.Libc } {
+    if p.cols[k].state == .Closed { return }
+    let f = p.cols[k].file
+    if p.files[f].failed != 0 { pr_give_back(p); c.flush_unseen(); c.die(quoted(p.files[f].name, false), p.files[f].failed) }
+    if p.files[f].fd > 0 { let _ = Sys.sys_close(p.files[f].fd); p.files[f].fd = -1 }
+    if p.merged { p.cols[k].state = .Closed; p.cols[k].left = 0 }
+    else { for i in 0..p.cols.len() { p.cols[i].state = .Closed; if p.cols[i].stored == 0 { p.cols[i].left = 0 } } }
+    p.ready -= 1
+}
+
+/// Writes one letter, or stores it. Blanks wait, for they may become tabs.
+priv fn pr_put(mut c: Ctx, mut p: Pr, b: u8) {
+    if p.stores { p.store.push_byte(b); return }
+    if p.packs {
+        if b == ' ' { p.blanks += 1; return }
+        if p.blanks > 0 { pr_blanks(mut c, mut p) }
+        if b >= 32 && b < 127 { p.at_out += 1 } else if b == 8 { p.at_out -= 1 }
+    }
+    c.out.push_byte(b)
+}
+
+priv fn pr_blanks(mut c: Ctx, mut p: Pr) {
+    let at = p.at_out
+    let goal = at + p.blanks
+    while goal - at > 1 {
+        let next = at + p.out_size - at % p.out_size
+        if next > goal { break }
+        c.out.push_byte(p.out_tab)
+        at = next
+    }
+    while at < goal { c.out.push_byte(' '); at += 1 }
+    p.at_out = goal
+    p.blanks = 0
+}
+
+priv fn pr_fill_to(mut c: Ctx, mut p: Pr, to: i64) {
+    if p.packs { p.blanks = to - p.at_out; return }
+    let at = p.at_out
+    while at < to { c.out.push_byte(' '); at += 1 }
+    p.at_out = to
+}
+
+/// Writes the separators that are due. Only the first one has its letters.
+priv fn pr_apart(mut c: Ctx, mut p: Pr) {
+    if p.apart_left <= 0 { if p.blanks > 0 { pr_blanks(mut c, mut p) }; return }
+    let k: u64 = 0
+    while p.apart_left > 0 {
+        while k < p.between.len() {
+            let b = p.between.byte(k)
+            k += 1
+            if b == ' ' { p.blanks += 1 } else { if p.blanks > 0 { pr_blanks(mut c, mut p) }; c.out.push_byte(b); p.at_out += 1 }
+        }
+        if p.blanks > 0 { pr_blanks(mut c, mut p) }
+        p.apart_left -= 1
+    }
+}
+
+/// Goes to where a column begins.
+priv fn pr_reach(mut c: Ctx, mut p: Pr) {
+    let size = p.between.len().to_i64()
+    if size < p.fill { let to = p.fill - size; pr_fill_to(mut c, mut p, to); p.fill = PR_ANYWHERE }
+    if p.apart { pr_apart(mut c, mut p) }
+}
+
+priv fn pr_number(mut c: Ctx, mut p: Pr) {
+    let b = std.bytes.Bytes.new()
+    b.push_i64(p.number)
+    p.number += 1
+    let size = b.len().to_i64()
+    // Too long a number loses its first digits.
+    for k in 0..p.digits { let i = size - p.digits + k; pr_put(mut c, mut p, if i < 0 { ' ' } else { b.byte(i.to_u64()) }) }
+    if p.columns > 1 && p.mark == '\t' { for _k in p.digits..p.number_wide { pr_put(mut c, mut p, ' ') } }
+    else {
+        pr_put(mut c, mut p, p.mark)
+        if p.columns == 1 && p.mark == '\t' { p.at_out = p.at_out + p.out_size - p.at_out % p.out_size }
+    }
+    if p.cuts && !p.merged { p.at_in += p.number_wide }
+}
+
+/// Fills the place of a column that has no more lines.
+priv fn pr_align(mut c: Ctx, mut p: Pr, k: u64) {
+    p.fill = p.cols[k].start
+    pr_reach(mut c, mut p)
+    if p.cols[k].numbered { pr_number(mut c, mut p) }
+}
+
+priv fn pr_width(p: Pr, d: [u8]) -> i64 {
+    if p.utf8 { return text_width(d, true).to_i64() }
+    let n: i64 = 0
+    for b in d { if b >= 32 && b != 127 { n += 1 } }
+    n
+}
+
+priv fn pr_head(mut c: Ctx, mut p: Pr) needs { Sys, std.os.Libc } {
+    p.at_out = 0
+    let to = p.margin
+    pr_fill_to(mut c, mut p, to)
+    pr_blanks(mut c, mut p)
+    c.out.push_str("\n\n")
+    for _k in 0..p.margin { c.out.push_byte(' ') }
+    let page = own(b"Page ")
+    page.push_u64(p.page)
+    let left = p.wide - pr_width(p, p.date) - pr_width(p, p.title) - page.len().to_i64()
+    if left < 0 { left = 0 }
+    c.out.push_bytes(p.date)
+    for _k in 0..(if left / 2 > 1 { left / 2 } else { 1 }) { c.out.push_byte(' ') }
+    c.out.push_bytes(p.title)
+    for _k in 0..(if left - left / 2 > 1 { left - left / 2 } else { 1 }) { c.out.push_byte(' ') }
+    c.out.push_bytes(page)
+    c.out.push_str("\n\n\n")
+    p.head_due = false
+    p.at_out = 0
+}
+
+/// How a letter is shown, and how far it goes on in the line.
+priv fn pr_letter(mut p: Pr, b: u8, mut out: std.bytes.Bytes) {
+    out.clear()
+    let wide: i64 = 1
+    if b == '\t' || b == p.in_tab {
+        let size = if b == p.in_tab { p.in_size } else { 8 }
+        wide = size - p.at_in % size
+        if p.expands { for _k in 0..wide { out.push_byte(' ') } } else { out.push_byte(b) }
+    } else if b < 32 || b > 126 {
+        if p.octal || p.hats && b >= 128 { out.push_byte('\\'); for s in [64u8, 8, 1] { out.push_byte('0' + b / s % 8) }; wide = 4 }
+        else if p.hats { out.push_byte('^'); out.push_byte(b ^ 64); wide = 2 }
+        else { out.push_byte(b); wide = if b == 8 { -1 } else { 0 } }
+    } else { out.push_byte(b) }
+    if wide < 0 && p.at_in == 0 { out.clear() } else if wide < 0 && p.at_in <= 0 - wide { p.at_in = 0 } else { p.at_in += wide }
+}
+
+/// Reads a line of a column and writes or stores it. False if something is left of the line.
+priv fn pr_line(mut c: Ctx, mut p: Pr, k: u64) -> bool needs { Sys, std.os.Libc } {
+    let f = p.cols[k].file
+    let b = pr_next(mut p, f)
+    p.at_before = p.at_in
+    // A form feed right behind a full page would make an empty one.
+    if b == 12 && p.cols[k].full { b = pr_next(mut p, f); if b == 10 { b = pr_next(mut p, f) } }
+    p.cols[k].full = false
+    if b == 12 {
+        pr_past(mut p, f)
+        p.only_feed = true
+        if p.head_due && !p.storing { p.pads = true; pr_head(mut c, mut p) } else if p.keeps { p.feed_due = true }
+        pr_hold(mut p, k)
+        return true
+    }
+    if b < 0 { pr_close(mut c, mut p, k); return true }
+    let shown = std.bytes.Bytes.new()
+    if b != 10 { pr_letter(mut p, b.to_u8(), mut shown) }
+    if p.cuts && p.at_in > p.room { p.at_in = p.at_before; return false }
+    if !p.stores {
+        p.pads = true
+        if p.head_due && !p.storing { pr_head(mut c, mut p) }
+        if p.merged && p.aligns {
+            // The columns before this one were empty in this line.
+            let due = p.apart_left
+            p.apart_left = 0
+            for i in 0..due { pr_align(mut c, mut p, i.to_u64()); p.apart_left += 1 }
+            p.fill = p.cols[k].start
+            p.blanks = if p.cuts { p.room } else { 0 }
+            p.aligns = false
+        }
+        pr_reach(mut c, mut p)
+    }
+    if p.cols[k].numbered { pr_number(mut c, mut p) }
+    p.empty = false
+    if b == 10 { return true }
+    loop {
+        for i in 0..shown.len() { pr_put(mut c, mut p, shown.byte(i)) }
+        b = pr_next(mut p, f)
+        if b == 10 { return true }
+        if b == 12 { pr_past(mut p, f); if p.keeps { p.feed_due = true }; pr_hold(mut p, k); return true }
+        if b < 0 { pr_close(mut c, mut p, k); return true }
+        p.at_before = p.at_in
+        pr_letter(mut p, b.to_u8(), mut shown)
+        if p.cuts && p.at_in > p.room { p.at_in = p.at_before; return false }
+        c.room()
+    }
+}
+
+/// Leaves out the rest of a line.
+priv fn pr_rest(mut c: Ctx, mut p: Pr, k: u64) needs { Sys, std.os.Libc } {
+    let f = p.cols[k].file
+    loop {
+        let b = pr_next(mut p, f)
+        if b == 10 { return }
+        if b == 12 { pr_past(mut p, f); if p.keeps { p.feed_due = true }; pr_hold(mut p, k); return }
+        if b < 0 { pr_close(mut c, mut p, k); return }
+    }
+}
+
+/// Writes a stored line.
+priv fn pr_stored(mut c: Ctx, mut p: Pr, k: u64) needs { Sys, std.os.Libc } {
+    let line = p.cols[k].line
+    p.cols[k].line += 1
+    p.pads = true
+    if p.head_due { pr_head(mut c, mut p) }
+    if p.cols[k].state == .Cut {
+        for i in 0..p.cols.len() { p.cols[i].state = .Held }
+        if p.cols[k].left <= 0 { if !p.heads { p.pads = false }; return }
+    }
+    pr_reach(mut c, mut p)
+    for i in p.lines[line]..p.lines[line + 1] { let b = p.store.byte(i); pr_put(mut c, mut p, b) }
+    if p.blanks == 0 {
+        let size = p.between.len().to_i64()
+        p.at_out = p.cols[k].start + p.ends[line]
+        if p.cols[k].start - size == p.margin { p.at_out -= size }
+    }
+}
+
+/// Reads a page and gives every column the same number of lines.
+priv fn pr_store(mut c: Ctx, mut p: Pr) needs { Sys, std.os.Libc } {
+    p.store.clear()
+    p.lines.clear()
+    p.ends.clear()
+    p.lines.push(0)
+    for i in 0..p.cols.len() { p.cols[i].stored = 0 }
+    p.stores = true
+    let total: i64 = 0
+    for k in 0..p.cols.len() {
+        if p.ready <= 0 { break }
+        let j = p.body
+        while j > 0 && p.ready > 0 {
+            j -= 1
+            if p.cols[k].state != .Open { continue }
+            p.at_in = 0
+            let from = p.store.len()
+            if !pr_line(mut c, mut p, k) { pr_rest(mut c, mut p, k) }
+            if p.cols[k].state == .Open || p.store.len() != from {
+                total += 1
+                p.lines.push(p.store.len())
+                p.ends.push(p.at_in)
+            }
+        }
+    }
+    p.stores = false
+    let first: i64 = 0
+    for k in 0..p.cols.len() {
+        let n = total / p.columns + (if k.to_i64() < total % p.columns { 1 } else { 0 })
+        p.cols[k].stored = n
+        p.cols[k].line = first.to_u64()
+        first += n
+    }
+}
+
+/// Prints a page. False if there is none left.
+priv fn pr_page(mut c: Ctx, mut p: Pr) -> bool needs { Sys, std.os.Libc } {
+    if p.storing { pr_store(mut c, mut p); for k in 0..p.cols.len() { p.cols[k].left = p.cols[k].stored } }
+    else { for k in 0..p.cols.len() { p.cols[k].left = if p.cols[k].state == .Open { p.body } else { 0 } } }
+    if pr_ready(p) == 0 { return false }
+    if p.heads { p.head_due = true }
+    p.pads = false
+    let some = false
+    let left = p.body * (if p.double { 2 } else { 1 })
+    while left > 0 && pr_ready(p) > 0 {
+        p.at_out = 0
+        p.blanks = 0
+        p.apart_left = 0
+        p.pads = false
+        p.aligns = false
+        p.empty = true
+        for k in 0..p.cols.len() {
+            p.at_in = 0
+            if p.cols[k].left > 0 || p.cols[k].state == .Cut {
+                p.only_feed = false
+                p.fill = p.cols[k].start
+                if p.storing { pr_stored(mut c, mut p, k) } else if !pr_line(mut c, mut p, k) { pr_rest(mut c, mut p, k) }
+                some = some || p.pads
+                p.cols[k].left -= 1
+                if p.cols[k].left <= 0 && pr_ready(p) == 0 { break }
+                if p.merged && p.cols[k].state != .Open {
+                    if p.empty { p.aligns = true } else if p.cols[k].state == .Closed || p.cols[k].state == .Held && p.only_feed { pr_align(mut c, mut p, k) }
+                }
+            } else if p.merged { if p.empty { p.aligns = true } else { pr_align(mut c, mut p, k) } }
+            if p.apart { p.apart_left += 1 }
+        }
+        if p.pads { c.out.push_byte('\n'); left -= 1 }
+        if pr_ready(p) == 0 && !p.heads { break }
+        if p.double && some { c.out.push_byte('\n'); left -= 1 }
+        c.room()
+    }
+    if left == 0 { for k in 0..p.cols.len() { if p.cols[k].state == .Open { p.cols[k].full = true } } }
+    p.pads = some
+    if p.pads && p.heads { if p.feeds { c.out.push_byte(12) } else { for _k in 0..left + 5 { c.out.push_byte('\n') } } }
+    else if p.keeps && p.feed_due { c.out.push_byte(12); p.feed_due = false }
+    c.room()
+    if p.page >= p.last { return false }
+    p.page += 1
+    pr_again(mut p)
+    true
+}
+
+/// A new page: who waited for it goes on.
+priv fn pr_again(mut p: Pr) {
+    for k in 0..p.cols.len() { if p.cols[k].state == .Held { p.cols[k].state = .Open; p.ready += 1 } }
+    if p.storing { p.ready = if p.cols[0].state == .Closed { 0 } else { 1 } }
+}
+
+/// Leaves out a line of a page before the first one wanted.
+priv fn pr_skip_line(mut c: Ctx, mut p: Pr, k: u64, end: bool) needs { Sys, std.os.Libc } {
+    let f = p.cols[k].file
+    let b = pr_next(mut p, f)
+    if b == 12 && p.cols[k].full { b = pr_next(mut p, f); if b == 10 { b = pr_next(mut p, f) } }
+    p.cols[k].full = false
+    let alone = b == 12
+    if end { p.cols[k].full = true }
+    while b != 10 {
+        if b == 12 {
+            if end { if p.merged { p.cols[k].full = false } else { for i in 0..p.cols.len() { p.cols[i].full = false } } }
+            pr_past(mut p, f)
+            pr_hold(mut p, k)
+            break
+        }
+        if b < 0 { pr_close(mut c, mut p, k); break }
+        b = pr_next(mut p, f)
+    }
+    if p.from is .None && (!p.merged || k == 0) && !alone { p.number += 1 }
+}
+
+priv fn pr_skip(mut c: Ctx, mut p: Pr) -> bool needs { Sys, std.os.Libc } {
+    let n: u64 = 1
+    while n < p.first {
+        for _i in 1..p.body { for k in 0..p.cols.len() { if p.cols[k].state == .Open { pr_skip_line(mut c, mut p, k, false) } } }
+        for k in 0..p.cols.len() { if p.cols[k].state == .Open { pr_skip_line(mut c, mut p, k, true) } }
+        if p.storing { for k in 0..p.cols.len() { if p.cols[k].state != .Closed { p.cols[k].state = .Held } } }
+        pr_again(mut p)
+        if p.ready < 1 {
+            let m = own(b"starting page number ")
+            m.push_u64(p.first)
+            m.push_str(" exceeds page count ")
+            m.push_u64(n)
+            c.warn(m)
+            return false
+        }
+        n += 1
+    }
+    true
+}
+
+/// Prints one file, or with -m all of them.
+priv fn pr_files(mut c: Ctx, mut p: Pr, names: [std.bytes.Bytes], zone: Zone) needs { Sys, std.os.Libc } {
+    p.files.clear()
+    p.cols.clear()
+    // The file of each column.
+    let which: Vec<u64> = []
+    let now = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = clock_now(0, mut now)
+    let at = now.sec
+    let nano = now.nsec
+    let title = own(b"")
+    if p.merged { p.columns = names.len().to_i64() }
+    let several = p.columns > 1
+    p.storing = several && !p.merged && !p.across
+    if several {
+        if !p.apart { p.between = own(if p.joins { b"\t" } else { b" " }); p.apart = true }
+        else if !p.joins && std.bytes.eq(p.between, b"\t") { p.between = own(b" ") }
+        p.cuts = true
+        // Between tabs, those in the text stay as they are.
+        if !std.bytes.eq(p.between, b"\t") { p.expands = true }
+        p.packs = true
+    }
+    if p.joins { p.cuts = false }
+    p.number_wide = 0
+    if p.numbers { p.number_wide = p.digits + (if p.mark == '\t' { 8 - p.digits % 8 } else { 1 }) }
+    p.number = p.from ?? 1
+    let size = p.between.len().to_i64()
+    p.room = (p.wide - (if p.merged { p.number_wide } else { 0 }) - (p.columns - 1) * size) / p.columns
+    if p.room < 1 { c.die("page width too narrow", 0) }
+    for name in names {
+        let fd: i32 = 0
+        if !std.bytes.eq(name, b"-") {
+            fd = try { open_read(name)? } catch { std.os.Errno { code } => -code }
+            if fd < 0 { if p.quiet { c.status = 1 } else { c.complain(quoted(name, false), -fd) }; continue }
+            if !p.merged { title = name.clone(); let l = cp_look_fd(fd); at = l.times[2]; nano = l.times[3] }
+        }
+        // Standard input is one file, however often it is named.
+        let same: Option<u64> = .None
+        if fd == 0 { for k in 0..p.files.len() { if p.files[k].fd == 0 { same = .Some(k) } } }
+        if same is .Some(k) { which.push(k); continue }
+        which.push(p.files.len())
+        p.files.push(PrFile { fd, name: name.clone() })
+    }
+    if p.files.len() == 0 { return }
+    p.title = p.header.clone() ?? move title
+    p.date.clear()
+    if zone_parts(zone, at, nano) is .Some(d) { let _ = date_format(mut p.date, p.shape, d) }
+    if p.merged { p.columns = which.len().to_i64() }
+    let start = p.margin + size
+    let next = if p.cuts { p.margin + p.room + (if p.merged { p.number_wide } else { 0 }) } else { PR_ANYWHERE }
+    for k in 0..p.columns {
+        p.cols.push(PrCol { file: if p.merged { which[k.to_u64()] } else { 0 }, start, numbered: p.numbers && (!p.merged || k == 0) })
+        start = if p.cuts { next + size } else { PR_ANYWHERE }
+        next = if p.cuts { start + p.room } else { PR_ANYWHERE }
+    }
+    p.ready = if p.merged { p.columns } else { 1 }
+    p.feed_due = false
+    p.page = 1
+    if p.first > 1 { if !pr_skip(mut c, mut p) { return }; p.page = p.first }
+    while pr_page(mut c, mut p) {}
+    pr_give_back(p)
+}
+
+/// `2` or `2:5`. 0 is good, 1 is no range, 2 is no number and 3 too large a one.
+priv fn pr_range(mut p: Pr, d: [u8]) -> u64 {
+    let end = 0u64
+    while end < d.len() && d[end] >= '0' && d[end] <= '9' { end += 1 }
+    if end == 0 { return 2 }
+    let a = amount_of(d[..end], "")
+    if a.far { return 3 }
+    if end == d.len() { if a.n == 0 { return 1 }; p.first = a.n; p.last = std.u64.MAX; return 0 }
+    if d[end] != ':' { return 1 }
+    let to = end + 1
+    while to < d.len() && d[to] >= '0' && d[to] <= '9' { to += 1 }
+    if to == end + 1 { return 2 }
+    let b = amount_of(d[end + 1..to], "")
+    if b.far { return 3 }
+    if a.n == 0 || b.n < a.n || to < d.len() { return 1 }
+    p.first = a.n
+    p.last = b.n
+    0
+}
+
+/// The letter and the number behind -e, -i and -n. False after a complaint.
+priv fn pr_pair(mut c: Ctx, id: u8, v: [u8], mut letter: u8, mut number: i64) -> bool needs { Sys, std.os.Libc } {
+    if v.len() == 0 { return true }
+    let from: u64 = 0
+    if v[0] < '0' || v[0] > '9' { letter = v[0]; from = 1 }
+    if from == v.len() { return true }
+    let a = amount_of(v[from..], "")
+    if a.good && !a.minus && a.n > 0 && a.n < 1 << 31 { number = a.n.to_i64(); return true }
+    let m = own(b"'-")
+    m.push_byte(id)
+    m.push_str("' extra characters or invalid number in the argument: ")
+    m.push_bytes(said(v[from..]))
+    if a.good && !a.minus && a.n > 0 { m.push_str(": "); m.push_str(reason(75)) }
+    let _ = usage(mut c, m, 1)
+    false
+}
+
+/// A number behind an option, from `least` on. `None` after a complaint.
+priv fn pr_count(mut c: Ctx, what: str, v: [u8], least: i64) -> Option<i64> needs { Sys, std.os.Libc } {
+    let a = amount_of(v, "")
+    if a.good && a.n < 1 << 31 { let n = if a.minus { 0 - a.n.to_i64() } else { a.n.to_i64() }; if n >= least { return .Some(n) } }
+    let _ = misread(mut c, what, v, if !a.good { 0 } else if least == 1 && (a.minus || a.n == 0) { 34 } else { 75 })
+    .None
+}
+
+pub fn pr(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "pages", takes: .Value, id: 2 }, Long { name: "columns", takes: .Value, id: 3 }, Long { name: "across", takes: .Nothing, id: 'a' }, Long { name: "show-control-chars", takes: .Nothing, id: 'c' },
+        Long { name: "double-space", takes: .Nothing, id: 'd' }, Long { name: "date-format", takes: .Value, id: 'D' }, Long { name: "expand-tabs", takes: .Maybe, id: 'e' }, Long { name: "form-feed", takes: .Nothing, id: 'f' },
+        Long { name: "header", takes: .Value, id: 'h' }, Long { name: "output-tabs", takes: .Maybe, id: 'i' }, Long { name: "join-lines", takes: .Nothing, id: 'J' }, Long { name: "length", takes: .Value, id: 'l' },
+        Long { name: "merge", takes: .Nothing, id: 'm' }, Long { name: "number-lines", takes: .Maybe, id: 'n' }, Long { name: "first-line-number", takes: .Value, id: 'N' }, Long { name: "indent", takes: .Value, id: 'o' },
+        Long { name: "no-file-warnings", takes: .Nothing, id: 'r' }, Long { name: "separator", takes: .Maybe, id: 's' }, Long { name: "sep-string", takes: .Maybe, id: 'S' }, Long { name: "omit-header", takes: .Nothing, id: 't' },
+        Long { name: "omit-pagination", takes: .Nothing, id: 'T' }, Long { name: "show-nonprinting", takes: .Nothing, id: 'v' }, Long { name: "width", takes: .Value, id: 'w' }, Long { name: "page-width", takes: .Value, id: 'W' },
+    ]
+    let shorts: [u8] = b"-0123456789D:FJN:S::TW:abcde::fh:i::l:mn::o:rs::tvw:"
+    let q = demand_part(c, 1, shorts, longs)
+    c.unseen = true
+    let posix = env_get("POSIXLY_CORRECT\0").is_some() && login_posix()
+    let p = Pr { utf8: utf8_locale() ?? false, shape: own(if posix { "%b %e %H:%M %Y" } else { "%Y-%m-%d %H:%M" }) }
+    let names: Vec<std.bytes.Bytes> = []
+    let digits = std.bytes.Bytes.new()
+    let digit_last = false
+    for h in q.hits {
+        let v = h.value.clone() ?? own(b"")
+        let given = h.value.is_some()
+        if h.id >= '0' && h.id <= '9' {
+            // Digits side by side are one number.
+            if !digit_last { digits.clear() }
+            digits.push_byte(h.id)
+            digit_last = true
+            continue
+        }
+        digit_last = false
+        match h.id {
+            1 => {
+                if p.first == 0 && v.len() > 0 && v.byte(0) == '+' {
+                    let what = pr_range(mut p, v.view_range(1, v.len()))
+                    if what == 0 { continue() }
+                    if what > 1 { let m = own(if what == 2 { "invalid + argument " } else { "+ argument " }); m.push_bytes(quoted(v.view_range(1, v.len()), true)); if what == 3 { m.push_str(" too large") }; c.complain(m, 0); return true }
+                }
+                names.push(move v)
+            }
+            2 => {
+                let what = pr_range(mut p, v)
+                if what > 0 {
+                    let m = own(if what == 1 { "invalid page range " } else if what == 2 { "invalid --pages argument " } else { "--pages argument " })
+                    m.push_bytes(quoted(v, true))
+                    if what == 3 { m.push_str(" too large") }
+                    c.complain(m, 0)
+                    return true
+                }
+            }
+            3 => { let .Some(n) = pr_count(mut c, "invalid number of columns: ", v, 1) else { return true }; p.columns = n; p.said = true; digits.clear() }
+            'a' => { p.across = true }
+            'c' => { p.hats = true }
+            'd' => { p.double = true }
+            'D' => { p.shape = move v }
+            'e' => { if given && !pr_pair(mut c, 'e', v, mut p.in_tab, mut p.in_size) { return true }; p.expands = true }
+            'f' | 'F' => { p.feeds = true }
+            'h' => { p.header = .Some(move v) }
+            'i' => { if given && !pr_pair(mut c, 'i', v, mut p.out_tab, mut p.out_size) { return true }; p.packs = true }
+            'J' => { p.joins = true }
+            'l' => { let .Some(n) = pr_count(mut c, "'-l PAGE_LENGTH' invalid number of lines: ", v, 1) else { return true }; p.length = n }
+            'm' => { p.merged = true }
+            'n' => { p.numbers = true; if given && !pr_pair(mut c, 'n', v, mut p.mark, mut p.digits) { return true } }
+            'N' => { let .Some(n) = pr_count(mut c, "'-N NUMBER' invalid starting line number: ", v, -2147483648) else { return true }; p.from = .Some(n) }
+            'o' => { let .Some(n) = pr_count(mut c, "'-o MARGIN' invalid line offset: ", v, 0) else { return true }; p.margin = n }
+            'r' => { p.quiet = true }
+            's' => { p.old_s = true; if !p.apart && given { p.between = move v } }
+            'S' => { p.old_s = false; p.between = move v; p.apart = true }
+            't' => { p.heads = false; p.keeps = true }
+            'T' => { p.heads = false; p.keeps = false }
+            'v' => { p.octal = true }
+            'w' => { p.old_w = true; let .Some(n) = pr_count(mut c, "'-w PAGE_WIDTH' invalid number of characters: ", v, 1) else { return true }; if !p.cuts { p.wide = n } }
+            _ => { let .Some(n) = pr_count(mut c, "'-W PAGE_WIDTH' invalid number of characters: ", v, 1) else { return true }; p.old_w = false; p.cuts = true; p.wide = n }
+        }
+        continue()
+    }
+    if q.broken { return refuse(mut c, 1, shorts, longs, PR_HELP, 1) }
+    if digits.len() > 0 { let .Some(n) = pr_count(mut c, "invalid number of columns: ", digits, 1) else { return true }; p.columns = n; p.said = true }
+    for w in q.rest { names.push(w.clone()) }
+    if p.merged && p.said { c.complain("cannot specify number of columns when printing in parallel", 0); return true }
+    if p.merged && p.across { c.complain("cannot specify both printing across and printing in parallel", 0); return true }
+    // -w and -s are older than -W and -S, and mean something else together.
+    if p.old_w {
+        if p.merged || p.said { p.cuts = true; if p.old_s { p.apart = true } } else { p.joins = true }
+    } else if !p.apart && p.old_s && (p.merged || p.said) {
+        if !p.cuts { p.joins = true; if p.between.len() == 0 { p.between = own(b"\t") } }
+        p.apart = true
+    }
+    p.body = p.length - 10
+    if p.body <= 0 { p.heads = false; p.keeps = true }
+    if !p.heads { p.body = p.length }
+    if p.double { p.body = if p.body < 2 { 1 } else { p.body / 2 } }
+    if names.len() == 0 { names.push(own(b"-")) }
+    let zone = zone_load(env_get("TZ\0"))
+    if p.merged { pr_files(mut c, mut p, names, zone); return true }
+    let plain = (p.between.clone(), p.apart, p.cuts, p.expands, p.packs)
+    for k in 0..names.len() {
+        p.between = plain.0.clone()
+        p.apart = plain.1
+        p.cuts = plain.2
+        p.expands = plain.3
+        p.packs = plain.4
+        pr_files(mut c, mut p, names[k..k + 1], zone)
+    }
+    true
+}

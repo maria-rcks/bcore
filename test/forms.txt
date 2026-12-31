@@ -635,3 +635,16 @@ dircolors -p x
 chcon x f1
 chcon
 runcon
+csplit f1 2
+csplit -s -k f1 /x/ {*}
+csplit -b %03x -f y f1 99
+fmt -w 20 f1
+fmt -30 -u f1 empty
+pr -t -3 -n f1
+pr -l 14 -h title -D %Y f1
+pr -m -t f1 empty
+pr +9 f1
+ptx -w 40 f1
+ptx -G -O empty
+shred -n1 -v missing
+shred -n1 -s 0 empty

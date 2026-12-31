@@ -1,0 +1,352 @@
+/// `fmt`: paragraphs in lines of about the same length.
+namespace bcore
+
+priv const FMT_HELP: str = "Usage: fmt [-WIDTH] [OPTION]... [FILE]...\nFill the lines of each paragraph of the FILEs, or of standard input for none or -, so that they are about equally long.\n\n  -w, --width=N  no line longer than N (75), also as -N in front of all others; -g, --goal=N  and rather about N (93 % of that)\n  -s, --split-only  only cut long lines, don't join short ones; -u, --uniform-spacing  one blank between words, two behind a sentence\n  -c, --crown-margin  the first two lines keep their margins; -t, --tagged-paragraph  the same, where they differ\n  -p, --prefix=TEXT  only lines that begin with TEXT, which every line gets again\n"
+
+/// A paragraph longer than this is put out in parts.
+priv const FMT_WORDS: u64 = 1000
+priv const FMT_BYTES: u64 = 5000
+priv const FMT_MOST: i64 = 0x7fff_ffff_ffff_ffff
+
+/// A word: where it is, how many blanks follow, whether it opens a parenthesis, ends in a mark, in a period, or a sentence;
+/// and of the best way to break from it on: the cost, the word that begins the next line and the length of this one.
+@derive(Copy)
+priv struct FmtWord { from: u64, size: i64, blanks: i64 = 0, opens: bool = false, mark: bool = false, period: bool = false, last: bool = false, cost: i64 = 0, next: u64 = 0, line: i64 = 0 }
+
+priv struct Fmt {
+    fd: i32 = 0, buf: std.bytes.Bytes = std.bytes.Bytes.new(), at: u64 = 0, over: bool = false, failed: bool = false
+    width: i64 = 75, goal: i64 = 70, crown: bool = false, tagged: bool = false, split: bool = false, even: bool = false
+    /// The prefix without blanks around it, how many stood in front of it, and its size with those behind.
+    prefix: std.bytes.Bytes = std.bytes.Bytes.new(), lead: i64 = 0, full: i64 = 0
+    /// Whether the input has tabs. Then the output gets some.
+    tabs: bool = false
+    /// The column of the input and that of the output, and where the prefix is in this line and in the paragraph.
+    column: i64 = 0, out: i64 = 0, next_prefix: i64 = 0, prefix_at: i64 = 0
+    /// The margins of the first line and the others, and the length of the last line that was put out of the same paragraph.
+    first: i64 = 0, other: i64 = 0, before: i64 = 0
+    /// The letter behind what was read, below 0 for the end.
+    letter: i32 = 0
+    text: std.bytes.Bytes = std.bytes.Bytes.new(), words: Vec<FmtWord> = []
+}
+
+priv fn fmt_next(mut f: Fmt) -> i32 needs { Sys, std.os.Libc } {
+    if f.at == f.buf.len() {
+        if f.over { return -1 }
+        f.buf.clear()
+        f.at = 0
+        let n: u64 = try { fill_more(mut f.buf, f.fd, 65536)? } catch { std.os.Errno { .. } => { f.failed = true; 0 } }
+        if n == 0 { f.over = true; return -1 }
+    }
+    f.at += 1
+    f.buf.byte(f.at - 1).to_i32()
+}
+
+/// Goes past blanks from the letter `b` on.
+priv fn fmt_blanks(mut f: Fmt, b: i32) -> i32 needs { Sys, std.os.Libc } {
+    let x = b
+    loop {
+        if x == 32 { f.column += 1 } else if x == 9 { f.tabs = true; f.column = (f.column / 8 + 1) * 8 } else { return x }
+        x = fmt_next(mut f)
+    }
+}
+
+/// Begins a line: goes past its margin and the prefix, if it is there.
+priv fn fmt_begin(mut f: Fmt) -> i32 needs { Sys, std.os.Libc } {
+    f.column = 0
+    let b = fmt_blanks(mut f, fmt_next(mut f))
+    if f.prefix.len() == 0 { f.next_prefix = if f.lead < f.column { f.lead } else { f.column }; return b }
+    f.next_prefix = f.column
+    for k in 0..f.prefix.len() {
+        if b != f.prefix.byte(k).to_i32() { return b }
+        f.column += 1
+        b = fmt_next(mut f)
+    }
+    fmt_blanks(mut f, b)
+}
+
+/// Blanks for the output, as tabs where the input has some and they save more than one letter.
+priv fn fmt_space(mut c: Ctx, mut f: Fmt, n: i64) {
+    let to = f.out + n
+    if f.tabs {
+        let stop = to / 8 * 8
+        if f.out + 1 < stop { while f.out < stop { c.out.push_byte('\t'); f.out = (f.out / 8 + 1) * 8 } }
+    }
+    while f.out < to { c.out.push_byte(' '); f.out += 1 }
+}
+
+/// Whether the line that begins at the letter at hand belongs to the paragraph.
+priv fn fmt_goes_on(f: Fmt) -> bool { f.next_prefix == f.prefix_at && f.column >= f.next_prefix + f.full && f.letter != 10 && f.letter >= 0 }
+
+/// Puts out a line that is in no paragraph as it is.
+priv fn fmt_copy(mut c: Ctx, mut f: Fmt) needs { Sys, std.os.Libc } {
+    f.out = 0
+    let empty = f.letter == 10 || f.letter < 0
+    if f.column > f.next_prefix || !empty {
+        fmt_space(mut c, mut f, f.next_prefix)
+        let k: u64 = 0
+        while k < f.prefix.len() && f.out != f.column { c.out.push_byte(f.prefix.byte(k)); f.out += 1; k += 1 }
+        if !empty { fmt_space(mut c, mut f, f.column - f.out) }
+        if f.letter < 0 && f.column >= f.next_prefix + f.prefix.len().to_i64() { c.out.push_byte('\n') }
+    }
+    while f.letter >= 0 && f.letter != 10 { c.out.push_byte(f.letter.to_u8()); f.letter = fmt_next(mut f); c.room() }
+}
+
+/// Reads the words of a line, and begins the next one.
+priv fn fmt_line(mut c: Ctx, mut f: Fmt) needs { Sys, std.os.Libc } {
+    let b = f.letter
+    loop {
+        let w = FmtWord { from: f.text.len(), size: 0 }
+        // Of the letters that end a word, those that aren't blanks begin the next one.
+        while b >= 0 && !(b == 32 || b >= 9 && b <= 13) || b >= 11 && b <= 13 && f.text.len() == w.from {
+            if f.text.len() == FMT_BYTES {
+                // No room for the rest of the word: what is there goes out.
+                f.letter = b
+                fmt_margin(mut f, true)
+                let moved = fmt_part(mut c, mut f, w.from)
+                w.from = moved
+            }
+            f.text.push_byte(b.to_u8())
+            b = fmt_next(mut f)
+        }
+        w.size = (f.text.len() - w.from).to_i64()
+        f.column += w.size
+        let start = f.column
+        fmt_look(f.text, mut w)
+        b = fmt_blanks(mut f, b)
+        w.blanks = f.column - start
+        w.last = b < 0 || w.period && (b == 10 || w.blanks > 1)
+        if b == 10 || b < 0 || f.even { w.blanks = if w.last { 2 } else { 1 } }
+        if f.words.len() == FMT_WORDS { f.letter = b; fmt_margin(mut f, true); w.from = fmt_part(mut c, mut f, w.from) }
+        f.words.push(w)
+        if b == 10 || b < 0 { break }
+    }
+    f.letter = fmt_begin(mut f)
+}
+
+/// What a word begins and ends with.
+priv fn fmt_look(text: [u8], mut w: FmtWord) {
+    let end = w.from + w.size.to_u64()
+    if end == w.from { return }
+    // A NUL counts as each of these.
+    w.opens = text[w.from] == 0 || std.bytes.find_byte("(['`\"", 0, 5, text[w.from]) < 5
+    let b = text[end - 1]
+    w.mark = b > 32 && b < 127 && !(b >= '0' && b <= '9' || b | 32 >= 'a' && b | 32 <= 'z')
+    while end > w.from && (text[end - 1] == 0 || std.bytes.find_byte(")]'\"", 0, 4, text[end - 1]) < 4) { end -= 1 }
+    if end == w.from { end += 1 }
+    w.period = text[end - 1] == '.' || text[end - 1] == '?' || text[end - 1] == '!' || text[end - 1] == 0
+}
+
+/// Sets the margin of all lines but the first.
+priv fn fmt_margin(mut f: Fmt, more: bool) {
+    if f.split { f.other = f.first }
+    else if f.crown { f.other = if more { f.column } else { f.first } }
+    else if f.tagged {
+        if more && f.column != f.first { f.other = f.column } else if f.other == f.first { f.other = if f.first == 0 { 3 } else { 0 } }
+    } else { f.other = f.first }
+}
+
+/// Reads a paragraph, and puts out the lines before it that are in none. False at the end.
+priv fn fmt_read(mut c: Ctx, mut f: Fmt) -> bool needs { Sys, std.os.Libc } {
+    f.before = 0
+    while f.letter < 0 || f.letter == 10 || f.next_prefix < f.lead || f.column < f.next_prefix + f.full {
+        fmt_copy(mut c, mut f)
+        if f.letter < 0 { return false }
+        c.out.push_byte('\n')
+        c.tick(f.fd)
+        f.letter = fmt_begin(mut f)
+    }
+    f.prefix_at = f.next_prefix
+    f.first = f.column
+    f.words.clear()
+    f.text.clear()
+    fmt_line(mut c, mut f)
+    let more = fmt_goes_on(f)
+    fmt_margin(mut f, more)
+    if !f.split && !(f.tagged && !f.crown && f.column == f.first) { while fmt_goes_on(f) && f.column == f.other { fmt_line(mut c, mut f) } }
+    let end = f.words.len() - 1
+    f.words[end].period = true
+    f.words[end].last = true
+    true
+}
+
+/// How bad it is to begin a line at a word: breaks behind a sentence or a mark are good, one that leaves a single word of a sentence is not.
+priv fn fmt_break_cost(f: Fmt, k: u64) -> i64 {
+    let cost: i64 = 4900
+    if k > 0 {
+        let w = f.words[k - 1]
+        if w.period { if w.last { cost -= 2500 } else { cost += 360000 } }
+        else if w.mark { cost -= 1600 }
+        else if k > 1 && f.words[k - 2].last { cost += 40000 / (w.size + 2) }
+    }
+    let w = f.words[k]
+    if w.opens { cost -= 1600 } else if w.last { cost += 22500 / (w.size + 2) }
+    cost
+}
+
+/// Finds the best breaks from the last word back to the first, after Knuth and Plass.
+priv fn fmt_choose(mut f: Fmt) {
+    let count = f.words.len()
+    let start = count
+    while start > 0 {
+        start -= 1
+        let size = (if start == 0 { f.first } else { f.other }) + f.words[start].size
+        let best = FMT_MOST
+        let w = start
+        loop {
+            w += 1
+            let cost: i64 = 0
+            if w < count {
+                let short = f.goal - size
+                cost = short * short * 100
+                if f.words[w].next < count { let ragged = size - f.words[w].line; cost += ragged * ragged * 50 }
+                cost += f.words[w].cost
+            }
+            if start == 0 && f.before > 0 { let ragged = size - f.before; cost += ragged * ragged * 50 }
+            if cost < best { best = cost; f.words[start].next = w; f.words[start].line = size }
+            if w == count { break }
+            size += f.words[w - 1].blanks + f.words[w].size
+            if size >= f.width { break }
+        }
+        f.words[start].cost = best + fmt_break_cost(f, start)
+    }
+}
+
+/// Puts out the lines up to the word `end`.
+priv fn fmt_write(mut c: Ctx, mut f: Fmt, end: u64) needs { Sys, std.os.Libc } {
+    let k: u64 = 0
+    while k < end {
+        f.out = 0
+        fmt_space(mut c, mut f, f.prefix_at)
+        c.out.push_bytes(f.prefix)
+        f.out += f.prefix.len().to_i64()
+        fmt_space(mut c, mut f, (if k == 0 { f.first } else { f.other }) - f.out)
+        let next = f.words[k].next
+        while k < next {
+            let w = f.words[k]
+            c.out.push_bytes(f.text.view_range(w.from, w.from + w.size.to_u64()))
+            f.out += w.size
+            k += 1
+            if k < next { fmt_space(mut c, mut f, w.blanks) }
+        }
+        f.before = f.out
+        c.out.push_byte('\n')
+        c.tick(f.fd)
+    }
+}
+
+/// Puts out a part of a paragraph that is too long, up to a line that ends well. Answers where the word at `from` is after that.
+priv fn fmt_part(mut c: Ctx, mut f: Fmt, from: u64) -> u64 needs { Sys, std.os.Libc } {
+    if f.words.len() == 0 {
+        c.out.push_bytes(f.text)
+        f.text.clear()
+        return 0
+    }
+    fmt_choose(mut f)
+    let count = f.words.len()
+    let end = count
+    let best = FMT_MOST
+    let k = f.words[0].next
+    while k < count {
+        let next = f.words[k].next
+        let cost = f.words[k].cost - (if next < count { f.words[next].cost } else { 0 })
+        if cost < best { end = k; best = cost }
+        // Later ones are a little better than earlier ones.
+        if best <= FMT_MOST - 9 { best += 9 }
+        k = next
+    }
+    fmt_write(mut c, mut f, end)
+    let gone = if end < count { f.words[end].from } else { from }
+    f.text.consume(gone)
+    let left: Vec<FmtWord> = []
+    for w in f.words[end..] { let x = w; x.from -= gone; left.push(x) }
+    f.words = move left
+    from - gone
+}
+
+priv fn fmt_far(mut c: Ctx, v: [u8], most: u64, code: i32) -> Option<u64> needs { Sys, std.os.Libc } {
+    let a = amount_of(v, "")
+    if a.good && !a.minus && a.n <= most { return .Some(a.n) }
+    let _ = misread(mut c, "invalid width: ", v, if a.good && !a.minus { code } else { 0 })
+    .None
+}
+
+pub fn fmt(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "crown-margin", takes: .Nothing, id: 'c' }, Long { name: "prefix", takes: .Value, id: 'p' }, Long { name: "split-only", takes: .Nothing, id: 's' }, Long { name: "tagged-paragraph", takes: .Nothing, id: 't' },
+        Long { name: "uniform-spacing", takes: .Nothing, id: 'u' }, Long { name: "width", takes: .Value, id: 'w' }, Long { name: "goal", takes: .Value, id: 'g' },
+    ]
+    let shorts: [u8] = b"0123456789cstuw:p:g:"
+    let width: Option<std.bytes.Bytes> = .None
+    let goal: Option<std.bytes.Bytes> = .None
+    if c.words.len() > 1 {
+        let w = c.words[1].clone()
+        if w.len() > 1 && w.byte(0) == '-' && w.byte(1) >= '0' && w.byte(1) <= '9' {
+            width = .Some(own(w.view_range(1, w.len())))
+            c.words = own_words(c.words[..1], c.words[2..])
+        }
+    }
+    let p = demand_part(c, 1, shorts, longs)
+    c.unseen = true
+    let f = Fmt {}
+    for h in p.hits {
+        let v = h.value.clone() ?? own(b"")
+        match h.id {
+            'c' => { f.crown = true }
+            's' => { f.split = true }
+            't' => { f.tagged = true }
+            'u' => { f.even = true }
+            'w' => { width = .Some(move v) }
+            'g' => { goal = .Some(move v) }
+            'p' => {
+                let from: u64 = 0
+                while from < v.len() && v.byte(from) == ' ' { from += 1 }
+                f.lead = from.to_i64()
+                f.full = (v.len() - from).to_i64()
+                let end = v.len()
+                while end > from && v.byte(end - 1) == ' ' { end -= 1 }
+                f.prefix = own(v.view_range(from, end))
+            }
+            _ => {
+                let m = own(b"invalid option -- ")
+                m.push_byte(h.id)
+                m.push_str("; -WIDTH is recognized only when it is the first\noption; use -w N instead")
+                return usage(mut c, m, 1)
+            }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, FMT_HELP, 1) }
+    if width is .Some(w) { let .Some(n) = fmt_far(mut c, w, 2500, 34) else { return true }; f.width = n.to_i64() }
+    if goal is .Some(g) {
+        let .Some(n) = fmt_far(mut c, g, f.width.to_u64(), 75) else { return true }
+        f.goal = n.to_i64()
+        if width is .None { f.width = f.goal + 10 }
+    } else { f.goal = f.width * 187 / 200 }
+    let names = p.rest.clone()
+    if names.len() == 0 { names.push(own(b"-")) }
+    for name in names {
+        let .Open(fd) = c.open(name, .ForReading) else { continue }
+        f.fd = fd
+        f.at = 0
+        f.buf.clear()
+        f.over = false
+        f.failed = false
+        f.tabs = false
+        f.other = 0
+        f.letter = fmt_begin(mut f)
+        while fmt_read(mut c, mut f) {
+            fmt_choose(mut f)
+            let all = f.words.len()
+            fmt_write(mut c, mut f, all)
+        }
+        if f.failed { c.complain("read error", 0) }
+        if fd > 0 { c.close(fd) }
+    }
+    true
+}
+
+priv fn own_words(a: [std.bytes.Bytes], b: [std.bytes.Bytes]) -> Vec<std.bytes.Bytes> {
+    let all: Vec<std.bytes.Bytes> = []
+    for w in a { all.push(w.clone()) }
+    for w in b { all.push(w.clone()) }
+    all
+}
