@@ -422,6 +422,7 @@ pub fn column(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     ]
     let shorts: [u8] = b"C:c:dE:eH:hi:Jl:LN:n:mO:o:p:R:r:S:s:T:tVW:x"
     let q = demand_part(c, 1, shorts, longs)
+    c.unseen = true
     let p = Column { between: own(b"  "), title: own(b"table"), utf8: utf8_locale() ?? false }
     // The lists of columns: E, H, O, R, T, W, tree, id and parent.
     let lists: Vec<Option<std.bytes.Bytes>> = [.None, .None, .None, .None, .None, .None, .None, .None, .None]
@@ -494,7 +495,7 @@ pub fn column(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     // Unlike elsewhere, - is a file's name here, and only no name at all is standard input.
     let files = q.rest.clone()
     if files.len() == 0 { files.push(own(b"")) }
-    // The status is the number of files that couldn't be read.
+    // Without any line the status is how many files couldn't be read. A table with lines counts as a success all the same.
     let lost: u8 = 0
     let lines: Vec<std.bytes.Bytes> = []
     for f in files {
@@ -518,7 +519,7 @@ pub fn column(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         }
         if code != 0 { c.complain("read failed", code); return true }
     }
-    if lost > 0 { c.status = lost }
+    if lost > 0 { c.status = if lines.len() == 0 && !p.table { lost } else if lines.len() > 0 && p.table { 0 } else { 1 } }
     if !p.table { if lines.len() > 0 { column_plain(mut c, p, lines) }; return true }
     let count: u64 = 0
     if names is .Some(n) {

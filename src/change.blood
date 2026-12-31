@@ -56,6 +56,14 @@ priv fn files_open(dir: i32, path: [u8], flags: i32, mode: u32) -> i32 needs { S
     try { Sys.sys_openat(dir, p.view_of(), flags | O_CLOEXEC, mode)? } catch { std.os.Errno { code } => -code }
 }
 
+/// Makes an open file standard input or output. Without that nothing would go where it should, so a failure ends the tool.
+priv fn files_onto(mut c: Ctx, fd: i32, to: i32, name: [u8]) needs { Sys, std.os.Libc } {
+    if fd == to { return }
+    let code: i32 = try { let _ = Sys.sys_dup2(fd, to)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 { c.die(quoted(name, false), code) }
+    let _ = Sys.sys_close(fd)
+}
+
 /// Closes a file that was written. Some disks only then say that they are full.
 priv fn files_close(fd: i32) -> i32 needs { Sys, std.os.Libc } {
     try {

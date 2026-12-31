@@ -157,8 +157,7 @@ pub fn dd(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if input is .Some(name) {
         let fd: i32 = try { Sys.sys_openat(HERE, cpath(name), O_RDONLY | (s.iflag & 0xffff_ffff).to_i32(), 0)? } catch { std.os.Errno { code } => -code }
         if fd < 0 { c.complain(named("failed to open ", name), -fd); return true }
-        let _ = try { Sys.sys_dup2(fd, 0)? } catch { std.os.Errno { code } => code }
-        if fd != 0 { let _ = Sys.sys_close(fd) }
+        files_onto(mut c, fd, 0, name)
         c.shut = c.shut & ~1
         s.from = name.clone()
     } else if s.iflag & 0xffff_ffff != 0 { if !dd_flags(mut c, 0, s.iflag, s.from) { return true } }
@@ -184,8 +183,7 @@ pub fn dd(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
                 return true
             }
         }
-        let _ = try { Sys.sys_dup2(fd, 1)? } catch { std.os.Errno { code } => code }
-        if fd != 1 { let _ = Sys.sys_close(fd) }
+        files_onto(mut c, fd, 1, name)
         c.shut = c.shut & ~2
         s.to = name.clone()
     } else if s.oflag & 0xffff_ffff != 0 { if !dd_flags(mut c, 1, s.oflag, s.to) { return true } }

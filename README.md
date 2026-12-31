@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bcore" height="56">
 </picture>
 
-`cat`, `sort`, `cp` and 114 more everyday utilities, written in [Blood](https://blood-lang.org). One file answers to all the names, with the same answers as GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs`, and Debian 13's own `which`, `rev` and `hostname` but for [a few rare cases](docs/guide.md#known-differences).
+`cat`, `sort`, `cp` and 114 more everyday utilities, written in [Blood](https://blood-lang.org). One file answers to all the names, with the same answers as GNU coreutils 9.7, GNU diffutils 3.10 for `cmp`, GNU findutils 4.10.0 for `xargs`, and Debian 13's own `which`, `rev`, `hostname`, `column` and `xxd` but for [a few rare cases](docs/guide.md#known-differences).
 
 It never starts the programs it replaces, so it also works where there are none. It is young, and it includes commands that delete and overwrite files.
 

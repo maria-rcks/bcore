@@ -487,8 +487,7 @@ pub fn ptx(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if output is .Some(o) {
         let fd = files_open(HERE, o, O_WRONLY | O_CREAT | O_TRUNC, 0x1b6)
         if fd < 0 { c.complain(quoted(o, false), -fd); return true }
-        let _ = try { Sys.sys_dup2(fd, 1)? } catch { std.os.Errno { code } => code }
-        if fd != 1 { let _ = Sys.sys_close(fd) }
+        files_onto(mut c, fd, 1, o)
         c.shut = c.shut & ~2
     }
     if stop is .Some(s) && s.len() > 0 { p.stop_text = s.clone() }

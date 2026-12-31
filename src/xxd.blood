@@ -399,16 +399,14 @@ pub fn xxd(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         let name = c.words[k].clone()
         let fd = files_open(HERE, name, O_RDONLY, 0)
         if fd < 0 { name.push_str(": "); name.push_str(reason(-fd)); xxd_stop(mut c, name, 2) }
-        let _ = try { Sys.sys_dup2(fd, 0)? } catch { std.os.Errno { code } => code }
-        if fd != 0 { let _ = Sys.sys_close(fd) }
+        files_onto(mut c, fd, 0, name)
         if x.name is .None { x.name = .Some(move name) }
     }
     if k + 1 < count && !std.bytes.eq(c.words[k + 1], b"-") {
         let name = c.words[k + 1].clone()
         let fd = files_open(HERE, name, O_WRONLY | O_CREAT | (if back { 0 } else { O_TRUNC }), 0x1b6)
         if fd < 0 { name.push_str(": "); name.push_str(reason(-fd)); xxd_stop(mut c, name, 3) }
-        let _ = try { Sys.sys_dup2(fd, 1)? } catch { std.os.Errno { code } => code }
-        if fd != 1 { let _ = Sys.sys_close(fd) }
+        files_onto(mut c, fd, 1, name)
         c.shut = c.shut & ~2
     }
     if back { if list || little { xxd_stop(mut c, "Sorry, cannot revert this type of hexdump", 255) }; xxd_back(mut c, x); return true }

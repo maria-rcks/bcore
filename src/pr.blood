@@ -446,7 +446,7 @@ priv fn pr_files(mut c: Ctx, mut p: Pr, names: [std.bytes.Bytes], zone: Zone) ne
         if !std.bytes.eq(name, b"-") {
             fd = try { open_read(name)? } catch { std.os.Errno { code } => -code }
             if fd < 0 { if p.quiet { c.status = 1 } else { c.complain(quoted(name, false), -fd) }; continue }
-            if !p.merged { title = name.clone(); let l = cp_look_fd(fd); at = l.times[2]; nano = l.times[3] }
+            if !p.merged { title = name.clone(); let l = cp_look_fd(fd); if l.code != 0 { c.complain(quoted(name, false), l.code); let _ = Sys.sys_close(fd); continue }; at = l.times[2]; nano = l.times[3] }
         }
         // Standard input is one file, however often it is named.
         let same: Option<u64> = .None
