@@ -1,0 +1,254 @@
+/// `numfmt`: numbers from and to forms such as 1.5K, in fields of lines or on the command line.
+namespace bcore
+
+priv const NUMFMT_HELP: str = "Usage: numfmt [OPTION]... [NUMBER]...\nRewrite each NUMBER, or those in the lines of standard input.\n\n  --from=none|auto|si|iec|iec-i, --to=none|si|iec|iec-i  1K is 1000 or 1024, 1Ki always 1024\n  --from-unit=N, --to-unit=N  what one unit of the input and the output is\n  --field=LIST  which fields: 2, 3-, 1-4, -5, or - for all (1); -d, --delimiter=X  what separates them, instead of blanks\n  --header[=N]  leave the first lines alone; -z, --zero-terminated  lines end in a NUL\n  --format=FORM  as in printf, with one %f; --padding=N  a width, below 0 for left; --suffix=TEXT  behind each\n  --round=up|down|from-zero|towards-zero|nearest; --grouping; --debug\n  --invalid=abort|fail|warn|ignore  what to do about what is no number\n"
+
+priv struct Numfmt {
+    /// As `scale.c` has them: from, to, round, digits, from_unit, to_unit, behind, used, many.
+    how: [i64; 9] = [0, 0, 2, -1, 1, 1, 0, 0, 0], debug: bool = false
+    suffix: std.bytes.Bytes = std.bytes.Bytes.new(), before: std.bytes.Bytes = std.bytes.Bytes.new(), after: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The width, below 0 for left, with 0 for the one that a field had. `zeros` fills up behind the sign.
+    width: i64 = 0, zeros: u64 = 0, own_width: bool = false
+    delim: Option<u8> = .None, fields: Vec<CutRange> = [], eol: u8 = '\n', header: u64 = 0
+    /// 0 to stop at a wrong number, 1 to go on and end with status 2, 2 to only warn, 3 to say nothing.
+    wrong: u64 = 0, bad: bool = false, missed: bool = false, form: Option<std.bytes.Bytes> = .None, group: bool = false
+}
+
+pub fn numfmt(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "from", takes: .Value, id: 1 }, Long { name: "from-unit", takes: .Value, id: 2 }, Long { name: "to", takes: .Value, id: 3 }, Long { name: "to-unit", takes: .Value, id: 4 },
+        Long { name: "round", takes: .Value, id: 5 }, Long { name: "padding", takes: .Value, id: 6 }, Long { name: "suffix", takes: .Value, id: 7 }, Long { name: "grouping", takes: .Nothing, id: 8 },
+        Long { name: "delimiter", takes: .Value, id: 'd' }, Long { name: "field", takes: .Value, id: 9 }, Long { name: "debug", takes: .Nothing, id: 10 }, Long { name: "header", takes: .Maybe, id: 11 },
+        Long { name: "format", takes: .Value, id: 12 }, Long { name: "invalid", takes: .Value, id: 13 }, Long { name: "zero-terminated", takes: .Nothing, id: 'z' },
+    ]
+    let p = demand_part(c, 1, b"d:z", longs)
+    let n = Numfmt {}
+    let debug = false
+    let form_words: Option<std.bytes.Bytes> = .None
+    for h in p.hits {
+        let v = h.value.clone() ?? own(b"")
+        match h.id {
+            1 => { let .Some(k) = choice(mut c, v, ["none", "auto", "si", "iec", "iec-i"], "--from", 1) else { return true }; n.how[0] = k.to_i64() }
+            3 => { let .Some(k) = choice(mut c, v, ["none", "si", "iec", "iec-i"], "--to", 1) else { return true }; n.how[1] = if k == 0 { 0 } else { k.to_i64() + 1 } }
+            2 | 4 => {
+                let a = amount_of(v, "KMGTPEZYRQ")
+                // Here a letter alone means thousands, and only with an `i` behind it powers of 1024.
+                let plain = v.len() > 1 && v.byte(v.len() - 1) > '9' && v.byte(v.len() - 1) != 'i'
+                let text = v.clone()
+                if v.len() > 1 && v.byte(v.len() - 1) == 'i' { text.push_byte('B') } else if plain { text.push_byte('B') }
+                if text.len() > v.len() { a = amount_of(text, "KMGTPEZYRQ") }
+                if !a.good || a.minus || a.far || a.n == 0 || v.len() == 0 || v.byte(0) > '9' { return misread(mut c, "invalid unit size: ", v, 0) }
+                n.how[if h.id == 2 { 4 } else { 5 }] = a.n.to_i64()
+            }
+            5 => { let .Some(k) = choice(mut c, v, ["up", "down", "from-zero", "towards-zero", "nearest"], "--round", 1) else { return true }; n.how[2] = k.to_i64() }
+            6 => {
+                let a = amount_of(v, "")
+                if !a.good || a.far || a.n == 0 || a.n > 1 << 40 { return misread(mut c, "invalid padding value ", v, 0) }
+                n.width = if a.minus { 0 - a.n.to_i64() } else { a.n.to_i64() }
+                n.own_width = true
+            }
+            7 => { n.suffix = move v }
+            8 => n.group = true
+            'd' => { if v.len() > 1 { c.complain("the delimiter must be a single character", 0); return true }; n.delim = .Some(if v.len() == 0 { 0 } else { v.byte(0) }) }
+            9 => { if n.fields.len() > 0 { c.complain("multiple field specifications", 0); return true }; if !numfmt_fields(mut c, v, mut n.fields) { return true } }
+            10 => { debug = true; n.debug = true }
+            11 => {
+                n.header = 1
+                if h.value.is_some() { let a = amount_of(v, ""); if !a.good || a.minus || a.far || a.n == 0 { return misread(mut c, "invalid header value ", v, 0) }; n.header = a.n }
+            }
+            12 => { form_words = .Some(move v) }
+            13 => { let .Some(k) = choice(mut c, v, ["abort", "fail", "warn", "ignore"], "--invalid", 1) else { return true }; n.wrong = k }
+            _ => n.eol = 0
+        }
+    }
+    if p.broken { return refuse(mut c, 1, b"d:z", longs, NUMFMT_HELP, 1) }
+    if form_words is .Some(_) && n.group { c.complain("--grouping cannot be combined with --format", 0); return true }
+    if debug && n.how[0] == 0 && n.how[1] == 0 && !n.group && !n.own_width && form_words is .None { c.warn("no conversion option specified") }
+    if form_words is .Some(f) { if !numfmt_form(mut c, mut n, f) { return true } }
+    if n.group {
+        if n.how[1] != 0 { c.complain("grouping cannot be combined with --to", 0); return true }
+        if debug { c.warn("grouping has no effect in this locale") }
+    }
+    if n.fields.len() == 0 { n.fields.push(CutRange { lo: 1, hi: 1 }) }
+    if p.rest.len() > 0 {
+        if debug && n.header > 0 { c.warn("--header ignored with command-line input") }
+        for w in p.rest { numfmt_line(mut c, mut n, w); c.out.push_byte(n.eol); c.room() }
+    } else {
+        let r = Reader.new(0)
+        let seen: u64 = 0
+        let code: i32 = try {
+            while r.line(mut c, n.eol)? is .Some(l) {
+                seen += 1
+                let d = r.buf.view_range(l.from, l.to)
+                if seen <= n.header { c.put(d) } else { numfmt_line(mut c, mut n, d) }
+                if l.closed { c.out.push_byte(n.eol) }
+                c.room()
+            }
+            0
+        } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain("error reading input", code) }
+    }
+    if n.missed && debug { c.warn("failed to convert some of the input numbers") }
+    if n.bad { c.status = 2 }
+    true
+}
+
+/// `1,3-5`, `-2`, `4-` or `-`.
+priv fn numfmt_fields(mut c: Ctx, list: [u8], mut fields: Vec<CutRange>) -> bool needs { Sys, std.os.Libc } {
+    if std.bytes.eq(list, b"-") { fields.push(CutRange { lo: 1, hi: std.u64.MAX }); return true }
+    let at: u64 = 0
+    while at <= list.len() {
+        let end = at
+        while end < list.len() && list[end] != ',' && list[end] != ' ' && list[end] != '\t' { end += 1 }
+        let one = list[at..end]
+        let dash = std.bytes.find_byte(one, 0, one.len(), '-')
+        let lo: u64 = 0
+        let hi: u64 = 0
+        for side in [0u64, 1] {
+            if side == 1 && dash == one.len() { continue }
+            let text = if side == 0 { one[..dash] } else { one[dash + 1..] }
+            let digits = lines_digits(text, 0)
+            if digits < text.len() {
+                if text[digits] == '-' { return !usage(mut c, "invalid field range", 1) }
+                return !usage(mut c, named_text("invalid field value ", text[digits..]), 1)
+            }
+            let v: u64 = 0
+            if text.len() > 0 {
+                let a = amount_of(text, "")
+                if a.far || a.n == std.u64.MAX { let m = named_text("field number ", text); m.push_str(" is too large"); return !usage(mut c, m, 1) }
+                v = a.n
+                if v == 0 { return !usage(mut c, "fields are numbered from 1", 1) }
+            }
+            if side == 0 { lo = v } else { hi = v }
+        }
+        if one.len() == 0 { return !usage(mut c, "fields are numbered from 1", 1) }
+        if dash == one.len() { hi = lo } else {
+            if lo == 0 && hi == 0 { return !usage(mut c, "invalid range with no endpoint: -", 1) }
+            if lo == 0 { lo = 1 }
+            if hi == 0 { hi = std.u64.MAX }
+            if hi < lo { return !usage(mut c, "invalid decreasing range", 1) }
+        }
+        fields.push(CutRange { lo, hi })
+        at = end + 1
+    }
+    true
+}
+
+/// Takes a form such as `%-8.1f|` apart. False after a complaint.
+priv fn numfmt_form(mut c: Ctx, mut n: Numfmt, f: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let i: u64 = 0
+    while i < f.len() && !(f[i] == '%' && !(i + 1 < f.len() && f[i + 1] == '%')) { i += if f[i] == '%' { 2 } else { 1 } }
+    let whole = named_text("format ", f)
+    if i >= f.len() { whole.push_str(" has no % directive"); c.complain(whole, 0); return false }
+    // Only in front of the number are two of them one.
+    let k: u64 = 0
+    while k < i { n.before.push_byte(f[k]); k += if f[k] == '%' { 2 } else { 1 } }
+    i += 1
+    let zero = false
+    loop {
+        while i < f.len() && f[i] == ' ' { i += 1 }
+        if i < f.len() && f[i] == '\'' { n.group = true; i += 1; continue() }
+        if i < f.len() && f[i] == '0' { zero = true; i += 1; continue() }
+        break
+    }
+    let minus = i < f.len() && f[i] == '-'
+    if minus { i += 1 }
+    let end = lines_digits(f, i)
+    if end > i {
+        let a = amount_of(f[i..end], "")
+        if n.debug && n.own_width && a.n > 0 && !zero { c.warn("--format padding overriding --padding") }
+        if a.far || a.n > 1 << 31 { let _ = misread(mut c, "invalid format ", f, 0); return false }
+        // What is said here wins over --padding.
+        if minus { n.width = 0 - a.n.to_i64(); n.own_width = true; n.zeros = 0 } else if zero { n.zeros = a.n } else if a.n > 0 { n.width = a.n.to_i64(); n.own_width = true }
+    }
+    i = end
+    if i == f.len() { whole.push_str(" ends in %"); c.complain(whole, 0); return false }
+    if f[i] == '.' {
+        i += 1
+        end = lines_digits(f, i)
+        let a = amount_of(f[i..end], "")
+        if i < f.len() && (f[i] == '-' || f[i] == '+' || f[i] == ' ') || a.far { let _ = misread(mut c, "invalid precision in format ", f, 0); return false }
+        n.how[3] = if end > i { a.n.to_i64() } else { 0 }
+        i = end
+    }
+    if i >= f.len() || f[i] != 'f' { let m = named_text("invalid format ", f); m.push_str(", directive must be %[0]['][-][N][.][N]f"); c.complain(m, 0); return false }
+    i += 1
+    let rest = i
+    while i < f.len() {
+        if f[i] == '%' { if i + 1 < f.len() && f[i + 1] == '%' { i += 1 } else { whole.push_str(" has too many % directives"); c.complain(whole, 0); return false } }
+        i += 1
+    }
+    n.after = own(f[rest..])
+    true
+}
+
+priv fn numfmt_line(mut c: Ctx, mut n: Numfmt, d: [u8]) needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    let field: u64 = 0
+    loop {
+        field += 1
+        let from = at
+        if n.delim is .Some(x) { at = std.bytes.find_byte(d, at, d.len(), x) } else {
+            while at < d.len() && (d[at] == ' ' || d[at] == '\t' || d[at] == '\n') { at += 1 }
+            while at < d.len() && d[at] != ' ' && d[at] != '\t' && d[at] != '\n' { at += 1 }
+        }
+        let wanted = false
+        for f in n.fields { if field >= f.lo && field <= f.hi { wanted = true } }
+        if wanted { numfmt_field(mut c, mut n, d[from..at], field > 1) } else { c.out.push_bytes(d[from..at]) }
+        if at == d.len() { return }
+        // One blank belongs to the gap, whichever it was, the others to the next field.
+        c.out.push_byte(if n.delim is .None { ' ' } else { d[at] })
+        at += 1
+        continue()
+    }
+}
+
+priv fn numfmt_field(mut c: Ctx, mut n: Numfmt, all: [u8], later: bool) needs { Sys, std.os.Libc } {
+    let from: u64 = 0
+    while from < all.len() && (all[from] == ' ' || all[from] == '\t') { from += 1 }
+    let text = own(all[from..])
+    let whole = all.len()
+    if n.suffix.len() > 0 && all.len() > n.suffix.len() && text.len() >= n.suffix.len() && std.bytes.eq(text.view_range(text.len() - n.suffix.len(), text.len()), n.suffix) { text.truncate(text.len() - n.suffix.len()); whole -= n.suffix.len() }
+    let out = std.bytes.Bytes.zeroed(512)
+    let size = Sys.sys_scale_number(mut n.how, cpath(text), mut out.slice_mut(0, 512), 512)
+    if n.debug && n.how[8] != 0 && size != -1 && size != -3 { let m = named_text("large input value ", text); m.push_str(": possible precision loss"); c.warn(m) }
+    if size < 0 {
+        if n.wrong < 3 {
+            let m = std.bytes.Bytes.new()
+            if size == -1 { m = named_text("invalid number: ", text) }
+            else if size == -2 { m = named_text("value too large to be converted: ", text) }
+            else if size == -3 { m = named_text("invalid suffix in input: ", text) }
+            else if size == -4 { m = named_text("rejecting suffix in input: ", text); m.push_str(" (consider using --from)") }
+            else if size == -5 { m = named_text("missing 'i' suffix in input: ", text); m.push_str(" (e.g Ki/Mi/Gi)") }
+            else if size == -6 { m = named_text("invalid suffix in input ", text); m.push_str(": "); m.push_bytes(said(text.view_range(n.how[7].to_u64(), text.len()))) }
+            else { m.push_bytes(out.view_range(0, std.bytes.find_byte(out, 0, 512, 0))); if size == -7 { m.push_str(" (consider using --to)") } }
+            if n.wrong == 0 { c.complain(m, 0); c.finish(); Sys.sys_exit(2) }
+            c.warn(m)
+        }
+        n.missed = true
+        if n.wrong == 1 { n.bad = true }
+        c.out.push_bytes(all[..from])
+        c.out.push_bytes(text)
+        return
+    }
+    let shown = std.bytes.Bytes.new()
+    let number = out.view_range(0, size.to_u64())
+    let minus = number.len() > 0 && number[0] == '-'
+    // The letter of the scale comes on top.
+    let digits = number.len()
+    while digits > 0 && number[digits - 1] > '9' { digits -= 1 }
+    if n.zeros > digits {
+        if minus { shown.push_byte('-') }
+        for _k in digits..n.zeros { shown.push_byte('0') }
+        shown.push_bytes(number[(if minus { 1 } else { 0 })..])
+    } else { shown.push_bytes(number) }
+    shown.push_bytes(n.suffix)
+    let width = if n.own_width { n.width } else if n.delim is .None && (from > 0 || later) { whole.to_i64() } else { 0 }
+    let need: u64 = if width < 0 { (0 - width).to_u64() } else { width.to_u64() }
+    c.out.push_bytes(n.before)
+    if width > 0 { for _k in shown.len()..(if need > shown.len() { need } else { shown.len() }) { c.out.push_byte(' ') } }
+    c.out.push_bytes(shown)
+    if width < 0 { for _k in shown.len()..(if need > shown.len() { need } else { shown.len() }) { c.out.push_byte(' ') } }
+    c.out.push_bytes(n.after)
+    c.room()
+}

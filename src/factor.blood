@@ -1,0 +1,82 @@
+/// `factor`: the primes a number is made of.
+namespace bcore
+
+priv const FACTOR_HELP: str = "Usage: factor [OPTION] [NUMBER]...\nPrint the primes that make up each NUMBER, or each one in standard input.\n\n  -h, --exponents  p^e for a prime that comes e times\n"
+
+pub fn factor(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [Long { name: "exponents", takes: .Nothing, id: 'h' }]
+    let .Some(p) = demand(mut c, 1, b"h", longs, FACTOR_HELP, 1) else { return true }
+    let powers = p.hits.len() > 0
+    if p.rest.len() > 0 { for w in p.rest { factor_word(mut c, w, powers) }; return true }
+    let buf = std.bytes.Bytes.new()
+    // A word that goes on in the next read.
+    let word = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = try { fill(mut buf, 0, 65536)? } catch { std.os.Errno { code } => { c.complain("error reading input", code); return true } }
+        if n == 0 { break }
+        for b in buf.view_of() {
+            if b != '\n' && b != '\t' && b != ' ' { word.push_byte(b); continue }
+            if word.len() > 0 { factor_word(mut c, word, powers); word.clear() }
+        }
+        c.tick(0)
+        continue()
+    }
+    if word.len() > 0 { factor_word(mut c, word, powers) }
+    true
+}
+
+priv fn factor_word(mut c: Ctx, w: [u8], powers: bool) needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    while at < w.len() && std.bytes.is_space(w[at]) { at += 1 }
+    if at < w.len() && w[at] == '+' { at += 1 }
+    if at == w.len() || lines_digits(w, at) != w.len() {
+        let m = said(w)
+        m.push_str(" is not a valid positive integer")
+        c.complain(m, 0)
+        return
+    }
+    while at + 1 < w.len() && w[at] == '0' { at += 1 }
+    c.out.push_bytes(w[at..])
+    c.out.push_byte(':')
+    let n = Big.read(w[at..])
+    if !n.nothing() {
+        // Whatever has more than 128 bits loses its small primes first.
+        let last = std.bytes.Bytes.new()
+        let times: u64 = 0
+        let two = Big.read(b"340282366920938463463374607431768211456")
+        let d: u64 = 2
+        while big_order(n, two) >= 0 && d < 1 << 40 {
+            let by = Big.of(d.to_i64())
+            let (whole, rest) = big_over(n, by)
+            if rest.nothing() { factor_told(mut c, by.show(), powers, mut last, mut times); n = move whole; continue }
+            d += if d == 2 { 1 } else { 2 }
+        }
+        let (high, low) = big_over(n, Big.read(b"18446744073709551616"))
+        let parts: Vec<u64> = Vec.filled(256, 0)
+        let count = Sys.sys_factor_parts(count_of(low.show()) ?? 0, count_of(high.show()) ?? 0, mut parts)
+        for k in 0..count.to_u64() {
+            let v = parts[2 * k + 1]
+            let text = std.bytes.Bytes.new()
+            if v == 0 { text.push_u64(parts[2 * k]) } else {
+                let all = big_add(big_times(Big.read(factor_text(v)), Big.read(b"18446744073709551616")), Big.read(factor_text(parts[2 * k])), false)
+                text = all.show()
+            }
+            factor_told(mut c, text, powers, mut last, mut times)
+        }
+        if powers && times > 1 { c.out.push_byte('^'); c.out.push_u64(times) }
+    }
+    c.out.push_byte('\n')
+    c.room()
+}
+
+priv fn factor_text(n: u64) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_u64(n); b }
+
+/// Prints a prime, or with `powers` counts it if it is the one before.
+priv fn factor_told(mut c: Ctx, text: [u8], powers: bool, mut last: std.bytes.Bytes, mut times: u64) {
+    if powers && std.bytes.eq(last, text) { times += 1; return }
+    if powers && times > 1 { c.out.push_byte('^'); c.out.push_u64(times) }
+    c.out.push_byte(' ')
+    c.out.push_bytes(text)
+    last = own(text)
+    times = 1
+}

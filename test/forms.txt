@@ -602,3 +602,20 @@ dir
 dir -l dir
 vdir dir
 chgrp nosuch f1
+base32 lines
+base32 -w 5 f1
+basenc --base16 f1
+basenc --base64url lines
+basenc --z85 f1
+basenc -d --base32 f1
+factor 12 97 18446744073709551615
+factor -h 1024 x
+factor 340282366920938463463374607431768211455
+numfmt --to=iec 1 1024 1048576
+numfmt --from=si --format=%.2f 1.5K
+numfmt --field=2 --to=si --invalid=fail 'a 1000' x
+who f1
+who -H empty
+users empty
+pinky -l root nobody
+logname

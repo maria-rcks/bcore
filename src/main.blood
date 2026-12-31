@@ -10,7 +10,7 @@ priv fn truth(mut c: Ctx, status: u8) -> bool needs { Sys, std.os.Libc } {
 }
 
 /// Every name this program answers to, with a space around each.
-priv const MAIN_NAMES: str = " [ arch b2sum base64 basename cat chgrp chmod chown chroot cksum cmp comm cp cut date df dir dirname dnsdomainname domainname du echo env expand expr false fold groups head hostid hostname id install join link ln ls md5sum mkdir mkfifo mknod mktemp mv nice nisdomainname nl nohup nproc od paste pathchk printenv printf pwd readlink realpath rev rm rmdir seq sha1sum sha224sum sha256sum sha384sum sha512sum shasum shuf sleep sort split stat sum sync tac tail tee test timeout touch tr true truncate tsort tty uname unexpand uniq unlink vdir wc which whoami xargs yes ypdomainname "
+priv const MAIN_NAMES: str = " [ arch b2sum base32 base64 basename basenc cat chgrp chmod chown chroot cksum cmp comm cp cut date df dir dirname dnsdomainname domainname du echo env expand expr factor false fold groups head hostid hostname id install join link ln logname ls md5sum mkdir mkfifo mknod mktemp mv nice nisdomainname nl nohup nproc numfmt od paste pathchk pinky printenv printf pwd readlink realpath rev rm rmdir seq sha1sum sha224sum sha256sum sha384sum sha512sum shasum shuf sleep sort split stat sum sync tac tail tee test timeout touch tr true truncate tsort tty uname unexpand uniq unlink users vdir wc which who whoami xargs yes ypdomainname "
 
 pub fn main() -> u8 {
     provide { std.sys.Host, Sys, std.os.Libc } {
@@ -97,8 +97,10 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "[" => test_run(mut c, true)
         "arch" => arch(mut c)
         "b2sum" => sums(mut c, .Blake2)
+        "base32" => base32(mut c)
         "base64" => base64(mut c)
         "basename" => basename(mut c)
+        "basenc" => basenc(mut c)
         "cat" => cat(mut c)
         "chgrp" => chown(mut c)
         "chmod" => chmod(mut c)
@@ -120,6 +122,7 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "env" => env(mut c)
         "expand" => expand(mut c)
         "expr" => expr(mut c)
+        "factor" => factor(mut c)
         "false" => truth(mut c, 1)
         "fold" => fold(mut c)
         "groups" => groups(mut c)
@@ -131,6 +134,7 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "join" => join(mut c)
         "link" => link(mut c)
         "ln" => ln(mut c)
+        "logname" => logname(mut c)
         "ls" => ls(mut c)
         "md5sum" => sums(mut c, .Md5)
         "mkdir" => mkdir(mut c)
@@ -143,9 +147,11 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "nl" => nl(mut c)
         "nohup" => nohup(mut c)
         "nproc" => nproc(mut c)
+        "numfmt" => numfmt(mut c)
         "od" => od(mut c)
         "paste" => paste(mut c)
         "pathchk" => pathchk(mut c)
+        "pinky" => pinky(mut c)
         "printenv" => printenv(mut c)
         "printf" => printf(mut c)
         "pwd" => pwd(mut c)
@@ -183,9 +189,11 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "unexpand" => unexpand(mut c)
         "uniq" => uniq(mut c)
         "unlink" => unlink(mut c)
+        "users" => users(mut c)
         "vdir" => ls(mut c)
         "wc" => wc(mut c)
         "which" => which(mut c)
+        "who" => who(mut c)
         "whoami" => whoami(mut c)
         "xargs" => xargs(mut c)
         "yes" => yes(mut c)

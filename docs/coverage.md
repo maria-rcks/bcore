@@ -1,6 +1,6 @@
 # What bcore answers
 
-Every call of its 96 names: `arch` `b2sum` `base64` `basename` `cat` `chgrp` `chmod` `chown` `chroot` `cksum` `cmp` `comm` `cp` `cut` `date` `df` `dir` `dirname` `dnsdomainname` `domainname` `du` `echo` `env` `expand` `expr` `false` `fold` `groups` `head` `hostid` `hostname` `id` `install` `join` `link` `ln` `ls` `md5sum` `mkdir` `mkfifo` `mknod` `mktemp` `mv` `nice` `nisdomainname` `nl` `nohup` `nproc` `od` `paste` `pathchk` `printenv` `printf` `pwd` `readlink` `realpath` `rev` `rm` `rmdir` `seq` `sha1sum` `sha224sum` `sha256sum` `sha384sum` `sha512sum` `shasum` `shuf` `sleep` `sort` `split` `stat` `sum` `sync` `tac` `tail` `tee` `test` `timeout` `touch` `tr` `true` `truncate` `tsort` `tty` `uname` `unexpand` `uniq` `unlink` `vdir` `wc` `which` `whoami` `xargs` `yes` `ypdomainname` and `[`. It never starts another program in their place, whatever is or isn't in `/usr/bin`. What a tool is there to start, such as the command of `xargs`, the program of `sort --compress-program`, `strip` for `install -s` or the filter of `split`, it does start.
+Every call of its 104 names: `arch` `b2sum` `base32` `base64` `basename` `basenc` `cat` `chgrp` `chmod` `chown` `chroot` `cksum` `cmp` `comm` `cp` `cut` `date` `df` `dir` `dirname` `dnsdomainname` `domainname` `du` `echo` `env` `expand` `expr` `factor` `false` `fold` `groups` `head` `hostid` `hostname` `id` `install` `join` `link` `ln` `logname` `ls` `md5sum` `mkdir` `mkfifo` `mknod` `mktemp` `mv` `nice` `nisdomainname` `nl` `nohup` `nproc` `numfmt` `od` `paste` `pathchk` `pinky` `printenv` `printf` `pwd` `readlink` `realpath` `rev` `rm` `rmdir` `seq` `sha1sum` `sha224sum` `sha256sum` `sha384sum` `sha512sum` `shasum` `shuf` `sleep` `sort` `split` `stat` `sum` `sync` `tac` `tail` `tee` `test` `timeout` `touch` `tr` `true` `truncate` `tsort` `tty` `uname` `unexpand` `uniq` `unlink` `users` `vdir` `wc` `which` `who` `whoami` `xargs` `yes` `ypdomainname` and `[`. It never starts another program in their place, whatever is or isn't in `/usr/bin`. What a tool is there to start, such as the command of `xargs`, the program of `sort --compress-program`, `strip` for `install -s` or the filter of `split`, it does start.
 
 **Texts.** Messages are in English, in the words of GNU 9.7, and `--help` is a short text of bcore's own. Texts are in the order of their bytes in every locale, as in `C` and `C.UTF-8`. Of the locale only its character set counts: whether its name ends in `UTF-8`.
 
@@ -23,6 +23,10 @@ Every call of its 96 names: `arch` `b2sum` `base64` `basename` `cat` `chgrp` `ch
 `rev` keeps the end of every line. The one in Debian joins a line of exactly 8191 letters with the next one.
 
 `install link link`, where the link leads to a file, says that both are the same file. GNU's removes the link and then can't find it.
+
+`who`, `users` and `pinky` read the sessions that systemd keeps, like Debian's. Where there is no such folder they read `/var/run/utmp`, where Debian's show nobody.
+
+A blank behind a number that `numfmt` may not scale makes GNU's read on past the end of the word. bcore stops there.
 
 `cp`, `mv`, `rm`, `chmod` and `chown` go about 17,000 folders deep and report what lies below that as an error.
 

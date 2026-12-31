@@ -22,6 +22,7 @@ An answer has to be the original's, byte for byte: output, messages, exit status
 | `regex`, `big` | patterns for `expr`, `nl` and `tac`, and numbers of any length |
 | `number.c` | numbers with a fraction |
 | `host.c` | what `hostname` asks the C library's resolver |
+| `factor.c`, `scale.c` | the primes of a number, and the numbers of `numfmt` |
 | `fast` | engines that work on large blocks |
 | `sys` | the calls to the C library |
 | `memory.c` | copying, and large blocks of memory, in place of the C library's. Blood ends a program that is refused memory, so whatever can do with less asks `sys_memory_there` first, and a large block that is refused comes out of the program's own room. `sys_memory_ahead` has large blocks filled at once, so its size has to be counted, never guessed from the beginning of the input |

@@ -1,0 +1,430 @@
+/// Who is logged in: `who`, `users`, `pinky` and `logname`. Sessions come from systemd's folder where there is one, and otherwise from the
+/// file that utmp(5) describes, as do those of any file that is named.
+namespace bcore
+
+priv const WHO_HELP: str = "Usage: who [OPTION]... [FILE | WORD1 WORD2]\nPrint who is logged in, or was, as FILE has it. With two words, as in who am i, only you: that is -m.\n\n  -a, --all  as -b -d --login -p -r -t -T -u; -b, --boot  when the system started; -d, --dead  what has ended\n  -H, --heading  titles; -l, --login  terminals that wait for a login; -m  only this terminal\n  -p, --process  what init started; -q, --count  only names and how many; -r, --runlevel; -t, --time  changes of the clock\n  -s, --short (default); -T, -w, --mesg, --message, --writable  + where messages are taken, - where not\n  -u, --users  how long they were idle, and the process; --lookup  names of hosts by DNS\n"
+priv const USERS_HELP: str = "Usage: users [FILE]\nPrint the names of those who are logged in, or were, as FILE has it.\n"
+priv const LOGNAME_HELP: str = "Usage: logname\nPrint the name you logged in with.\n"
+priv const PINKY_HELP: str = "Usage: pinky [OPTION]... [USER]...\nPrint who is logged in, of all or only of each USER.\n\n  -s  short (default); -f  without titles; -w  without full names; -i  nor hosts; -q  nor idle times\n  -l  facts about each USER: -b  without folder and shell; -h  without ~/.project; -p  without ~/.plan\n      --lookup  names of hosts by DNS\n"
+
+/// One entry, with the numbers of utmp(5) for its kind: 1 run level, 2 start, 3 and 4 clock, 5 started by init, 6 waits for a login,
+/// 7 a user, 8 ended.
+priv struct Login { kind: u64, pid: i64, line: std.bytes.Bytes, id: std.bytes.Bytes, user: std.bytes.Bytes, host: std.bytes.Bytes, time: i64, ended: i64 = 0, left: i64 = 0 }
+
+priv fn login_text(d: [u8], from: u64, size: u64) -> std.bytes.Bytes { own(d[from..std.bytes.find_byte(d, from, from + size, 0)]) }
+
+priv fn login_number(d: [u8], at: u64, size: u64) -> i64 {
+    let v: u64 = 0
+    for k in 0..size { v = v | d[at + k].to_u64() << (8 * k) }
+    let sign: u64 = 1 << (size * 8 - 1)
+    if v & sign != 0 { v.to_i64() - (sign << 1).to_i64() } else { v.to_i64() }
+}
+
+/// The records of a file. One that isn't there has none.
+priv fn login_file(path: [u8]) -> Vec<Login> needs { Sys, std.os.Libc } {
+    let all: Vec<Login> = []
+    let fd = files_open(HERE, path, O_RDONLY, 0)
+    if fd < 0 { return all }
+    let b = std.bytes.Bytes.new()
+    let _ = try { while fill_more(mut b, fd, 65536)? > 0 {}; 0 } catch { std.os.Errno { code } => code }
+    let _ = Sys.sys_close(fd)
+    let at: u64 = 0
+    while at + 384 <= b.len() {
+        let d = b.view_range(at, at + 384)
+        all.push(Login {
+            kind: login_number(d, 0, 2).to_u64(), pid: login_number(d, 4, 4), line: login_text(d, 8, 32), id: login_text(d, 40, 4), user: login_text(d, 44, 32), host: login_text(d, 76, 256)
+            ended: login_number(d, 332, 2), left: login_number(d, 334, 2), time: login_number(d, 340, 4)
+        })
+        at += 384
+    }
+    all
+}
+
+/// When the system started, in seconds.
+priv fn login_boot() -> i64 needs { Sys, std.os.Libc } {
+    let now = std.os.Timespec { sec: 0, nsec: 0 }
+    let up = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = clock_now(0, mut now)
+    let _ = clock_now(7, mut up)
+    now.sec - up.sec - (if now.nsec < up.nsec { 1 } else { 0 })
+}
+
+/// The value behind `KEY=` in a session's file.
+priv fn login_value(d: [u8], key: str) -> std.bytes.Bytes {
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if end - at > key.len() && std.bytes.starts_with(d[at..end], key) && d[at + key.len()] == '=' { return own(d[at + key.len() + 1..end]) }
+        at = end + 1
+    }
+    std.bytes.Bytes.new()
+}
+
+priv fn login_now() -> Vec<Login> needs { Sys, std.os.Libc } {
+    let dir = files_open(HERE, "/run/systemd/sessions", O_RDONLY | O_DIRECTORY, 0)
+    if dir < 0 { return login_file("/var/run/utmp") }
+    let batch = std.bytes.Bytes.new()
+    let names = files_names(dir, mut batch)
+    let ids: Vec<std.bytes.Bytes> = []
+    for n in names.all { let name = names.text.view_range(n.at, n.end - 1); if std.bytes.find_byte(name, 0, name.len(), '.') == name.len() { ids.push(own(name)) } }
+    ids.sort_by { (a: std.bytes.Bytes, b: std.bytes.Bytes) -> Ordering => std.bytes.cmp(a, b) }
+    let none = std.bytes.Bytes.new()
+    let all: Vec<Login> = [Login { kind: 2, pid: 0, line: own(b"~"), id: own(b"~~"), user: own(b"reboot"), host: none.clone(), time: login_boot() }]
+    for id in ids {
+        let fd = files_open(dir, id, O_RDONLY, 0)
+        if fd < 0 { continue }
+        let b = std.bytes.Bytes.new()
+        let _ = try { while fill_more(mut b, fd, 4096)? > 0 {}; 0 } catch { std.os.Errno { code } => code }
+        let _ = Sys.sys_close(fd)
+        let class = login_value(b, "CLASS")
+        if class.len() < 4 || !std.bytes.starts_with(class, b"user") { continue }
+        // One without a terminal goes by its seat.
+        let line = login_value(b, "TTY")
+        if line.len() == 0 { line = login_value(b, "SEAT") }
+        let host = login_value(b, "REMOTE_HOST")
+        if host.len() == 0 { host = login_value(b, "DISPLAY") }
+        let user = login_value(b, "USER")
+        if line.len() == 0 || user.len() == 0 { continue }
+        all.push(Login { kind: 7, pid: (count_of(login_value(b, "LEADER")) ?? 0).to_i64(), line: move line, id: std.bytes.Bytes.new(), user: move user, host: move host, time: ((count_of(login_value(b, "REALTIME")) ?? 0) / 1000000).to_i64() })
+    }
+    let _ = Sys.sys_close(dir)
+    all
+}
+
+priv fn login_when(z: Zone, at: i64) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    if zone_parts(z, at, 0) is .Some(d) { let _ = date_format(mut out, if login_posix() { "%b %e %H:%M" } else { "%Y-%m-%d %H:%M" }, d) }
+    out
+}
+
+/// Whether times are to look as POSIX has them, which is so in no locale at all.
+priv fn login_posix() -> bool needs { Sys, std.os.Libc } {
+    for name in ["LC_ALL\0", "LC_TIME\0", "LANG\0"] {
+        let v = env_get(name) ?? std.bytes.Bytes.new()
+        if v.len() > 0 { return std.bytes.eq(v, b"C") || std.bytes.eq(v, b"POSIX") }
+    }
+    true
+}
+
+/// Whether others may write to a terminal, as `+`, `-` or `?`, and since when nobody has used it, or -1.
+priv fn login_line(line: [u8], mut idle: i64) -> u8 needs { Sys, std.os.Libc } {
+    let path = if line.len() > 0 && line[0] == '/' { own(line) } else { own(b"/dev/") }
+    if path.len() == 5 { path.push_bytes(line) }
+    let a = cp_look(HERE, cpath(path), 0)
+    idle = -1
+    if a.code != 0 || line.len() == 0 { return '?' }
+    let now = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = clock_now(0, mut now)
+    if a.times[0] > login_boot() { idle = if now.sec > a.times[0] { now.sec - a.times[0] } else { 0 } }
+    if a.mode & 0x10 != 0 { '+' } else { '-' }
+}
+
+priv fn login_clock(mut b: std.bytes.Bytes, seconds: i64) {
+    let h = seconds / 3600
+    let m = seconds / 60 % 60
+    if h < 10 { b.push_byte('0') }
+    b.push_i64(h)
+    b.push_byte(':')
+    if m < 10 { b.push_byte('0') }
+    b.push_i64(m)
+}
+
+/// Fills up with blanks to `width` from `from` on.
+priv fn login_pad(mut b: std.bytes.Bytes, from: u64, width: u64) { while b.len() < from + width { b.push_byte(' ') } }
+
+/// The part of a host before a display is looked up if asked.
+priv fn login_host(host: [u8], lookup: bool) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    if !lookup || host.len() == 0 || host[0] == ':' { return own(host) }
+    let end = std.bytes.find_byte(host, 0, host.len(), ':')
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let n = Sys.sys_host_look(cpath(host[..end]), mut buf.slice_mut(0, 1024), 1024, 0)
+    let out = if n > 0 { own(buf.view_range(0, n.to_u64())) } else { own(host[..end]) }
+    out.push_bytes(host[end..])
+    out
+}
+
+priv struct Who { mesg: bool = false, idle: bool = false, exit: bool = false, short: bool = true, zone: Zone }
+
+/// A line of the table. Blanks at its end don't show.
+priv fn who_line(mut c: Ctx, w: Who, user: [u8], mark: u8, line: [u8], time: [u8], idle: [u8], pid: [u8], note: [u8], exit: [u8]) needs { Sys, std.os.Libc } {
+    let b = own(user)
+    login_pad(mut b, 0, 8)
+    if w.mesg { b.push_byte(' '); b.push_byte(mark) }
+    b.push_byte(' ')
+    let at = b.len()
+    b.push_bytes(line)
+    login_pad(mut b, at, 12)
+    b.push_byte(' ')
+    at = b.len()
+    b.push_bytes(time)
+    login_pad(mut b, at, if login_posix() { 12 } else { 16 })
+    if w.idle && !w.short { b.push_byte(' '); at = b.len(); b.push_bytes(idle); login_pad(mut b, at, 6) }
+    if !w.short { b.push_byte(' '); for _k in pid.len()..(if pid.len() < 10 { 10 } else { pid.len() }) { b.push_byte(' ') }; b.push_bytes(pid) }
+    b.push_byte(' ')
+    at = b.len()
+    b.push_bytes(note)
+    if w.exit { login_pad(mut b, at, 8); b.push_byte(' '); b.push_bytes(exit) }
+    while b.len() > 0 && b.byte(b.len() - 1) == ' ' { b.truncate(b.len() - 1) }
+    b.push_byte('\n')
+    c.put(b)
+}
+
+pub fn who(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "all", takes: .Nothing, id: 'a' }, Long { name: "boot", takes: .Nothing, id: 'b' }, Long { name: "count", takes: .Nothing, id: 'q' }, Long { name: "dead", takes: .Nothing, id: 'd' },
+        Long { name: "heading", takes: .Nothing, id: 'H' }, Long { name: "login", takes: .Nothing, id: 'l' }, Long { name: "lookup", takes: .Nothing, id: 1 }, Long { name: "message", takes: .Nothing, id: 'T' },
+        Long { name: "mesg", takes: .Nothing, id: 'T' }, Long { name: "process", takes: .Nothing, id: 'p' }, Long { name: "runlevel", takes: .Nothing, id: 'r' }, Long { name: "short", takes: .Nothing, id: 's' },
+        Long { name: "time", takes: .Nothing, id: 't' }, Long { name: "users", takes: .Nothing, id: 'u' }, Long { name: "writable", takes: .Nothing, id: 'T' },
+    ]
+    let .Some(p) = demand(mut c, 1, b"abdlmpqrstuwHT", longs, WHO_HELP, 1) else { return true }
+    let w = Who { zone: zone_load(env_get("TZ\0")) }
+    // Which of the kinds are wanted.
+    let want: [bool; 9] = [false; 9]
+    let some = false
+    let count = false
+    let heads = false
+    let mine = false
+    let lookup = false
+    for h in p.hits {
+        match h.id {
+            'a' => { want = [true; 9]; some = true; w.idle = true; w.exit = true; w.mesg = true; w.short = false }
+            'b' => { want[2] = true; some = true; w.short = false }
+            'd' => { want[8] = true; some = true; w.idle = true; w.exit = true; w.short = false }
+            'l' => { want[6] = true; some = true; w.idle = true; w.short = false }
+            'p' => { want[5] = true; some = true; w.short = false }
+            'r' => { want[1] = true; some = true; w.idle = true; w.short = false }
+            't' => { want[3] = true; some = true; w.short = false }
+            'u' => { want[7] = true; some = true; w.idle = true; w.short = false }
+            'q' => count = true
+            'H' => heads = true
+            'm' => mine = true
+            's' => w.short = true
+            1 => lookup = true
+            _ => w.mesg = true
+        }
+    }
+    if !some { want[7] = true; w.short = true }
+    if w.exit { w.short = false }
+    if p.rest.len() > 2 { return extra(mut c, p.rest[2], 1) }
+    if p.rest.len() == 2 { mine = true }
+    let all = if p.rest.len() == 1 { login_file(p.rest[0]) } else { login_now() }
+    if count {
+        let n: u64 = 0
+        for l in all { if l.kind == 7 && l.user.len() > 0 { if n > 0 { c.out.push_byte(' ') }; c.out.push_bytes(l.user); n += 1 } }
+        c.out.push_str("\n# users=")
+        c.out.push_u64(n)
+        c.out.push_byte('\n')
+        return true
+    }
+    if heads { who_line(mut c, w, b"NAME", ' ', b"LINE", b"TIME", b"IDLE", b"PID", b"COMMENT", b"EXIT") }
+    let here = std.bytes.Bytes.new()
+    if mine { let .Some(name) = tty_name(0) else { return true }; if Sys.sys_isatty(0) != 1 { return true }; here = if std.bytes.starts_with(name, b"/dev/") { own(name.view_range(5, name.len())) } else { name } }
+    for l in all {
+        if mine && !std.bytes.eq(l.line, here) { continue }
+        let time = login_when(w.zone, l.time)
+        let pid = std.bytes.Bytes.new()
+        pid.push_i64(l.pid)
+        let id = own(b"id=")
+        id.push_bytes(l.id)
+        if l.kind == 7 && l.user.len() > 0 {
+            if !want[7] { continue }
+            let quiet: i64 = 0
+            let mark = login_line(l.line, mut quiet)
+            let idle = own(b"  ?")
+            if quiet >= 0 { idle = std.bytes.Bytes.new(); if quiet < 60 { idle.push_str("  .  ") } else if quiet < 86400 { login_clock(mut idle, quiet) } else { idle.push_str(" old ") } }
+            let host = std.bytes.Bytes.new()
+            if l.host.len() > 0 { host.push_byte('('); host.push_bytes(login_host(l.host, lookup)); host.push_byte(')') }
+            who_line(mut c, w, l.user, mark, l.line, time, idle, pid, host, b"")
+        } else if l.kind == 1 && want[1] {
+            let level = own(b"run-level ")
+            level.push_byte((l.pid & 255).to_u8())
+            let last = l.pid >> 8 & 255
+            let note = std.bytes.Bytes.new()
+            if last > 0 { note.push_str("last="); note.push_byte(if last == 'N' { 'S' } else { last.to_u8() }) }
+            who_line(mut c, w, b"", ' ', level, time, b"", b"", note, b"")
+        } else if l.kind == 2 && want[2] { who_line(mut c, w, b"", ' ', b"system boot", time, b"", b"", b"", b"") }
+        else if l.kind == 3 && want[3] { who_line(mut c, w, b"", ' ', b"clock change", time, b"", b"", b"", b"") }
+        else if l.kind == 5 && want[5] { who_line(mut c, w, b"", ' ', l.line, time, b"", pid, id, b"") }
+        else if l.kind == 6 && want[6] { who_line(mut c, w, b"LOGIN", ' ', l.line, time, b"", pid, id, b"") }
+        else if l.kind == 8 && want[8] {
+            let end = own(b"term=")
+            end.push_i64(l.ended)
+            end.push_str(" exit=")
+            end.push_i64(l.left)
+            who_line(mut c, w, b"", ' ', l.line, time, b"", pid, id, end)
+        }
+    }
+    true
+}
+
+pub fn users(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let none: [Long; 0] = []
+    let .Some(p) = demand(mut c, 1, b"", none, USERS_HELP, 1) else { return true }
+    if p.rest.len() > 1 { return extra(mut c, p.rest[1], 1) }
+    let names: Vec<std.bytes.Bytes> = []
+    for l in if p.rest.len() == 1 { login_file(p.rest[0]) } else { login_now() } { if l.kind == 7 && l.user.len() > 0 { names.push(l.user.clone()) } }
+    names.sort_by { (a: std.bytes.Bytes, b: std.bytes.Bytes) -> Ordering => std.bytes.cmp(a, b) }
+    for k in 0..names.len() { if k > 0 { c.out.push_byte(' ') }; c.out.push_bytes(names[k]) }
+    if names.len() > 0 { c.out.push_byte('\n') }
+    true
+}
+
+pub fn logname(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let none: [Long; 0] = []
+    let .Some(p) = demand(mut c, 1, b"", none, LOGNAME_HELP, 1) else { return true }
+    if p.rest.len() > 0 { return extra(mut c, p.rest[0], 1) }
+    let fd = files_open(HERE, "/proc/self/loginuid", O_RDONLY, 0)
+    let text = std.bytes.Bytes.new()
+    if fd >= 0 { let _ = try { fill(mut text, fd, 32)? } catch { std.os.Errno { .. } => 0 }; let _ = Sys.sys_close(fd) }
+    let uid = count_of(text.view_range(0, lines_digits(text, 0))) ?? CHOWN_KEEP
+    if uid != CHOWN_KEEP {
+        let all: Vec<IdEntry> = []
+        local_entries(mut c, mut all, false)
+        for u in all { if u.number == uid { c.out.push_bytes(u.name); c.out.push_byte('\n'); return true } }
+    } else if Sys.sys_isatty(0) == 1 && tty_name(0) is .Some(name) {
+        for l in login_file("/var/run/utmp") {
+            if (l.kind == 6 || l.kind == 7) && name.len() > 5 && std.bytes.eq(name.view_range(5, name.len()), l.line) { c.out.push_bytes(l.user); c.out.push_byte('\n'); return true }
+        }
+    }
+    c.complain("no login name", 0)
+    true
+}
+
+/// The seven fields of an account.
+priv fn pinky_account(mut c: Ctx, user: [u8]) -> Option<Vec<std.bytes.Bytes>> needs { Sys, std.os.Libc } {
+    let fd = files_open(HERE, "/etc/passwd", O_RDONLY, 0)
+    if fd < 0 { return .None }
+    defer { let _ = Sys.sys_close(fd) }
+    let r = Reader.new(fd)
+    while (try { r.line(mut c, '\n')? } catch { std.os.Errno { .. } => .None }) is .Some(l) {
+        let d = r.buf.view_range(l.from, l.to)
+        let parts: Vec<std.bytes.Bytes> = []
+        let at: u64 = 0
+        while at <= d.len() { let end = std.bytes.find_byte(d, at, d.len(), ':'); parts.push(own(d[at..end])); at = end + 1 }
+        if parts.len() < 7 || !std.bytes.eq(parts[0], user) { continue }
+        // The full name ends at a comma, and `&` in it is the name of the account with a capital.
+        let full = std.bytes.Bytes.new()
+        for b in parts[4].view_range(0, std.bytes.find_byte(parts[4], 0, parts[4].len(), ',')) {
+            if b != '&' { full.push_byte(b); continue }
+            let from = full.len()
+            full.push_bytes(user)
+            if full.len() > from { let first = join_capital(user[0]); full.truncate(from); full.push_byte(first); full.push_bytes(user[1..]) }
+        }
+        parts[4] = move full
+        return .Some(move parts)
+    }
+    .None
+}
+
+pub fn pinky(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [Long { name: "lookup", takes: .Nothing, id: 1 }]
+    let .Some(p) = demand(mut c, 1, b"sfwiqbhlp", longs, PINKY_HELP, 1) else { return true }
+    let long = false
+    let heads = true
+    let names = true
+    let hosts = true
+    let idle = true
+    let home = true
+    let project = true
+    let plan = true
+    let lookup = false
+    for h in p.hits {
+        match h.id {
+            's' => long = false
+            'l' => long = true
+            'f' => heads = false
+            'w' => names = false
+            'i' => { names = false; hosts = false }
+            'q' => { names = false; hosts = false; idle = false }
+            'h' => project = false
+            'p' => plan = false
+            'b' => home = false
+            _ => lookup = true
+        }
+    }
+    if long {
+        if p.rest.len() == 0 { return usage(mut c, "no username specified; at least one must be specified when using -l", 1) }
+        for u in p.rest { pinky_long(mut c, u, home, project, plan) }
+        return true
+    }
+    let posix = login_posix()
+    if heads {
+        let b = own(b"Login   ")
+        if names { b.push_str(" Name               ") }
+        b.push_str("  TTY     ")
+        if idle { b.push_str(" Idle  ") }
+        b.push_str(" When")
+        login_pad(mut b, b.len() - 4, if posix { 12 } else { 16 })
+        if hosts { b.push_str(" Where") }
+        b.push_byte('\n')
+        c.put(b)
+    }
+    let zone = zone_load(env_get("TZ\0"))
+    for l in login_now() {
+        if l.kind != 7 || l.user.len() == 0 { continue }
+        let wanted = p.rest.len() == 0
+        for u in p.rest { if std.bytes.eq(u, l.user) { wanted = true } }
+        if !wanted { continue }
+        let quiet: i64 = 0
+        let mark = login_line(l.line, mut quiet)
+        let b = l.user.clone()
+        login_pad(mut b, 0, 8)
+        if names {
+            b.push_byte(' ')
+            let at = b.len()
+            if pinky_account(mut c, l.user) is .Some(a) { b.push_bytes(a[4].view_range(0, if a[4].len() < 19 { a[4].len() } else { 19 })) } else { b.push_str("        ???") }
+            login_pad(mut b, at, 19)
+        }
+        b.push_byte(' ')
+        b.push_byte(if mark == '+' { ' ' } else if mark == '-' { '*' } else { '?' })
+        let at = b.len()
+        b.push_bytes(l.line.view_range(0, if l.line.len() < 8 { l.line.len() } else { 8 }))
+        login_pad(mut b, at, 8)
+        if idle {
+            b.push_byte(' ')
+            at = b.len()
+            if quiet < 0 { b.push_str("?????") } else if quiet >= 60 { if quiet < 86400 { login_clock(mut b, quiet) } else { b.push_i64(quiet / 86400); b.push_byte('d') } }
+            login_pad(mut b, at, 6)
+        }
+        b.push_byte(' ')
+        b.push_bytes(login_when(zone, l.time))
+        if hosts && l.host.len() > 0 { b.push_byte(' '); b.push_bytes(login_host(l.host, lookup)) }
+        b.push_byte('\n')
+        c.put(b)
+    }
+    true
+}
+
+priv fn pinky_long(mut c: Ctx, user: [u8], home: bool, project: bool, plan: bool) needs { Sys, std.os.Libc } {
+    let b = own(b"Login name: ")
+    b.push_bytes(user)
+    login_pad(mut b, 12, 28)
+    b.push_str("In real life: ")
+    let .Some(a) = pinky_account(mut c, user) else { b.push_str(" ???\n"); c.put(b); return }
+    b.push_byte(' ')
+    b.push_bytes(a[4])
+    b.push_byte('\n')
+    if home {
+        let at = b.len()
+        b.push_str("Directory: ")
+        b.push_bytes(a[5])
+        login_pad(mut b, at + 11, 29)
+        b.push_str("Shell: ")
+        b.push_byte(' ')
+        b.push_bytes(a[6])
+        b.push_byte('\n')
+    }
+    c.put(b)
+    for k in 0..2 {
+        if k == 0 && !project || k == 1 && !plan { continue }
+        let path = a[5].clone()
+        files_join(mut path, if k == 0 { ".project" } else { ".plan" })
+        let fd = files_open(HERE, path, O_RDONLY, 0)
+        if fd < 0 { continue }
+        c.put(if k == 0 { "Project: " } else { "Plan:\n" })
+        let buf = std.bytes.Bytes.new()
+        let _ = try { while fill(mut buf, fd, 65536)? > 0 { c.put(buf) }; 0 } catch { std.os.Errno { code } => code }
+        let _ = Sys.sys_close(fd)
+    }
+    c.out.push_byte('\n')
+}
