@@ -19,7 +19,7 @@ pub fn count_words(d: [u8], from: u64, ascii: bool, count_lines: bool, mut words
     while at + 64 <= d.len() {
         let a = std.simd.u8x32.load_slice(d, at)
         let b = std.simd.u8x32.load_slice(d, at + 32)
-        if ascii && (gap_high(a) | gap_high(b)) != 0 { break }
+        if ascii && gap_high(a | b) != 0 { break }
         let gaps = gap_mask(a).to_u64() | gap_mask(b).to_u64() << 32
         found += (~gaps & (gaps << 1 | before)).popcount()
         before = gaps >> 63
@@ -46,7 +46,8 @@ pub fn count_words(d: [u8], from: u64, ascii: bool, count_lines: bool, mut words
 
 @inline
 priv fn gap_mask(v: simd<u8, 32>) -> u32 {
-    (v == std.simd.u8x32.splat(' ')).bitmask() | (v == std.simd.u8x32.splat(0xa0)).bitmask() | std.simd.u8x32.in_range(v, 9, 13).bitmask()
+    // Joined as vectors: Blood 0.0.28 moves each mask of its own out of the vector unit.
+    ((v == std.simd.u8x32.splat(' ')) | (v == std.simd.u8x32.splat(0xa0)) | std.simd.u8x32.in_range(v, 9, 13)).bitmask()
 }
 
 /// The bytes of 128 or more.
