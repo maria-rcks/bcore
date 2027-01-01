@@ -1,7 +1,7 @@
-/// `zgrep`, `zcmp`, `zdiff`, `zless` and `zmore`: tools that look into files packed by gzip or xz, and into others as they are.
+/// `zgrep`, `zcmp`, `zdiff`, `zless` and `zmore`: tools that look into files packed by gzip, and into others as they are.
 namespace bcore
 
-/// Gives the file on, unpacked if it is packed. 0, or a number as `packed_xz` answers, or 9 for a kind that nobody here unpacks.
+/// Gives the file on, unpacked if it is packed. 0, or a number as `PACKED_WHY` has them, 1000 and the error of reading, minus the one of writing, or 9 for a kind that nobody here unpacks.
 priv fn packed_out(from: i32, to: i32) -> i32 needs { Sys, std.os.Libc } {
     let d = std.bytes.Bytes.new()
     let read: i32 = try { while d.len() < 6 { if fill_more(mut d, from, 6 - d.len())? == 0 { break } }; 0 } catch { std.os.Errno { code } => code }
@@ -12,7 +12,6 @@ priv fn packed_out(from: i32, to: i32) -> i32 needs { Sys, std.os.Libc } {
         // Garbage behind the last member is passed over, as gzip does.
         return if got < 0 { got.to_i32() } else if got == 3 { 0 } else if got == 2 { 1 } else if got == 1 { 2 } else { 0 }
     }
-    if std.bytes.starts_with(d, b"\xfd7zXZ\0") { let told: [u64; 2] = [0, 0]; return packed_xz(from, mut d, to, false, false, .None, mut told) }
     if d.len() > 2 && d.byte(0) == 0x1f && d.byte(1) == 0x9d { return 9 }
     loop {
         let bad: i32 = try { write_all(to, d)?; 0 } catch { std.os.Errno { code } => code }
@@ -29,13 +28,15 @@ priv fn packed_reason(why: i32) -> std.bytes.Bytes {
     if why < 0 { own(reason(-why)) } else if why > 1000 { own(reason(why - 1000)) } else if why == 9 { own(b"packed by compress, which isn't there") } else { own(PACKED_WHY[why.to_u64()]) }
 }
 
-/// Opens a file, or the one of that name with `.gz` or `.xz` behind.
+/// Opens a file, or the one of that name with `.gz` behind.
 priv fn packed_open(name: [u8]) -> i32 needs { Sys, std.os.Libc } {
     if std.bytes.eq(name, b"-") { return 0 }
     let first = files_open(HERE, name, O_RDONLY | O_NOCTTY, 0)
     if first != -ENOENT { return first }
-    for end in [".gz", ".xz"] { let n = own(name); n.push_str(end); let fd = files_open(HERE, n, O_RDONLY | O_NOCTTY, 0); if fd >= 0 { return fd } }
-    first
+    let n = own(name)
+    n.push_str(".gz")
+    let fd = files_open(HERE, n, O_RDONLY | O_NOCTTY, 0)
+    if fd >= 0 { fd } else { first }
 }
 
 /// Starts a child that writes the unpacked file into a pipe. Answers the end to read from, or a negative error.
@@ -71,7 +72,7 @@ priv fn packed_end(pid: i32) -> i32 needs { Sys, std.os.Libc } {
 
 // zgrep
 
-priv const ZGREP_HELP: str = "Usage: zgrep [OPTION]... PATTERN [FILE]...\nSearch files that may be packed by gzip or xz, with the grep in PATH and its options.\nNo FILE, or -, is standard input. -r and -Z aren't there.\n"
+priv const ZGREP_HELP: str = "Usage: zgrep [OPTION]... PATTERN [FILE]...\nSearch files that may be packed by gzip, with the grep in PATH and its options.\nNo FILE, or -, is standard input. -r and -Z aren't there.\n"
 
 pub fn zgrep(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let opts: Vec<std.bytes.Bytes> = [own(b"grep")]
@@ -171,7 +172,7 @@ pub fn zcmp(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let over = false
     for k in 1..c.words.len() {
         let w = c.words[k].clone()
-        if std.bytes.eq(w, b"--help") { c.put(if inside { "Usage: zcmp [OPTION]... FILE1 [FILE2]\nCompare two files byte by byte as cmp does, unpacked if gzip or xz packed them. Without FILE2, FILE1.gz is compared with FILE1.\n" } else { "Usage: zdiff [OPTION]... FILE1 [FILE2]\nShow what differs with the diff in PATH and its options, in files unpacked if gzip or xz packed them. Without FILE2, FILE1.gz is compared with FILE1.\n" }); return true }
+        if std.bytes.eq(w, b"--help") { c.put(if inside { "Usage: zcmp [OPTION]... FILE1 [FILE2]\nCompare two files byte by byte as cmp does, unpacked if gzip packed them. Without FILE2, FILE1.gz is compared with FILE1.\n" } else { "Usage: zdiff [OPTION]... FILE1 [FILE2]\nShow what differs with the diff in PATH and its options, in files unpacked if gzip packed them. Without FILE2, FILE1.gz is compared with FILE1.\n" }); return true }
         if std.bytes.eq(w, b"--version") { let m = c.tool.clone(); m.push_str(" (bcore)\n"); c.put(m); return true }
         if !over && std.bytes.eq(w, b"--") { over = true; continue }
         if !over && w.len() > 1 && w.byte(0) == '-' { opts.push(move w) } else { files.push(move w) }
@@ -181,7 +182,7 @@ pub fn zcmp(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let plain = files.len() == 1
     if plain {
         let n = files[0].clone()
-        let cut: u64 = if n.len() > 3 && (std.bytes.ends_with(n, b".gz") || std.bytes.ends_with(n, b".xz")) { 3 } else { 0 }
+        let cut: u64 = if n.len() > 3 && std.bytes.ends_with(n, b".gz") { 3 } else { 0 }
         if cut == 0 { c.complain(unshare_about("unknown compressed extension: '", n), 0); c.status = 2; return true }
         n.truncate(n.len() - cut)
         files.push(move n)
@@ -245,7 +246,7 @@ pub fn zless(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let over = false
     for k in 1..c.words.len() {
         let w = c.words[k].clone()
-        if std.bytes.eq(w, b"--help") { c.put(if fewer { "Usage: zless [OPTION]... [FILE]...\nShow files on the screen as less does, unpacked if gzip or xz packed them.\n" } else { "Usage: zmore [OPTION]... [FILE]...\nShow files on the screen as more does, unpacked if gzip or xz packed them.\n" }); return true }
+        if std.bytes.eq(w, b"--help") { c.put(if fewer { "Usage: zless [OPTION]... [FILE]...\nShow files on the screen as less does, unpacked if gzip packed them.\n" } else { "Usage: zmore [OPTION]... [FILE]...\nShow files on the screen as more does, unpacked if gzip packed them.\n" }); return true }
         if std.bytes.eq(w, b"--version") { let m = c.tool.clone(); m.push_str(" (bcore)\n"); c.put(m); return true }
         if !over && std.bytes.eq(w, b"--") { over = true; continue }
         if !over && w.len() > 1 && (w.byte(0) == '-' || w.byte(0) == '+') { words.push(move w) } else { files.push(move w) }

@@ -1,11 +1,19 @@
 #!/bin/bash
 # Build a small static Linux binary: Blood emits LLVM IR, clang and lld link it against musl.
 # usage: ./build.sh OUT [x86-64]      For processors with AVX2, or with `x86-64` for every one of 64 bits, which is slower on
-# large inputs. Needs Blood 0.0.30, clang, lld and musl-dev (musl-tools on Ubuntu).
+# large inputs. Makes `xz`, a program of its own, in the same folder. Needs Blood 0.0.30, clang, lld and musl-dev (musl-tools on Ubuntu).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); out=$(realpath -m "$1"); arch=${2:-x86-64-v3}; base=
 case $arch in x86-64) base=-DBASELINE ;; x86-64-v3) ;; *) echo "usage: ./build.sh OUT [x86-64]" >&2; exit 2 ;; esac
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
+# `xz` is large and seldom called, so it isn't in bcore. It is made from the same source, with its names in the place of bcore's.
+if [ "${BCORE_MAKES-}" = xz ]; then
+  cp -r "$here/." "$w/source"; here=$w/source
+  sed -i -E -e 's/^(priv const MAIN_NAMES: str = ).*/\1" xz unxz xzcat "/' -e '/^        "[^"]+" => /d' \
+    -e '/^    match name \{/a\        "xz" => xz_run(mut c)\n        "unxz" => xz_run(mut c)\n        "xzcat" => xz_run(mut c)' "$here/src/main.blood"
+else
+  BCORE_MAKES=xz "$here/build.sh" "$(dirname "$out")/xz" "$arch" & other=$!
+fi
 (cd "$here" && blood build bcore.main --emit ir -o "$w/ir")
 cflags=$(sed -n 's/^cflags: //p' "$w/ir/MANIFEST.txt" | sed 's/-fPIC/-fno-pic/')
 # The runtime's crash reporter costs seven system calls per start; the default signal action stays.
@@ -120,3 +128,4 @@ done
 [ -n "$image" ] && [ -n "$moved" ] || { echo "the variables didn't fit into start_image; check build.sh" >&2; rm "$out"; exit 1; }
 # bcore knows itself by the mark in start.c. Without it, two copies could start each other for ever.
 head -c 1024 "$out" | grep -aq blood-tool || { echo "the mark isn't at the start of the file; check build.sh" >&2; rm "$out"; exit 1; }
+[ -z "${other-}" ] || wait "$other"

@@ -227,7 +227,7 @@ A copy is readable for its owner alone until it has its mode. If it can't be fin
 
 ## Packed files
 
-`xz FILE` packs a file into `FILE.xz` and takes it away, `xz -d` or `unxz` brings it back, `-k` keeps both, `xzcat` prints it, and `xz -l` lists the sizes. `zgrep`, `zcmp`, `zdiff`, `zless` and `zmore` work on files that gzip or xz packed as if they weren't.
+`xz FILE` packs a file into `FILE.xz` and takes it away, `xz -d` or `unxz` brings it back, `-k` keeps both, `xzcat` prints it, and `xz -l` lists the sizes. It is a program of its own: `build.sh` makes it beside `bcore`, and `unxz` and `xzcat` are links to it. `zgrep`, `zcmp`, `zdiff`, `zless` and `zmore` work on files that gzip packed as if they weren't.
 
 ## The system
 

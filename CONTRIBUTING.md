@@ -33,7 +33,7 @@ An answer has to be the original's, byte for byte: output, messages, exit status
 | `order.txt` | the order of functions and variables in the program: first what every call runs, then what several tools do, then each tool's own. Only speed depends on it |
 | `start.c` | runs first: sets the variables, and tries whether the processor can run the rest |
 
-A new tool needs its name in `MAIN_NAMES` and a line of its own in `main_run`. [bos](https://github.com/maria-rcks/bos) reads those lines to make its links, so each has one name in front of ` => `.
+A new tool needs its name in `MAIN_NAMES` and a line of its own in `main_run`. [bos](https://github.com/maria-rcks/bos) reads those lines to make its links, so each has one name in front of ` => `. `build.sh` makes the program `xz` from the same source and puts its three names there instead.
 
 All files share one namespace, so names of your own begin with the tool's: `head_lines`, `cut_fields`. Error texts come from `reason`, because musl's differ from glibc's.
 

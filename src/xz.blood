@@ -321,7 +321,9 @@ priv fn Xz.unpack(mut z: Xz, mut c: Ctx, name: [u8], from: i32, to: i32, mut tol
         z.say(mut c, name, if cut { "Unexpected end of input" } else { "File format not recognized" }, 0, false)
         return 1
     }
-    let why = packed_xz(from, mut d, to, z.single, z.blind, z.limit, mut told)
+    // The package counts one dictionary, but holds up to two while its window grows, and the pieces besides.
+    let limit: Option<u64> = if z.limit is .Some(m) { .Some(if m > 12 << 20 { (m - (12 << 20)) / 2 + (1 << 16) } else { 0 }) } else { .None }
+    let why = packed_xz(from, mut d, to, z.single, z.blind, limit, mut told)
     if why == 0 { return 0 }
     if why < 0 { z.say(mut c, if to == 1 { own(b"(stdout)") } else { own(name) }, "Write error", -why, false); return 2 }
     if why > 1000 { z.say_code(mut c, name, why - 1000); return 1 }
