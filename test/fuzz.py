@@ -285,6 +285,11 @@ def log_lines(r):
     for _ in range(r.randrange(1, 30)): at += r.choice([0, 1, 999, 250000, 10**6, 61 * 10**6]); out += b"<%d>[%5d.%06d] %s\n" % (r.choice([0, 3, 4, 5, 6, 7, 12, 30, 86]), at // 10**6, at % 10**6, r.choice([b"usb 1-1: new device", b"plain words", b"a: b: c", b"tab\there", b"\x01\xff odd", b"two\nlines", "é ü".encode(), b"", b"[mem 0x0-0x1] usable", b"x" * 300]))
     return out
 def g_run_parts(r): return flat(some(r, ["--test", "--list", "-v", "--report", "--reverse", "--exit-on-error", "--lsbsysinit", "--new-session", ["-a", "one"], "--arg=two", "--umask=077", "--regex=^a", "--regex=(b|sh)$", "--regex=[0-9]+", "--bogus"], 4)) + r.choice([["parts"], ["parts"], ["parts"], ["parts/"], []])
+def g_strings(r): return flat(some(r, [lambda: ["-n", r.choice(["1", "2", "3", "4", "8", "010", "0x3", "x", "2k", "-2"])], lambda: "-" + r.choice("12358"), lambda: ["-t", r.choice("dox")], "-o", "-f", "-w", "-a", "-d", lambda: ["-e", r.choice("sSblBL")], lambda: ["-U", r.choice(["d", "i", "x", "hex", "bogus"])], lambda: ["-s", r.choice(["", ":", "--"])], "--bogus"], 4)) + r.choices(["mixed", "mixed", "mixed", "f1", "f3", "empty", "missing", "-", "sh"], k=r.choice([1, 1, 2]))
+def mixed(r):
+    """Letters of every width between bytes that are none."""
+    word = lambda: r.choice(["a", "no", "four", "some words", "tab\there", "x" * 300, "end\r\n", "\u00e9t\u00e9", "\u20ac10"])
+    return b"".join(r.choice([lambda: word().encode(r.choice(["utf-8", "latin-1", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"]), "replace"), lambda: r.randbytes(r.choice([1, 2, 9])), lambda: bytes(r.choice([1, 2, 3, 4])), lambda: bytes(r.choices(range(256), k=5))])() for _ in range(r.choice([3, 30, 300, 9000])))
 # Shows what a program may do once it runs, and where.
 LOOK = ["sh", "-c", "id; grep -E '^(Cap|NoNew|Seccomp:|Groups)' /proc/self/status; cat /proc/self/uid_map /proc/self/gid_map /proc/self/setgroups; ulimit -a; pwd; echo $HOME $USER; echo /proc/[0-9]* | wc -w | sed 's/^.$/few/;s/^..*[0-9]$/many/'"]
 NEIGHBOURS = []  # processes in other namespaces, for nsenter
@@ -395,6 +400,7 @@ def work(a):
             d = os.path.join(base, "d"); setup(d if not os.mkdir(d) else d, data)
             if "lscpu" in tools: machine(r, d + "/machine")
             if "dmesg" in tools: open(d + "/log", "wb").write(log_lines(r))
+            if "strings" in tools: open(d + "/mixed", "wb").write(mixed(r)); os.path.lexists(d + "/sh") or os.symlink("/bin/sh", d + "/sh")
             if "run-parts" in tools:
                 os.mkdir(d + "/parts")
                 for f in r.sample(["a", "b_c", "10-x", "9", "B", "x.sh", ".hid", "up~", "a-b.c-d", "dir", "link", "Ab-c", "z"], r.randrange(1, 10)):
@@ -455,6 +461,8 @@ def work(a):
                 if t == "lscpu" and "-y" in args and "-J" in args and isinstance(g[1], bytes) and b": -" in g[1]: continue
                 # How far a second line goes in with two times in front, and --raw with a filter, is its own affair.
                 if t == "dmesg" and g[0] == o[0] == 1: continue
+                # It takes bytes from 0xf8 on for the start of a letter, too, counts wrong behind UTF-8 in hexadecimal, goes on after a write error as if nothing was, and its usage is long.
+                if t == "strings" and (full or g[0] == o[0] == 1 or (any(x in ("x", "hex") for x in args) or "i" in args and {"-t", "-o"} & set(args))): continue
                 if t == "dmesg" and ({"-d", "--time-format=delta"} & set(args) and {"-l", "-f", "-k", "-u"} & set(args) or "-t" in args and {"-e", "-H", "--time-format=reltime"} & set(args) or len([x for x in args if x in ("-T", "-e", "-H") or x[:13] == "--time-format"]) > 1 or {"-d", "--time-format=delta"} & set(args) and {"-e", "-H", "--time-format=reltime"} & set(args) or "-r" in args and {"-l", "-f", "-k", "-u"} & set(args) or {"-l", "-f", "-k", "-u"} & set(args) and {"-e", "-H", "--time-format=reltime"} & set(args)): continue
                 # It names no reason where ours does, ends with 0 after an error, and says `-option' in the old quotes.
                 if t == "run-parts": g, o = ((x[0], x[1], x[2].replace(b"Try `", b"Try '"), *x[3:]) if isinstance(x[2], bytes) else x for x in (g, o))

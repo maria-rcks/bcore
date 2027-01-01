@@ -1,0 +1,234 @@
+/// `strings`: the texts in a file that isn't one.
+namespace bcore
+
+priv const STRINGS_HELP: str = "Usage: strings [OPTION]... [FILE]...\nShow each run of printable letters in every FILE, or in standard input.\n\n  -n, --bytes=N, -N  runs of at least N letters (4)\n  -t, --radix=d|o|x  where each begins; -o as -t o\n  -f, --print-file-name  the name of the file before each\n  -e, --encoding=s|S|b|l|B|L  letters of 7 or 8 bits, 16 bits (b, l) or 32 (B, L), with the high or the low byte first\n  -U, --unicode=default|invalid|locale|hex|escape|highlight  what to do with UTF-8\n  -w, --include-all-whitespace  line ends and the like belong to a run\n  -s, --output-separator=TEXT  TEXT instead of a line end behind each\n  -d, --data  only what a program loads; -a, --all, -  everything\n  @FILE  more options from FILE\n"
+
+priv struct Strings { least: u64 = 4, base: u8 = 0, named: bool = false, blanks: bool = false, wide: u64 = 1, big: bool = false, high: bool = false, utf: u8 = 'd', end: std.bytes.Bytes, data: bool = false, red: bool = false, ok: Vec<bool> = [] }
+
+pub fn strings(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "all", takes: .Nothing, id: 'a' }, Long { name: "data", takes: .Nothing, id: 'd' }, Long { name: "print-file-name", takes: .Nothing, id: 'f' }, Long { name: "bytes", takes: .Value, id: 'n' },
+        Long { name: "radix", takes: .Value, id: 't' }, Long { name: "include-all-whitespace", takes: .Nothing, id: 'w' }, Long { name: "encoding", takes: .Value, id: 'e' }, Long { name: "target", takes: .Value, id: 'T' },
+        Long { name: "output-separator", takes: .Value, id: 's' }, Long { name: "unicode", takes: .Value, id: 'U' }, Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' },
+    ]
+    let shorts: [u8] = b"adfhn:ot:e:T:s:U:wVv0123456789"
+    let words: Vec<std.bytes.Bytes> = [c.words[0].clone()]
+    for k in 1..c.words.len() { strings_word(c.words[k], mut words, 0) }
+    c.words = move words
+    let p = demand_part(c, 1, shorts, longs)
+    let z = Strings { end: own(b"\n") }
+    let digits: u64 = 0
+    let counted = false
+    let least: u64 = 0
+    let inside = false
+    // -8 counts more than -n 8, wherever it stands.
+    let short: Option<u64> = .None
+    for h in p.hits {
+        let v = h.value.clone() ?? std.bytes.Bytes.new()
+        if h.id >= '0' && h.id <= '9' {
+            digits = if !inside { 0 } else if digits > 1 << 40 { digits } else { digits * 10 }
+            digits += (h.id - '0').to_u64()
+            short = .Some(digits)
+            inside = true
+            continue
+        }
+        inside = false
+        match h.id {
+            'a' => { z.data = false }
+            'd' => { z.data = true }
+            'f' => { z.named = true }
+            'w' => { z.blanks = true }
+            'o' => { z.base = 8 }
+            'T' => {}
+            's' => { z.end = move v }
+            'n' => {
+                let minus = v.len() > 1 && v.byte(0) == '-'
+                let t = opts_based(if minus { v.view_range(1, v.len()) } else { v.view_of() }) ?? std.bytes.Bytes.new()
+                if t.len() == 0 || lines_digits(t, 0) != t.len() { return step_no(mut c, "invalid integer argument ", v, "") }
+                least = count_of(t) ?? std.u64.MAX
+                if least > 0x7fff_ffff || minus && least > 0 { return step_no(mut c, "minimum string length is too big: ", v, "") }
+                counted = true
+            }
+            't' | 'e' => {
+                let w: u8 = if v.len() == 1 { v.byte(0) } else { 0 }
+                if h.id == 't' { z.base = match w { 'd' => 10, 'o' => 8, 'x' => 16, _ => 0 } }
+                else { z.wide = match w { 's' | 'S' => 1, 'b' | 'l' => 2, 'B' | 'L' => 4, _ => 0 }; z.high = w == 'S'; z.big = w == 'b' || w == 'B' }
+                if z.wide == 0 || h.id == 't' && z.base == 0 { return step_no(mut c, if h.id == 't' { "invalid radix: " } else { "invalid encoding: " }, v, "") }
+            }
+            'U' => {
+                z.utf = 0
+                for x in ["default", "invalid", "locale", "hex", "escape", "highlight"] { if std.bytes.eq(v, x) || v.len() == 1 && v.byte(0) == (if x.len() == 3 { 'x' } else { x.byte(0) }) { z.utf = if x.len() == 3 { 'x' } else { x.byte(0) } } }
+                if z.utf == 0 { return step_no(mut c, "invalid argument to -U/--unicode: ", v, "") }
+            }
+            'h' => { c.put(STRINGS_HELP); return true }
+            _ => { c.put(b"strings (bcore)\n"); return true }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, STRINGS_HELP, 1) }
+    if short is .Some(n) { z.least = n } else if counted { z.least = least }
+    if z.least == 0 { return step_no(mut c, "minimum string length is too small: ", b"0", "") }
+    // Letters of UTF-8 have no fixed width.
+    if z.utf != 'd' { z.high = false; z.wide = 1 }
+    if z.utf == 'i' { z.utf = 'd' }
+    z.red = z.utf == 'h' && Sys.sys_isatty(1) == 1
+    for b in 0..256 { z.ok.push(b == 9 || b >= 32 && b < 127 || z.high && b > 127 || z.blanks && b >= 9 && b <= 13) }
+    if p.rest.len() == 0 { strings_scan(mut c, z, 0, b"{standard input}", 0, .None); return true }
+    let some = false
+    for name in p.rest {
+        // From here on everything in the files counts.
+        if std.bytes.eq(name, b"-") { z.data = false; continue }
+        some = true
+        let fd = files_open(HERE, name, O_RDONLY | O_NOCTTY, 0)
+        if fd == -ENOENT { let _ = step_no(mut c, "'", name, "': No such file"); continue }
+        if fd < 0 { c.complain(name, -fd); continue }
+        let info = file_info(fd)
+        if info is .Some(i) && i.mode & 0xf000 == 0x4000 { let _ = step_no(mut c, "Warning: '", name, "' is a directory") } else if !(z.data && strings_loaded(mut c, z, fd, name)) {
+            // A look at the header has moved on.
+            if z.data { let _ = seek(fd, 0, 0) }
+            strings_scan(mut c, z, fd, name, 0, .None)
+        }
+        let _ = Sys.sys_close(fd)
+    }
+    if !some { return usage(mut c, "missing file operand", 1) }
+    true
+}
+
+/// A word of the command line, or for `@FILE` the words in FILE. Without that file it stands for itself.
+priv fn strings_word(w: [u8], mut words: Vec<std.bytes.Bytes>, deep: u64) needs { Sys, std.os.Libc } {
+    let text: Option<std.bytes.Bytes> = if w.len() > 1 && w[0] == '@' && deep < 20 { step_read(HERE, w[1..]) } else { .None }
+    let .Some(d) = text else { words.push(own(w)); return }
+    let at: u64 = 0
+    while at < d.len() {
+        if std.bytes.is_space(d.byte(at)) { at += 1; continue }
+        let b = std.bytes.Bytes.new()
+        let quote: u8 = 0
+        while at < d.len() {
+            let x = d.byte(at)
+            at += 1
+            if x == '\\' && at < d.len() { b.push_byte(d.byte(at)); at += 1 } else if quote != 0 { if x == quote { quote = 0 } else { b.push_byte(x) } }
+            else if x == '"' || x == '\'' { quote = x } else if std.bytes.is_space(x) { break } else { b.push_byte(x) }
+        }
+        strings_word(b, mut words, deep + 1)
+    }
+}
+
+/// The sections of an ELF file that a program gets to see. False for any other file.
+priv fn strings_loaded(mut c: Ctx, z: Strings, fd: i32, name: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let h = zip_bytes(fd, 0, 64) ?? std.bytes.Bytes.new()
+    if h.len() < 52 || !std.bytes.starts_with(h, b"\x7fELF") || h.byte(4) != 1 && h.byte(4) != 2 || h.byte(5) != 1 && h.byte(5) != 2 { return false }
+    let big = h.byte(5) == 2
+    let long = h.byte(4) == 2
+    if long && h.len() < 64 { return false }
+    let size = if file_info(fd) is .Some(i) { i.size } else { 0 }
+    let table = if long { kind_u(h, 40, 8, big) } else { kind_u(h, 32, 4, big) }
+    let each = kind_u(h, if long { 58 } else { 46 }, 2, big)
+    let count = kind_u(h, if long { 60 } else { 48 }, 2, big)
+    if each < (if long { 64 } else { 40 }) || table > size || each * count > size - table { return false }
+    for k in 0..count {
+        let s = zip_bytes(fd, table + k * each, each) ?? std.bytes.Bytes.new()
+        if s.len() < each { return true }
+        let kind = kind_u(s, 4, 4, big)
+        let flags = if long { kind_u(s, 8, 8, big) } else { kind_u(s, 8, 4, big) }
+        let from = if long { kind_u(s, 24, 8, big) } else { kind_u(s, 16, 4, big) }
+        let room = if long { kind_u(s, 32, 8, big) } else { kind_u(s, 20, 4, big) }
+        // Only what is loaded, and only if it is in the file.
+        if kind == 0 || kind == 8 || flags & 2 == 0 || from > size || room > size - from || seek(fd, from.to_i64(), 0) is .None { continue }
+        strings_scan(mut c, z, fd, name, from, .Some(room))
+    }
+    true
+}
+
+/// How many bytes the letter at `at` has, 0 for what is none, and 99 if the data ends too early to tell.
+@inline
+priv fn strings_letter(z: Strings, d: [u8], at: u64) -> u64 {
+    let b = d[at]
+    if z.wide == 1 {
+        if b < 128 || z.utf == 'd' { return if z.ok[b.to_u64()] { 1 } else { 0 } }
+        let n: u64 = if b >= 0xc0 && b < 0xe0 { 2 } else if b >= 0xe0 && b < 0xf0 { 3 } else if b >= 0xf0 && b < 0xf8 { 4 } else { 0 }
+        for k in 1..n { if at + k >= d.len() { return 99 }; if d[at + k] & 0xc0 != 0x80 { return 0 } }
+        return n
+    }
+    if d.len() - at < z.wide { return 99 }
+    let v = kind_u(d, at, z.wide, z.big)
+    if v < 256 && z.ok[v] { z.wide } else { 0 }
+}
+
+/// Goes through a file, or `room` bytes of it. `place` is where in the file it begins.
+priv fn strings_scan(mut c: Ctx, z: Strings, fd: i32, name: [u8], place: u64, room: Option<u64>) needs { Sys, std.os.Libc } {
+    let d = std.bytes.Bytes.new()
+    let base = place
+    let left = room ?? std.u64.MAX
+    let over = false
+    // A run begins at `from` and has `n` letters so far. It is shown as soon as there are enough.
+    let from: u64 = 0
+    let n: u64 = 0
+    let shown = false
+    let at: u64 = 0
+    loop {
+        let k: u64 = if at < d.len() { strings_letter(z, d, at) } else { 99 }
+        if k == 99 && !over {
+            if shown { strings_put(mut c, z, d.view_range(from, at)); from = at }
+            d.consume(from)
+            base += from
+            at -= from
+            from = 0
+            let want: u64 = if left < 65536 { left } else { 65536 }
+            let got: u64 = if want == 0 { 0 } else { try { fill_more(mut d, fd, want)? } catch { std.os.Errno { code } => { c.complain(name, code); 0 } } }
+            left -= got
+            if got == 0 { over = true }
+            c.tick(fd)
+            continue
+        }
+        if k > 0 && k != 99 {
+            at += k
+            n += 1
+            if n == z.least {
+                shown = true
+                if z.named { c.put(name); c.put(b": ") }
+                if z.base > 0 { strings_place(mut c, base + from, z.base.to_u64()) }
+            }
+            continue
+        }
+        if shown { strings_put(mut c, z, d.view_range(from, at)); c.put(z.end) }
+        if at >= d.len() { return }
+        shown = false
+        n = 0
+        at += 1
+        from = at
+    }
+}
+
+priv fn strings_place(mut c: Ctx, v: u64, base: u64) needs { Sys, std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    let n = v
+    while n > 0 || b.len() == 0 { b.push_byte(HEX_LOW.byte(n % base)); n /= base }
+    let out = std.bytes.Bytes.new()
+    if b.len() < 7 { pads(mut out, 7 - b.len()) }
+    for k in 0..b.len() { out.push_byte(b.byte(b.len() - 1 - k)) }
+    out.push_byte(' ')
+    c.put(out)
+}
+
+/// Shows whole letters of a run.
+priv fn strings_put(mut c: Ctx, z: Strings, d: [u8]) needs { Sys, std.os.Libc } {
+    if z.wide == 1 && (z.utf == 'd' || z.utf == 'l') { c.put(d); return }
+    let b = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len() {
+        if z.wide > 1 { b.push_byte(d[if z.big { at + z.wide - 1 } else { at }]); at += z.wide; continue }
+        let x = d[at]
+        if x < 128 { b.push_byte(x); at += 1; continue }
+        let n: u64 = if x < 0xe0 { 2 } else if x < 0xf0 { 3 } else { 4 }
+        let v: u64 = x.to_u64() & 0xff >> n + 1
+        for k in 1..n { v = v << 6 | (d[at + k] & 0x3f).to_u64() }
+        if z.red { b.push_str("\x1b[31;47m") }
+        if z.utf == 'x' { b.push_str("<0x"); for k in 0..n { b.push_byte(HEX_LOW.byte((d[at + k] >> 4).to_u64())); b.push_byte(HEX_LOW.byte((d[at + k] & 15).to_u64())) }; b.push_byte('>') } else {
+            b.push_str("\\u")
+            let s: u64 = if v > 0xffff { 24 } else { 16 }
+            while s > 0 { s -= 4; b.push_byte(HEX_LOW.byte(v >> s & 15)) }
+        }
+        if z.red { b.push_str("\x1b[0m") }
+        at += n
+    }
+    c.put(b)
+}

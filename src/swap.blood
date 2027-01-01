@@ -1,0 +1,784 @@
+/// `mkswap`, `swapon` and `swapoff`: room on a disk for what doesn't fit into memory.
+namespace bcore
+
+priv const MKSWAP_HELP: str = "Usage: mkswap [OPTION]... DEVICE [KIB]\n       mkswap [OPTION]... --size=N --file FILE\nMake DEVICE, or a file, a swap area. What was in it is gone then. One that is mounted or in use is refused.\n\n  -L, --label=TEXT; -U, --uuid=UUID|clear|random|time\n  -s, --size=N with -F, --file  make FILE with that size\n  -f, --force  larger than the device, and over a partition table as well\n  -c, --check  look for bad blocks first\n  -p, --pagesize=N; -o, --offset=N; -e, --endianness=native|little|big; -v, --swapversion=1\n      --lock[=yes|no|nonblock]  keep others off meanwhile\n  -q, --quiet; --verbose\n"
+priv const SWAPON_HELP: str = "Usage: swapon [OPTION]... [AREA]...\nUse each AREA for swapping: a device, a file, LABEL=TEXT, UUID=UUID, PARTLABEL=TEXT or PARTUUID=UUID.\nWithout one, show what is in use.\n\n  -a, --all  all that /etc/fstab has; -T, --fstab=FILE  or FILE\n  -L TEXT, -U UUID  the one with that label or UUID\n  -p, --priority=N  0 to 32767, the highest is used first\n  -d, --discard[=once|pages]  tell the disk what is free\n  -o, --options=LIST  pri=N, discard[=once|pages], nofail\n  -e, --ifexists  skip what isn't there\n  -f, --fixpgsz  make it again if it is for another page size\n  -v, --verbose\n  -s, --summary  the list as the kernel has it\n      --show[=COLUMN,...]  NAME, TYPE, SIZE, USED, PRIO, UUID, LABEL; --output-all\n      --noheadings; --raw; --bytes\n"
+priv const SWAPOFF_HELP: str = "Usage: swapoff [OPTION]... AREA...\nStop using each AREA, named as for swapon.\n\n  -a, --all  all in use\n  -L TEXT, -U UUID  the one with that label or UUID\n  -v, --verbose\n"
+
+// What is in use.
+
+/// One area in `/proc/swaps`.
+priv struct SwapUse { name: std.bytes.Bytes, kind: std.bytes.Bytes, size: u64, used: u64, rank: std.bytes.Bytes }
+
+/// A word of a file such as `/etc/fstab`, where a blank is `\040`.
+priv fn swap_word(t: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] == '\\' && i + 3 < t.len() && t[i + 1] >= '0' && t[i + 1] <= '3' { b.push_byte(((t[i + 1] & 3) << 6) | ((t[i + 2] & 7) << 3) | (t[i + 3] & 7)); i += 4 } else { b.push_byte(t[i]); i += 1 }
+    }
+    b
+}
+
+priv fn swap_words(line: [u8]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    while at < line.len() {
+        if line[at] == ' ' || line[at] == '\t' { at += 1; continue }
+        let from = at
+        while at < line.len() && line[at] != ' ' && line[at] != '\t' { at += 1 }
+        out.push(swap_word(line[from..at]))
+    }
+    out
+}
+
+priv fn swap_uses() -> Vec<SwapUse> needs { Sys, std.os.Libc } {
+    let out: Vec<SwapUse> = []
+    let d = step_read(HERE, "/proc/swaps") ?? std.bytes.Bytes.new()
+    let at = std.bytes.find_byte(d, 0, d.len(), '\n') + 1
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let w = swap_words(d.view_range(at, end))
+        at = end + 1
+        if w.len() < 5 { continue }
+        // A file that was deleted meanwhile.
+        let name = w[0].clone()
+        out.push(SwapUse { name: move name, kind: w[w.len() - 4].clone(), size: (count_of(w[w.len() - 3]) ?? 0) << 10, used: (count_of(w[w.len() - 2]) ?? 0) << 10, rank: w[w.len() - 1].clone() })
+    }
+    out
+}
+
+/// Whether the two are one file or one device.
+priv fn swap_same(a: CpLook, b: CpLook) -> bool { a.code == 0 && b.code == 0 && (a.id == b.id || a.kind() == 6 && b.kind() == 6 && a.rdev == b.rdev) }
+
+/// A number of 64 bits that the kernel wrote.
+priv fn swap_quad(d: [u16]) -> u64 { d[0].to_u64() | d[1].to_u64() << 16 | d[2].to_u64() << 32 | d[3].to_u64() << 48 }
+
+/// What keeps a device or file from being written over: `m` for mounted, `s` for swapping, or 0.
+priv fn swap_busy(name: [u8], look: CpLook) -> u8 needs { Sys, std.os.Libc } {
+    for u in swap_uses() { if std.bytes.eq(u.name, name) || swap_same(cp_look(HERE, cpath(u.name), 0), look) { return 's' } }
+    if look.kind() == 6 {
+        let want = own(b" ")
+        want.push_bytes(place_numbers(look.rdev))
+        want.push_byte(' ')
+        let d = step_read(HERE, "/proc/self/mountinfo") ?? std.bytes.Bytes.new()
+        if std.bytes.find(d, 0, d.len(), want) < d.len() { return 'm' }
+        // The kernel knows best. That way other uses show as well, such as being a part of a RAID.
+        let fd = files_open(HERE, name, O_RDONLY | O_EXCL | O_NONBLOCK, 0)
+        if fd >= 0 { let _ = Sys.sys_close(fd) }
+        return if fd == -16 { 'm' } else { 0 }
+    }
+    // A file can be the disk of a loop device.
+    let batch = std.bytes.Bytes.new()
+    let folder = files_open(HERE, b"/sys/block", O_RDONLY | O_DIRECTORY, 0)
+    if folder < 0 { return 0 }
+    let names = files_names(folder, mut batch)
+    let _ = Sys.sys_close(folder)
+    for n in names.all {
+        let t = names.text.view_range(n.at, n.end - 1)
+        if !std.bytes.starts_with(t, b"loop") { continue }
+        let path = own(b"/dev/")
+        path.push_bytes(t)
+        let fd = files_open(HERE, path, O_RDONLY | O_NONBLOCK, 0)
+        if fd < 0 { continue }
+        // LOOP_GET_STATUS64: the disk and the number of the file come first.
+        let info: [u16; 128] = [0; 128]
+        let ok = Sys.sys_winsize(fd, 0x4c05, mut info) == 0
+        let _ = Sys.sys_close(fd)
+        if ok && swap_quad(info[0..4]) == look.id.dev && swap_quad(info[4..8]) == look.id.ino {
+            let busy = swap_busy(path, cp_look(HERE, cpath(path), 0))
+            if busy != 0 { return busy }
+        }
+    }
+    0
+}
+
+// The header.
+
+/// The signature at the end of the first page, and which size of pages it is for.
+priv struct SwapHead { page: u64 = 0, old: bool = false, slept: bool = false, last: u64 = 0, big: bool = false, uuid: std.bytes.Bytes = std.bytes.Bytes.new(), label: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv fn swap_head(fd: i32) -> Option<SwapHead> needs { Sys, std.os.Libc } {
+    let d = zip_bytes(fd, 0, 65536) ?? std.bytes.Bytes.new()
+    // A short file gives what there is.
+    if d.len() == 0 { if seek(fd, 0, 0) is .Some(_) { let _ = try { while fill_more(mut d, fd, 65536)? > 0 && d.len() < 65536 {} } catch { std.os.Errno { .. } => () } } }
+    for shift in 12..17 {
+        let page: u64 = 1u64 << shift.to_u32()
+        if d.len() < page { break }
+        let sign = d.view_range(page - 10, page)
+        let old = std.bytes.eq(sign, b"SWAP-SPACE")
+        let slept = std.bytes.starts_with(sign, b"S1SUSPEND") || std.bytes.starts_with(sign, b"S2SUSPEND") || std.bytes.starts_with(sign, b"ULSUSPEND") || std.bytes.starts_with(sign, b"\xed\xc3\x02\xe9\x98\x56\xe5\x0c")
+        if !old && !slept && !std.bytes.eq(sign, b"SWAPSPACE2") { continue }
+        let big = kind_u(d, 1024, 4, true) == 1
+        return .Some(SwapHead { page, old, slept, big, last: kind_u(d, 1028, 4, big), uuid: own(d.view_range(1036, 1052)), label: kind_word(d, 1052, 16) })
+    }
+    .None
+}
+
+priv fn uuid_text(u: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for k in 0..u.len() { if k == 4 || k == 6 || k == 8 || k == 10 { b.push_byte('-') }; b.push_byte(HEX_LOW.byte((u[k] >> 4).to_u64())); b.push_byte(HEX_LOW.byte((u[k] & 15).to_u64())) }
+    b
+}
+
+priv fn uuid_read(t: [u8]) -> Option<std.bytes.Bytes> {
+    if t.len() != 36 { return .None }
+    let b = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < 36 {
+        if at == 8 || at == 13 || at == 18 || at == 23 { if t[at] != '-' { return .None }; at += 1; continue }
+        let (x, y) = (opts_digit(t[at]), opts_digit(t[at + 1]))
+        if x > 15 || y > 15 { return .None }
+        b.push_byte((x << 4 | y).to_u8())
+        at += 2
+    }
+    .Some(b)
+}
+
+/// A new one, of random numbers or with the time in it.
+priv fn uuid_new(timed: bool) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let b = std.bytes.Bytes.zeroed(16)
+    let _ = Sys.sys_getrandom(mut b.slice_mut(0, 16), 0)
+    if timed {
+        // Steps of 100 ns since October 15, 1582.
+        let now = std.os.Timespec { sec: 0, nsec: 0 }
+        let _ = clock_now(0, mut now)
+        let t = (now.sec + 12219292800).to_u64() * 10000000 + now.nsec.to_u64() / 100
+        for k in 0..4 { b.set(k, (t >> (24 - 8 * k) & 255).to_u8()) }
+        for k in 0..2 { b.set(4 + k, (t >> (40 - 8 * k) & 255).to_u8()); b.set(6 + k, (t >> (56 - 8 * k) & 255).to_u8()) }
+        // The number of a network card that there is none of.
+        b.set(10, b.byte(10) | 1)
+    }
+    b.set(6, b.byte(6) & 15 | (if timed { 0x10 } else { 0x40 }))
+    b.set(8, b.byte(8) & 0x3f | 0x80)
+    b
+}
+
+/// What other programs know a file system or another use by: where it is, the bytes, or behind a # their numbers, and the name.
+priv struct SwapSign { at: u64, sign: str, name: str }
+priv const SWAP_SIGNS: [SwapSign; 31] = [
+    SwapSign { at: 0x438, sign: "#53ef", name: "ext" }, SwapSign { at: 0, sign: "XFSB", name: "xfs" }, SwapSign { at: 0x10040, sign: "_BHRfS_M", name: "btrfs" }, SwapSign { at: 0x52, sign: "FAT32   ", name: "vfat" },
+    SwapSign { at: 0x36, sign: "FAT16   ", name: "vfat" }, SwapSign { at: 0x36, sign: "FAT12   ", name: "vfat" }, SwapSign { at: 3, sign: "NTFS    ", name: "ntfs" }, SwapSign { at: 3, sign: "EXFAT   ", name: "exfat" },
+    SwapSign { at: 0, sign: "#4c554b53babe", name: "crypto_LUKS" }, SwapSign { at: 0x4000, sign: "#534b554cbabe", name: "crypto_LUKS" }, SwapSign { at: 0x8000, sign: "#534b554cbabe", name: "crypto_LUKS" }, SwapSign { at: 0x10000, sign: "#534b554cbabe", name: "crypto_LUKS" },
+    SwapSign { at: 0x20000, sign: "#534b554cbabe", name: "crypto_LUKS" }, SwapSign { at: 0x40000, sign: "#534b554cbabe", name: "crypto_LUKS" }, SwapSign { at: 0x80000, sign: "#534b554cbabe", name: "crypto_LUKS" }, SwapSign { at: 0x100000, sign: "#534b554cbabe", name: "crypto_LUKS" },
+    SwapSign { at: 0x200000, sign: "#534b554cbabe", name: "crypto_LUKS" }, SwapSign { at: 0x400000, sign: "#534b554cbabe", name: "crypto_LUKS" }, SwapSign { at: 0x400, sign: "#1020f5f2", name: "f2fs" }, SwapSign { at: 0x400, sign: "#e2e1f5e0", name: "erofs" },
+    SwapSign { at: 0, sign: "hsqs", name: "squashfs" }, SwapSign { at: 0x8000, sign: "JFS1", name: "jfs" }, SwapSign { at: 0x10034, sign: "ReIsEr", name: "reiserfs" }, SwapSign { at: 0x8001, sign: "CD001", name: "iso9660" },
+    SwapSign { at: 0x8801, sign: "NSR0", name: "udf" }, SwapSign { at: 0x200, sign: "LABELONE", name: "LVM2_member" }, SwapSign { at: 0, sign: "LABELONE", name: "LVM2_member" }, SwapSign { at: 0x1000, sign: "#fc4e2ba9", name: "linux_raid_member" },
+    SwapSign { at: 0, sign: "#fc4e2ba9", name: "linux_raid_member" }, SwapSign { at: 0x1018, sign: "#c68573f6", name: "bcachefs" }, SwapSign { at: 0x406, sign: "#3434", name: "nilfs2" },
+]
+
+priv fn swap_sign(t: str) -> std.bytes.Bytes {
+    if t.byte(0) != '#' { return own(t) }
+    let b = std.bytes.Bytes.new()
+    let k: u64 = 1
+    while k < t.len() { b.push_byte((opts_digit(t.byte(k)) << 4 | opts_digit(t.byte(k + 1))).to_u8()); k += 2 }
+    b
+}
+
+/// The name of a partition table, if the first sectors have one.
+priv fn swap_parts(d: [u8]) -> str {
+    if kind_has(d, 512, b"EFI PART") { return "gpt" }
+    if kind_has(d, 508, b"\xda\xbe") { return "sun" }
+    if kind_has(d, 0, b"\x0b\xe5\xa9\x41") { return "sgi" }
+    if kind_has(d, 512, b"PM\0") { return "mac" }
+    if kind_has(d, 512, b"\x57\x45\x56\x82") || kind_has(d, 64, b"\x57\x45\x56\x82") { return "bsd" }
+    if !kind_has(d, 510, b"\x55\xaa") { return "" }
+    // The boot sector of a file system ends the same way.
+    for s in ["FAT32   ", "FAT16   ", "FAT12   ", "NTFS    ", "EXFAT   "] { let n: [u8] = s; if std.bytes.find(d, 0, 128, n) < 128 { return "" } }
+    let some = false
+    for k in 0..4 {
+        let at: u64 = 446 + 16 * k
+        if d[at] != 0 && d[at] != 0x80 { return "" }
+        if d[at + 4] != 0 && kind_u(d, at + 12, 4, false) > 0 { some = true }
+    }
+    if some { "dos" } else { "" }
+}
+
+// mkswap
+
+priv fn mkswap_error(mut c: Ctx, before: str, name: [u8], after: str, code: i32) -> bool needs { Sys, std.os.Libc } {
+    let m = own(before)
+    m.push_bytes(name)
+    m.push_str(after)
+    c.complain(m, code)
+    true
+}
+
+pub fn mkswap(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "check", takes: .Nothing, id: 'c' }, Long { name: "force", takes: .Nothing, id: 'f' }, Long { name: "quiet", takes: .Nothing, id: 'q' }, Long { name: "pagesize", takes: .Value, id: 'p' },
+        Long { name: "label", takes: .Value, id: 'L' }, Long { name: "swapversion", takes: .Value, id: 'v' }, Long { name: "uuid", takes: .Value, id: 'U' }, Long { name: "endianness", takes: .Value, id: 'e' },
+        Long { name: "offset", takes: .Value, id: 'o' }, Long { name: "size", takes: .Value, id: 's' }, Long { name: "file", takes: .Nothing, id: 'F' }, Long { name: "verbose", takes: .Nothing, id: 1 },
+        Long { name: "lock", takes: .Maybe, id: 2 }, Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' },
+    ]
+    let shorts: [u8] = b"cfqp:L:v:U:e:o:s:FhV"
+    let p = demand_part(c, 1, shorts, longs)
+    let (check, force, quiet, make, big) = (false, false, false, false, false)
+    let page: u64 = 4096
+    let other = false
+    let label: Option<std.bytes.Bytes> = .None
+    let uuid: Option<std.bytes.Bytes> = .None
+    let unread = false
+    let odd: Option<std.bytes.Bytes> = .None
+    let offset: u64 = 0
+    let size: u64 = 0
+    let lock: Option<std.bytes.Bytes> = env_get("LOCK_BLOCK_DEVICE\0").clone()
+    for h in p.hits {
+        let v = h.value.clone() ?? std.bytes.Bytes.new()
+        match h.id {
+            'c' => { check = true }, 'f' => { force = true }, 'q' => { quiet = true }, 'F' => { make = true }, 1 => {}
+            'p' => {
+                if v.len() == 0 || lines_digits(v, 0) != v.len() { return mkswap_error(mut c, "parsing page size failed: '", v, "'", 0) }
+                let n = count_of(v) ?? 0
+                if n < 2048 || n > 65536 || n & (n - 1) != 0 { odd = .Some(move v); continue }
+                odd = Option<std.bytes.Bytes>.None
+                other = n != 4096
+                page = n
+            }
+            'L' => { label = .Some(move v) }
+            'v' => {
+                if v.len() == 0 || lines_digits(v, 0) != v.len() { return mkswap_error(mut c, "parsing version number failed: '", v, "'", 0) }
+                if (count_of(v) ?? 0) != 1 { return mkswap_error(mut c, "swapspace version ", v, " is not supported", 0) }
+            }
+            'U' => {
+                let u: Option<std.bytes.Bytes> = if std.bytes.eq(v, b"clear") { .Some(std.bytes.Bytes.zeroed(16)) } else if std.bytes.eq(v, b"random") { .Some(uuid_new(false)) } else if std.bytes.eq(v, b"time") { .Some(uuid_new(true)) } else { uuid_read(v) }
+                unread = u is .None
+                uuid = move u
+            }
+            'e' => { if std.bytes.eq(v, b"big") { big = true } else if std.bytes.eq(v, b"little") || std.bytes.eq(v, b"native") { big = false } else { return mkswap_error(mut c, "invalid endianness ", v, " is not supported", 0) } }
+            'o' | 's' => {
+                let plain = v.len() > 0 && lines_digits(v, 0) == v.len()
+                let .Some(n) = (if h.id == 's' { size_read(v) } else if plain { count_of(v) } else { Option<u64>.None }) else { return mkswap_error(mut c, if h.id == 'o' { "Invalid offset: '" } else { "Invalid size: '" }, v, "'", if h.id == 'o' { 0 } else { 22 }) }
+                if h.id == 'o' { offset = n } else { size = n }
+            }
+            2 => { lock = .Some(if h.value is .None { own(b"yes") } else { move v }) }
+            'h' => { c.put(MKSWAP_HELP); return true }
+            _ => { c.put(b"mkswap (bcore)\n"); return true }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, MKSWAP_HELP, 1) }
+    if check && quiet { c.complain("mutually exclusive arguments: --check --quiet", 0); return true }
+    if unread { c.complain("error: parsing UUID failed", 0); return true }
+    if odd is .Some(v) { return mkswap_error(mut c, "Bad user-specified page size ", v, "", 0) }
+    if p.rest.len() == 0 { return usage(mut c, "error: Nowhere to set up swap on?", 1) }
+    if p.rest.len() > 2 { return usage(mut c, "only one device argument is currently supported", 1) }
+    if other && !quiet { let m = own(b"Using user-specified page size "); m.push_u64(page); m.push_str(", instead of the system value 4096"); c.warn(m) }
+    let name = p.rest[0].clone()
+    let blocks: u64 = 0
+    if p.rest.len() == 2 {
+        let v = p.rest[1].clone()
+        if v.len() == 0 || lines_digits(v, 0) != v.len() || (count_of(v) ?? std.u64.MAX) > std.u64.MAX >> 11 { return mkswap_error(mut c, "invalid block count argument: '", v, "'", 0) }
+        blocks = count_of(v) ?? 0
+    }
+
+    // First everything is looked at, and nothing is written before all of it is fine.
+    let least = own(b"error: swap area needs to be at least ")
+    least.push_u64(10 * page / 1024)
+    least.push_str(" KiB")
+    if make && size > 0 && size / page < 10 { c.complain(least, 0); return true }
+    let look = cp_look(HERE, cpath(name), 0)
+    let fresh = make && size > 0 && look.code == ENOENT
+    if !fresh {
+        if look.code != 0 { return mkswap_error(mut c, "cannot open ", name, "", look.code) }
+        if make && !look.plain() { return mkswap_error(mut c, "error: ", name, " is not a regular file", 0) }
+        let busy = swap_busy(name, look)
+        if busy != 0 { return mkswap_error(mut c, "error: ", name, if busy == 'm' { " is mounted; will not make swapspace" } else { " is used for swapping; will not make swapspace" }, 0) }
+    }
+    let fd = files_open(HERE, name, std.os.O_RDWR | O_NOCTTY | (if fresh { O_CREAT | O_EXCL } else if look.kind() == 6 { O_EXCL } else { 0 }), 0x180)
+    if fd < 0 { return mkswap_error(mut c, "cannot open ", name, "", -fd) }
+    defer { let _ = Sys.sys_close(fd) }
+    // What was looked at is what is open.
+    look = if fresh { cp_look_fd(fd) } else { let now = cp_look_fd(fd); if !(now.id == look.id) { return mkswap_error(mut c, "error: ", name, " was replaced meanwhile", 0) }; now }
+    if lock is .Some(l) {
+        let yes = std.bytes.eq(l, b"yes") || std.bytes.eq(l, b"1")
+        if !yes && !std.bytes.eq(l, b"nonblock") && !std.bytes.eq(l, b"no") && !std.bytes.eq(l, b"0") { return mkswap_error(mut c, "unsupported lock mode: ", l, "", 0) }
+        if yes || std.bytes.eq(l, b"nonblock") {
+            let got = ask(73, fd.to_u64(), 6, 0, 0, 0)
+            if got == -11 && yes { loop { got = ask(73, fd.to_u64(), 2, 0, 0, 0); if got != -4 { break } } }
+            if got < 0 { return mkswap_error(mut c, "cannot lock ", name, "", (0 - got).to_i32()) }
+        }
+    }
+    let room: u64 = if make && size > 0 { size } else if look.plain() { look.i.size } else if look.kind() == 6 {
+        let n: [u16; 4] = [0; 4]
+        if Sys.sys_winsize(fd, 0x80081272, mut n) != 0 { return mkswap_error(mut c, "cannot determine size of ", name, "", date_errno()) }
+        swap_quad(n)
+    } else { return mkswap_error(mut c, "cannot determine size of ", name, "", 15) }
+    if offset > room { c.complain("offset larger than file size", 0); return true }
+    let pages = (room - offset) / page
+    if p.rest.len() == 2 {
+        let wanted = blocks / (page / 1024)
+        if page < 1024 { wanted = blocks * (1024 / page) }
+        if wanted > pages && !force {
+            let m = own(b"error: size ")
+            m.push_u64(wanted * page / 1024)
+            m.push_str(" KiB is larger than device size ")
+            m.push_u64(pages * page / 1024)
+            m.push_str(" KiB")
+            c.complain(m, 0)
+            return true
+        }
+        pages = wanted
+    }
+    if pages < 10 { c.complain(least, 0); return true }
+    if pages > 0xffff_ffff { pages = 0xffff_ffff; if !quiet { c.warn("warning: truncating swap area to 4294967295 pages") } }
+    if look.plain() && !quiet {
+        if check { c.warn(unquoted("warning: checking bad blocks from swap file is not supported: ", name)) }
+        if look.mode & 0x3f != 0 && !make {
+            let m = name.clone()
+            m.push_str(": insecure permissions 0")
+            for s in [6u32, 3, 0] { m.push_byte('0' + (look.mode >> s & 7).to_u8()) }
+            m.push_str(", fix with: chmod 0600 ")
+            m.push_bytes(name)
+            c.warn(m)
+        }
+        if look.uid != 0 { let m = name.clone(); m.push_str(": insecure file owner "); m.push_u64(look.uid); m.push_str(", fix with: chown 0:0 "); m.push_bytes(name); if Sys.sys_identity(107, 0) == 0 { c.warn(m) } }
+        let hole: i64 = if make { room.to_i64() } else { try { Sys.sys_lseek(fd, 0, 4)? } catch { std.os.Errno { .. } => room.to_i64() } }
+        if hole < room.to_i64() { let _ = try write_all(2, b"\n"); let m = name.clone(); m.push_str(" contains holes or other unsupported extents.\n        This swap file can be rejected by kernel on swap activation!\n"); c.warn(m) }
+    }
+    // What is there now.
+    let head = if fresh { std.bytes.Bytes.new() } else { zip_bytes(fd, 0, 2048) ?? std.bytes.Bytes.new() }
+    // A file that is shorter gets longer, if that is wanted.
+    if !fresh && head.len() < 2048 && !look.plain() { return mkswap_error(mut c, "cannot read ", name, "", 5) }
+    let table: str = if head.len() < 2048 || offset > 0 { "" } else { swap_parts(head) }
+    let spare = table.len() > 0 && !force
+    let old: Vec<(u64, u64)> = []
+    if !spare && offset == 0 && head.len() == 2048 {
+        let seen: Vec<(u64, u64, std.bytes.Bytes)> = []
+        for s in SWAP_SIGNS {
+            let sign = swap_sign(s.sign)
+            let d = zip_bytes(fd, s.at, sign.len()) ?? std.bytes.Bytes.new()
+            if !std.bytes.eq(d, sign) { continue }
+            let kind = s.name
+            if std.bytes.eq(kind, b"ext") {
+                let (compat, needs_, writes) = (kind_u(head, 0x45c, 4, false), kind_u(head, 0x460, 4, false), kind_u(head, 0x464, 4, false))
+                // A number of two bytes alone is no sign yet.
+                if kind_u(head, 0x418, 4, false) > 6 { continue }
+                kind = if needs_ & ~0x16u64 != 0 || writes & ~7u64 != 0 { "ext4" } else if compat & 4 != 0 { "ext3" } else { "ext2" }
+            }
+            if std.bytes.eq(kind, b"nilfs2") && kind_u(head, 0x400, 4, false) > 2 { continue }
+            seen.push((s.at, sign.len(), own(kind)))
+        }
+        // The older forms of RAID have theirs at the end.
+        for at in [room / 65536 * 65536 - (if room >= 131072 { 65536 } else { 0 }), (if room >= 16384 { (room - 8192) / 4096 * 4096 } else { 0 })] {
+            if at >= 8192 && std.bytes.eq(zip_bytes(fd, at, 4) ?? std.bytes.Bytes.new(), b"\xfc\x4e\x2b\xa9") { seen.push((at, 4, own(b"linux_raid_member"))) }
+        }
+        for shift in 12..17 {
+            let at = (1u64 << shift.to_u32()) - 10
+            let d = zip_bytes(fd, at, 10) ?? std.bytes.Bytes.new()
+            if std.bytes.eq(d, b"SWAPSPACE2") || std.bytes.eq(d, b"SWAP-SPACE") { seen.push((at, 10, own(b"swap"))) } else if std.bytes.starts_with(d, b"S1SUSPEND") || std.bytes.starts_with(d, b"S2SUSPEND") || std.bytes.starts_with(d, b"ULSUSPEND") { seen.push((at, 10, own(b"swsuspend"))) }
+        }
+        for s in seen {
+            if !quiet { let m = name.clone(); m.push_str(": warning: wiping old "); m.push_bytes(s.2); m.push_str(" signature."); c.warn(m) }
+            old.push((s.0, s.1))
+        }
+    }
+    if spare && !quiet {
+        let m = name.clone()
+        m.push_str(": warning: don't erase bootbits sectors\n        (")
+        m.push_str(table)
+        m.push_str(" partition table detected). Use -f to force.")
+        c.warn(m)
+    }
+    if label is .Some(l) { if l.len() > 15 { if !quiet { c.warn("Label was truncated.") }; let t = own(l.view_range(0, 15)); label = .Some(move t) } }
+    let bad: Vec<u64> = []
+    if check {
+        if !look.plain() { if !mkswap_check(mut c, fd, page, pages, mut bad) { return true } }
+    }
+    let id = uuid ?? uuid_new(false)
+
+    // Now it is written.
+    if make && size > 0 {
+        let code = ask(91, fd.to_u64(), 0x180, 0, 0, 0)
+        // On Btrfs a swap file must not be copied on writing. Others don't know the flag.
+        let flags: [u16; 4] = [0; 4]
+        if Sys.sys_winsize(fd, 0x80086601, mut flags) == 0 { flags[1] = flags[1] | 0x80; let _ = Sys.sys_winsize(fd, 0x40086602, mut flags) }
+        if code >= 0 { code = ask(77, fd.to_u64(), size, 0, 0, 0) }
+        if code < 0 { return mkswap_error(mut c, "cannot allocate swap file ", name, "", (0 - code).to_i32()) }
+        let got = ask(285, fd.to_u64(), 0, 0, size, 0)
+        if got == -95 { got = fallocate_write(fd, 0, size) }
+        if got < 0 { return mkswap_error(mut c, "cannot allocate swap file ", name, "", (0 - got).to_i32()) }
+    }
+    let first = std.bytes.Bytes.zeroed(page)
+    for k in 0..4 { first.set(1024 + k, swap_byte(1, k, big)); first.set(1028 + k, swap_byte(pages - 1, k, big)); first.set(1032 + k, swap_byte(bad.len(), k, big)) }
+    for k in 0..16 { first.set(1036 + k, id.byte(k)) }
+    if label is .Some(l) { for k in 0..l.len() { first.set(1052 + k, l.byte(k)) } }
+    for i in 0..bad.len() { let v = bad[i]; for k in 0..4 { first.set(1536 + 4 * i + k, swap_byte(v, k, big)) } }
+    for k in 0..10 { first.set(page - 10 + k, "SWAPSPACE2".byte(k)) }
+    // The header without the first block, if that stays. The signature goes in last, with its page.
+    let code: i32 = try {
+        for x in old { if x.0 >= page { if seek(fd, x.0.to_i64(), 0) is .None { fail std.os.Errno { code: 29 } }; write_all(fd, std.bytes.Bytes.zeroed(x.1))? } }
+        // What is in front of the offset isn't part of the area.
+        let skip: u64 = if spare || offset > 0 { 1024 } else { 0 }
+        if seek(fd, (offset + skip).to_i64(), 0) is .None { fail std.os.Errno { code: 29 } }
+        write_all(fd, first.view_range(skip, page))?
+        0
+    } catch { std.os.Errno { code } => code }
+    if code == 0 { let got = ask(74, fd.to_u64(), 0, 0, 0, 0); if got < 0 { code = (0 - got).to_i32() } }
+    if code != 0 { return mkswap_error(mut c, "", name, ": unable to write signature page", code) }
+    if quiet { return true }
+    let m = own(b"Setting up swapspace version 1, size = ")
+    m.push_bytes(cpu_size((pages - 1 - bad.len()) * page, false, true))
+    m.push_str(" (")
+    m.push_u64((pages - 1 - bad.len()) * page)
+    m.push_str(" bytes)\n")
+    if label is .Some(l) { m.push_str("LABEL="); m.push_bytes(l) } else { m.push_str("no label") }
+    m.push_str(", UUID=")
+    m.push_bytes(uuid_text(id))
+    m.push_byte('\n')
+    c.put(m)
+    true
+}
+
+/// Byte `k` of a number in the header.
+priv fn swap_byte(v: u64, k: u64, big: bool) -> u8 { (v >> (if big { 24 - 8 * k } else { 8 * k }) & 255).to_u8() }
+
+/// Reads every page. The header has room for some bad ones.
+priv fn mkswap_check(mut c: Ctx, fd: i32, page: u64, pages: u64, mut bad: Vec<u64>) -> bool needs { Sys, std.os.Libc } {
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < pages {
+        // Many at once, and one by one where that fails.
+        let many: u64 = if pages - at < 64 { pages - at } else { 64 }
+        if seek(fd, (at * page).to_i64(), 0) is .None { c.complain("seek failed in check_blocks", 0); return false }
+        buf.clear()
+        let good = try { while buf.len() < many * page { if fill_more(mut buf, fd, many * page - buf.len())? == 0 { break } }; buf.len() == many * page } catch { std.os.Errno { .. } => false }
+        if !good {
+            for k in at..at + many {
+                let d = zip_bytes(fd, k * page, page) ?? std.bytes.Bytes.new()
+                if d.len() == page { continue }
+                if k == 0 { c.complain("fatal: first page unreadable", 0); return false }
+                if bad.len() >= (page - 1536 - 10) / 4 { c.complain("too many bad pages", 0); return false }
+                bad.push(k)
+            }
+        }
+        at += many
+    }
+    if bad.len() > 0 { let b = own(b""); b.push_u64(bad.len()); b.push_str(if bad.len() == 1 { " bad page\n" } else { " bad pages\n" }); c.put(b) }
+    true
+}
+
+// swapon and swapoff
+
+/// Finds the device that `LABEL=`, `UUID=` and the like stand for. Anything else is a path.
+priv fn swap_find(spec: [u8]) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let folder: str = if std.bytes.starts_with(spec, b"LABEL=") { "label" } else if std.bytes.starts_with(spec, b"UUID=") { "uuid" } else if std.bytes.starts_with(spec, b"PARTLABEL=") { "partlabel" } else if std.bytes.starts_with(spec, b"PARTUUID=") { "partuuid" } else { "" }
+    if folder.len() == 0 { return .Some(own(spec)) }
+    let word = own(spec[folder.len() + 1..])
+    if word.len() > 1 && (word.byte(0) == '"' || word.byte(0) == '\'') && word.byte(word.len() - 1) == word.byte(0) { word = own(word.view_range(1, word.len() - 1)) }
+    let path = own(b"/dev/disk/by-")
+    path.push_str(folder)
+    path.push_byte('/')
+    for b in word.view_of() {
+        if folder.len() == 4 || folder.len() == 8 { path.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }); continue }
+        // The links have other letters as \x20.
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b >= 128 || std.bytes.find_byte(b"#+-.:=@_", 0, 8, b) < 8 { path.push_byte(b) } else { path.push_str("\\x"); path.push_byte(HEX_LOW.byte((b >> 4).to_u64())); path.push_byte(HEX_LOW.byte((b & 15).to_u64())) }
+    }
+    if word.len() > 0 && std.bytes.find_byte(word, 0, word.len(), '/') == word.len() && cp_look(HERE, cpath(path), 0).code == 0 { return .Some(swap_path(path)) }
+    if folder.len() > 5 { return .None }
+    // Without these links every disk is asked itself.
+    let d = step_read(HERE, "/proc/partitions") ?? std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let w = swap_words(d.view_range(at, end))
+        at = end + 1
+        if w.len() != 4 || lines_digits(w[0], 0) != w[0].len() { continue }
+        let dev = own(b"/dev/")
+        dev.push_bytes(w[3])
+        let fd = files_open(HERE, dev, O_RDONLY | O_NONBLOCK, 0)
+        if fd < 0 { continue }
+        let h = swap_head(fd)
+        let _ = Sys.sys_close(fd)
+        if h is .Some(s) { if folder.len() == 5 && word.len() > 0 && std.bytes.eq(s.label, word) || folder.len() == 4 && same_word(uuid_text(s.uuid), word) { return .Some(dev) } }
+    }
+    .None
+}
+
+/// A path without links, or as it is if that can't be told.
+priv fn swap_path(path: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let here = names_cwd() ?? std.bytes.Bytes.new()
+    if here.len() == 1 { here.clear() }
+    let out = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.zeroed(256)
+    if path.len() == 0 || names_resolve(path, .All, here, mut out, mut buf) != 0 { own(path) } else { out }
+}
+
+/// How an area is to be used.
+priv struct SwapHow { rank: i64 = -1, discard: u64 = 0, maybe: bool = false, fix: bool = false, loud: bool = false }
+
+/// The words of `-o` or of the fourth column of fstab. False after a complaint.
+priv fn swap_options(mut c: Ctx, mut h: SwapHow, text: [u8], mut skip: bool) -> bool needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), ',')
+        let w = text[at..end]
+        at = end + 1
+        if std.bytes.eq(w, b"nofail") { h.maybe = true } else if std.bytes.eq(w, b"noauto") { skip = true } else if std.bytes.eq(w, b"discard") { h.discard = 0x10000 }
+        else if std.bytes.starts_with(w, b"discard=") { if !swap_discard(mut c, mut h, w[8..]) { return false } } else if std.bytes.starts_with(w, b"pri=") { if !swap_rank(mut c, mut h, w[4..]) { return false } }
+    }
+    true
+}
+
+priv fn swap_discard(mut c: Ctx, mut h: SwapHow, v: [u8]) -> bool needs { Sys, std.os.Libc } {
+    if std.bytes.eq(v, b"once") { h.discard = 0x30000 } else if std.bytes.eq(v, b"pages") { h.discard = 0x50000 } else { let _ = mkswap_error(mut c, "unsupported discard policy: ", v, "", 0); return false }
+    true
+}
+
+priv fn swap_rank(mut c: Ctx, mut h: SwapHow, v: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let minus: u64 = if v.len() > 1 && v[0] == '-' { 1 } else { 0 }
+    if v.len() == 0 || lines_digits(v, minus) != v.len() { let _ = mkswap_error(mut c, "failed to parse priority: '", v, "'", 0); return false }
+    let n = count_of(v[minus..]) ?? std.u64.MAX
+    if n > 32767 { let _ = mkswap_error(mut c, "failed to parse priority: '", v, "'", ERANGE_ID); return false }
+    h.rank = if minus == 1 { 0 - n.to_i64() } else { n.to_i64() }
+    true
+}
+
+priv fn swap_about(path: [u8], text: str) -> std.bytes.Bytes { let m = own(path); m.push_str(text); m }
+
+/// Starts to use one area. False if it didn't work.
+priv fn swap_start(mut c: Ctx, h: SwapHow, given: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let path = swap_path(given)
+    let fd = files_open(HERE, path, O_RDONLY | O_NONBLOCK | O_NOCTTY, 0)
+    if fd < 0 { let _ = mkswap_error(mut c, "cannot open ", path, "", -fd); return false }
+    let look = cp_look_fd(fd)
+    if look.mode & (if look.kind() == 6 { 7 } else { 0x3f }) != 0 {
+        let m = swap_about(path, ": insecure permissions ")
+        m.push_byte('0' + (look.mode >> 9 & 7).to_u8())
+        for s in [6u32, 3, 0] { m.push_byte('0' + (look.mode >> s & 7).to_u8()) }
+        m.push_str(", 0600 suggested.")
+        c.warn(m)
+    }
+    if look.plain() && look.uid != 0 { let m = swap_about(path, ": insecure file owner "); m.push_u64(look.uid); m.push_str(", 0 (root) suggested."); c.warn(m) }
+    if look.plain() && look.blocks * 512 < look.i.size { c.complain(swap_about(path, ": skipping - it appears to have holes."), 0); let _ = Sys.sys_close(fd); return false }
+    let found = swap_head(fd)
+    let _ = Sys.sys_close(fd)
+    let .Some(s) = found else { c.complain(swap_about(path, ": read swap header failed"), 0); return false }
+    if h.loud {
+        let m = swap_about(path, ": found signature [pagesize=")
+        m.push_u64(s.page)
+        m.push_str(if s.slept { ", signature=suspend]" } else { ", signature=swap]" })
+        c.warn(m)
+        if look.plain() { let m = swap_about(path, ": pagesize="); m.push_u64(s.page); m.push_str(", swapsize="); m.push_u64((s.last + 1) * s.page); m.push_str(", devsize="); m.push_u64(look.i.size); c.warn(m) }
+    }
+    if s.page != 4096 {
+        c.warn(swap_about(path, if h.fix { ": swap format pagesize does not match." } else { ": swap format pagesize does not match. (Use --fixpgsz to reinitialize it.)" }))
+        if h.fix {
+            c.warn(swap_about(path, ": reinitializing the swap."))
+            c.flush()
+            let words: Vec<std.bytes.Bytes> = [own(b"mkswap")]
+            if s.label.len() > 0 { words.push(own(b"-L")); words.push(s.label.clone()) }
+            words.push(own(b"-U"))
+            words.push(uuid_text(s.uuid))
+            words.push(path.clone())
+            let pid: i32 = try { Sys.sys_fork()? } catch { std.os.Errno { code } => { c.complain("fork failed", code); return false } }
+            if pid == 0 { let code = launch_become(words[0], words, 0, .None, env_get("PATH\0")); launch_failed(mut c, "failed to execute ", words[0], code); Sys.sys_exit(127) }
+            let status: i32 = 0
+            while Sys.sys_waitpid(pid, mut status, 0) < 0 { if date_errno() != EINTR { return false } }
+            if status != 0 { c.status = 1; return false }
+        }
+    } else if s.slept {
+        // What a sleeping system left there would be read again at the next start, over what is in use then.
+        c.warn(swap_about(path, ": software suspend data detected. Rewriting the swap signature."))
+        let to = files_open(HERE, path, O_WRONLY, 0)
+        let code: i32 = if to < 0 { -to } else if seek(to, (s.page - 10).to_i64(), 0) is .None { 29 } else { try { write_all(to, b"SWAPSPACE2")?; 0 } catch { std.os.Errno { code } => code } }
+        if to >= 0 { let got = ask(74, to.to_u64(), 0, 0, 0, 0); if code == 0 && got < 0 { code = (0 - got).to_i32() }; let _ = Sys.sys_close(to) }
+        if code != 0 { c.complain(swap_about(path, ": cannot write the signature"), code); return false }
+    }
+    if h.loud { let m = own(b"swapon "); m.push_bytes(path); m.push_byte('\n'); c.put(m); c.flush() }
+    let w = CWords.new([path.clone()], 0)
+    let got = ask(167, w.at[0], h.discard | (if h.rank >= 0 { 0x8000 | h.rank.to_u64() } else { 0 }), 0, 0, 0)
+    let _ = w.alive()
+    if got < 0 { c.complain(swap_about(path, ": swapon failed"), (0 - got).to_i32()); return false }
+    true
+}
+
+/// The swap areas in an fstab, or in all files `*.fstab` of a folder: what they are, and their options.
+priv fn swap_table(mut c: Ctx, path: [u8]) -> Option<Vec<(std.bytes.Bytes, std.bytes.Bytes)>> needs { Sys, std.os.Libc } {
+    let out: Vec<(std.bytes.Bytes, std.bytes.Bytes)> = []
+    let files: Vec<std.bytes.Bytes> = [own(path)]
+    if cp_look(HERE, cpath(path), 0).folder() {
+        files.clear()
+        let fd = files_open(HERE, path, O_RDONLY | O_DIRECTORY, 0)
+        if fd >= 0 {
+            let batch = std.bytes.Bytes.new()
+            let names = files_names(fd, mut batch)
+            let _ = Sys.sys_close(fd)
+            for n in names.all { let t = names.text.view_range(n.at, n.end - 1); if t[0] != '.' && std.bytes.ends_with(t, b".fstab") { let f = own(path); f.push_byte('/'); f.push_bytes(t); files.push(move f) } }
+            files.sort_by({ a, b => sort_versions(a, b) })
+        }
+    }
+    for f in files {
+        let fd = files_open(HERE, f, O_RDONLY, 0)
+        if fd < 0 { let _ = mkswap_error(mut c, "failed to parse ", f, "", -fd); return .None }
+        let _ = Sys.sys_close(fd)
+        let d = step_read(HERE, f) ?? std.bytes.Bytes.new()
+        let at: u64 = 0
+        while at < d.len() {
+            let end = std.bytes.find_byte(d, at, d.len(), '\n')
+            let w = swap_words(d.view_range(at, end))
+            at = end + 1
+            if w.len() < 3 || w[0].len() == 0 || w[0].byte(0) == '#' || !std.bytes.eq(w[2], b"swap") { continue }
+            out.push((w[0].clone(), if w.len() > 3 { w[3].clone() } else { std.bytes.Bytes.new() }))
+        }
+    }
+    .Some(move out)
+}
+
+priv const SWAP_COLUMNS: [str; 7] = ["NAME", "TYPE", "SIZE", "USED", "PRIO", "UUID", "LABEL"]
+
+priv fn swap_show(mut c: Ctx, columns: Vec<u64>, mut t: Table, bytes: bool) needs { Sys, std.os.Libc } {
+    for k in columns { t.head.push(own(SWAP_COLUMNS[k])); t.right.push(k >= 2 && k <= 4) }
+    for u in swap_uses() {
+        let h: Option<SwapHead> = .None
+        for k in columns { if k > 4 { let fd = files_open(HERE, u.name, O_RDONLY | O_NONBLOCK, 0); if fd >= 0 { h = swap_head(fd); let _ = Sys.sys_close(fd) }; break } }
+        let row: Vec<std.bytes.Bytes> = []
+        for k in columns {
+            row.push(match k {
+                0 => u.name.clone(), 1 => u.kind.clone(), 2 | 3 => { let n = if k == 2 { u.size } else { u.used }; cpu_size(n, bytes, false) }, 4 => u.rank.clone()
+                5 => if h is .Some(s) { uuid_text(s.uuid) } else { std.bytes.Bytes.new() }, _ => if h is .Some(s) { s.label.clone() } else { std.bytes.Bytes.new() }
+            })
+        }
+        t.rows.push(move row)
+    }
+    if t.rows.len() > 0 { t.show(mut c) }
+}
+
+pub fn swapon(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "all", takes: .Nothing, id: 'a' }, Long { name: "discard", takes: .Maybe, id: 'd' }, Long { name: "ifexists", takes: .Nothing, id: 'e' }, Long { name: "fixpgsz", takes: .Nothing, id: 'f' },
+        Long { name: "options", takes: .Value, id: 'o' }, Long { name: "priority", takes: .Value, id: 'p' }, Long { name: "summary", takes: .Nothing, id: 's' }, Long { name: "fstab", takes: .Value, id: 'T' },
+        Long { name: "show", takes: .Maybe, id: 1 }, Long { name: "output-all", takes: .Nothing, id: 2 }, Long { name: "noheadings", takes: .Nothing, id: 3 }, Long { name: "raw", takes: .Nothing, id: 4 }, Long { name: "bytes", takes: .Nothing, id: 5 },
+        Long { name: "verbose", takes: .Nothing, id: 'v' }, Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' },
+    ]
+    let shorts: [u8] = b"ad::efo:p:sT:L:U:vhV"
+    let p = demand_part(c, 1, shorts, longs)
+    let h = SwapHow {}
+    let all = false
+    let show = false
+    let brief = false
+    let bytes = false
+    let t = Table {}
+    let columns: Vec<u64> = [0, 1, 2, 3, 4]
+    let areas: Vec<std.bytes.Bytes> = []
+    let tables: Vec<std.bytes.Bytes> = []
+    let options: Option<std.bytes.Bytes> = .None
+    for x in p.hits {
+        let v = x.value.clone() ?? std.bytes.Bytes.new()
+        match x.id {
+            'a' => { all = true }, 'e' => { h.maybe = true }, 'f' => { h.fix = true }, 'v' => { h.loud = true }, 's' => { brief = true }
+            'd' => { if x.value is .None { h.discard = 0x10000 } else if !swap_discard(mut c, mut h, v) { return true } }
+            'p' => { if !swap_rank(mut c, mut h, v) { return true } }
+            'o' => { options = .Some(move v) }
+            'T' => { tables.push(move v) }
+            'L' | 'U' => { let m = own(if x.id == 'L' { "LABEL=" } else { "UUID=" }); m.push_bytes(v); areas.push(move m) }
+            1 => { show = true; if x.value is .Some(_) { if !table_columns(mut c, mut columns, v, SWAP_COLUMNS, false) { return true } } }
+            2 => { show = true; columns = [0, 1, 2, 3, 4, 5, 6] }
+            3 => { t.bare = true }, 4 => { t.raw = true }, 5 => { bytes = true }
+            'h' => { c.put(SWAPON_HELP); return true }
+            _ => { c.put(b"swapon (bcore)\n"); return true }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, SWAPON_HELP, 1) }
+    for w in p.rest { areas.push(w.clone()) }
+    if brief { let d = step_read(HERE, "/proc/swaps") ?? std.bytes.Bytes.new(); if std.bytes.find_byte(d, 0, d.len(), '\n') + 1 < d.len() { c.put(d) }; return true }
+    if show || !all && areas.len() == 0 {
+        if !show && (h.maybe || h.fix || h.discard != 0 || h.rank != -1 || options.is_some()) { return usage(mut c, "bad usage", 1) }
+        swap_show(mut c, columns, mut t, bytes)
+        return true
+    }
+    let unused = false
+    if options is .Some(o) { if !swap_options(mut c, mut h, o, mut unused) { return true } }
+    let bad = false
+    if all {
+        if tables.len() == 0 { tables.push(own(b"/etc/fstab")) }
+        for f in tables {
+            let .Some(list) = swap_table(mut c, f) else { return true }
+            for e in list {
+                let skip = false
+                let how = h.clone()
+                if !swap_options(mut c, mut how, e.1, mut skip) { bad = true; continue }
+                // The command line comes after the file.
+                if options is .Some(o) { let _ = swap_options(mut c, mut how, o, mut unused) }
+                let found = swap_find(e.0)
+                let path = found.clone() ?? e.0.clone()
+                if skip { if h.loud { c.warn(swap_about(path, ": noauto option -- ignored")) }; continue }
+                let look = cp_look(HERE, cpath(path), 0)
+                let used = false
+                for u in swap_uses() { if found.is_some() && (std.bytes.eq(u.name, path) || swap_same(cp_look(HERE, cpath(u.name), 0), look)) { used = true } }
+                if used { if h.loud { c.warn(swap_about(path, ": already active -- ignored")) }; continue }
+                if how.maybe && (found is .None || look.code != 0) { if h.loud { c.warn(swap_about(path, ": inaccessible -- ignored")) }; continue }
+                if found is .None { let _ = mkswap_error(mut c, "cannot find the device for ", e.0, "", 0); bad = true; continue }
+                if !swap_start(mut c, how, path) { bad = true }
+            }
+        }
+    }
+    for a in areas {
+        let .Some(path) = swap_find(a) else {
+            if h.maybe { continue }
+            let _ = mkswap_error(mut c, "cannot find the device for ", if std.bytes.find_byte(a, 0, a.len(), '=') < a.len() { a.clone() } else { a.clone() }, "", 0)
+            bad = true
+            continue
+        }
+        if h.maybe && cp_look(HERE, cpath(path), 0).code == ENOENT { if h.loud { let m = path.clone(); m.push_str(": inaccessible -- ignored"); c.warn(m) }; continue }
+        if !swap_start(mut c, h, path) { bad = true }
+    }
+    c.status = if bad { 255 } else { 0 }
+    true
+}
+
+/// Stops using one area. 0, or the error.
+priv fn swap_stop(mut c: Ctx, path: [u8], loud: bool) -> i32 needs { Sys, std.os.Libc } {
+    if loud { let m = own(b"swapoff "); m.push_bytes(path); m.push_byte('\n'); c.put(m); c.flush() }
+    let w = CWords.new([own(path)], 0)
+    let got = ask(168, w.at[0], 0, 0, 0, 0)
+    let _ = w.alive()
+    if got < 0 { (0 - got).to_i32() } else { 0 }
+}
+
+pub fn swapoff(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [Long { name: "all", takes: .Nothing, id: 'a' }, Long { name: "verbose", takes: .Nothing, id: 'v' }, Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' }]
+    let shorts: [u8] = b"aL:U:vhV"
+    let p = demand_part(c, 1, shorts, longs)
+    let all = false
+    let loud = false
+    let areas: Vec<std.bytes.Bytes> = []
+    for x in p.hits {
+        match x.id {
+            'a' => { all = true }, 'v' => { loud = true }
+            'L' | 'U' => { let m = own(if x.id == 'L' { "LABEL=" } else { "UUID=" }); m.push_bytes(x.value ?? std.bytes.Bytes.new()); areas.push(move m) }
+            'h' => { c.put(SWAPOFF_HELP); return true }
+            _ => { c.put(b"swapoff (bcore)\n"); return true }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, SWAPOFF_HELP, 16) }
+    for w in p.rest { areas.push(w.clone()) }
+    if !all && areas.len() == 0 { return usage(mut c, "bad usage", 16) }
+    let status: u8 = 0
+    for a in areas {
+        // An area in use can also be known by its label.
+        let found = swap_find(a)
+        if found is .None { for u in swap_uses() { let fd = files_open(HERE, u.name, O_RDONLY | O_NONBLOCK, 0); if fd < 0 { continue }; let h = swap_head(fd); let _ = Sys.sys_close(fd); if h is .Some(s) { if std.bytes.starts_with(a, b"LABEL=") && std.bytes.eq(s.label, a.view_range(6, a.len())) || std.bytes.starts_with(a, b"UUID=") && same_word(uuid_text(s.uuid), a.view_range(5, a.len())) { found = .Some(u.name.clone()) } } } }
+        let .Some(path) = found else { let _ = mkswap_error(mut c, "cannot find the device for ", a, "", 0); status = 4; continue }
+        let code = swap_stop(mut c, swap_path(path), loud)
+        if code == 0 { continue }
+        if code == 1 { c.complain("Not superuser.", 0); c.status = 4; return true }
+        let _ = mkswap_error(mut c, "", path, ": swapoff failed", code)
+        status = if code == 12 { 2 } else { 4 }
+    }
+    if all {
+        let good: u64 = 0
+        let bad: u64 = 0
+        let uses = swap_uses()
+        uses.reverse()
+        for u in uses {
+            let code = swap_stop(mut c, u.name, loud)
+            if code == 0 { good += 1; continue }
+            if code == 1 { c.complain("Not superuser.", 0); c.status = 32; return true }
+            bad += 1
+            let _ = mkswap_error(mut c, "", u.name, ": swapoff failed", code)
+        }
+        if bad > 0 { status = if good > 0 { 64 } else { 32 } }
+    }
+    c.status = status
+    true
+}

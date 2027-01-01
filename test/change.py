@@ -13,7 +13,7 @@ change.py crash OURS ORIGINALS [DIR]           kills both at every file operatio
 """
 import collections, concurrent.futures, hashlib, multiprocessing as mp, os, pty, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
 STRACE = shutil.which("strace") or "strace"
-TOOLS = ["mkdir", "rmdir", "touch", "tee", "ln", "chmod", "chown", "cp", "mv", "rm", "install", "truncate", "split", "csplit", "shred", "dd", "mktemp", "mkfifo", "mknod", "chgrp", "tree"]
+TOOLS = ["mkdir", "rmdir", "touch", "tee", "ln", "chmod", "chown", "cp", "mv", "rm", "install", "truncate", "split", "csplit", "shred", "dd", "mktemp", "mkfifo", "mknod", "chgrp", "tree", "fallocate", "mkswap"]
 
 def setup(d, r):
     os.makedirs(d + "/dir/sub/deep"); os.makedirs(d + "/full/x"); os.mkdir(d + "/shut"); os.mkdir(d + "/other")
@@ -107,6 +107,11 @@ def gen(t, r):
     if t == "truncate":
         size = lambda: r.choice(["", "", "+", "-", "<", ">", "/", "%", "< ", "<+", "%-"]) + (str(r.randrange(40)) if r.random() < .8 else r.choice(["0", "x", "", "1k", "1KB", "K", "99999999999999999999", "010", "3K"]))
         return mix("-c", "-o", "-r a", "-r none", "-r dir", "--no-create", "--bogus") + (["-s", size()] if r.random() < .9 else []) + [x for x in some() if x != "pipe"]
+    if t == "fallocate":
+        size = lambda: r.choice(["1", "100", "4096", "8192", "5000", "1K", "4KiB", "1KB", "1.5K", "0x1000", "010", "0", "x", "-5", "12K", "400000"])
+        return mix("-n", "-v", "-v", "--bogus") + r.choice([[], [], ["-p"], ["-z"], ["-d"], ["-d"], ["-x"], ["-c"], ["-i"], ["-p", "-z"]]) + (["-l", size()] if r.random() < .8 else []) + (["-o", size()] if r.random() < .5 else []) + [r.choice(["a", "b", "big", "big", "holes", "holes", "new", "none", "ro", "dir", "link", "dead", "gone/x", "empty"])] * r.choice([1, 1, 1, 1, 0])
+    if t == "mkswap":
+        return ["-U", r.choice(["11111111-2222-3333-4444-555555555555"] * 9 + ["clear", "x"])] + mix("-q", "-f", "-L name", "-L a_label_that_is_too_long", "-e big", "-e little", "-e odd", "-p 8192", "-p 65536", "-p 1000", "-o 4096", "-o 8K", "-v 1", "-v 0", "--lock", "-c", "--bogus") + [r.choice(["big", "big", "big", "holes", "a", "gone", "link", "empty", "ro", "hard"])] + r.choice([[], [], [], ["100"], ["39"], ["40"], ["5000"], ["x"]])
     if t == "split":
         many = lambda: str(r.randrange(1, 12)) if r.random() < .85 else r.choice(["0", "x", "", "1k", "010", "18446744073709551616"])
         # With more pieces than bytes the original goes on past the last one, or for ever.
@@ -142,10 +147,10 @@ def fuzz(a):
     ours, orig, secs, base, seed = a; r = random.Random(seed); end = time.time() + secs; n = collections.Counter(); bad = {}
     top = tempfile.mkdtemp(prefix="bt-change-", dir=base); up = top + "/in"; w = up + "/w"  # `..` is part of what gets compared
     while time.time() < end:
-        t = r.choice([x for x in TOOLS if x != "tree" or os.path.exists(orig + "/tree")]); args = gen(t, r); say = b"to every place\n"; s = r.random()
+        where = lambda x: next((f for f in (f"{orig}/{x}", "/usr/sbin/" + x) if os.path.exists(f)), None); t = r.choice([x for x in TOOLS if x not in ("tree", "mkswap") or where(x)]); args = gen(t, r); say = b"to every place\n"; s = r.random()
         if t == "rm" and r.random() < .3: args = [r.choice(["-i", "-i", "-fi", "-if"])] + args; say = b"".join(r.choices([b"y\n", b"y\n", b"n\n", b"Yes\n", b"\n", b" y\n", b"1\n"], k=r.randrange(7))) + r.choice([b"", b"y"])
         um = r.choice([0o22, 0o22, 0o77, 0o2, 0o777, 0]); res = []
-        for b in (f"{orig}/{t}", ours):
+        for b in (where(t) or f"{orig}/{t}", ours):
             os.makedirs(w); setup(w, random.Random(s)); began = time.time()
             try: o = run(b, t, args, w, um, say)
             except subprocess.TimeoutExpired: o = ("timeout",)
@@ -154,6 +159,12 @@ def fuzz(a):
             res.append((o, left)); wipe(up)
             if FAR: wipe(far_of(w))
         n[t] += 1
+        # With an offset it clears the first 1024 bytes of the file as well, which aren't part of the area.
+        # Fewer blocks than a page has are all there are for it, and here too few. Of several things that are wrong either can be told.
+        if t == "mkswap" and ("-o" in args and res[0][0][0] == 0 or "-p" in args and args[-1] in ("39", "40") or res[0][0][0] == res[1][0][0] == 1): continue
+        if t == "mkswap": res = [(tuple(re.sub(rb"\nmkswap: \w+ contains holes [^\n]*\n( {8}[^\n]*\n)+\n?", b"", x) if isinstance(x, bytes) else x for x in o), left) for o, left in res]  # it can't see holes on this disk
+        # A hole that ends inside of a block takes the rest of the block with it there, whatever it holds. Here only the range counts.
+        if t == "fallocate" and {"-d", "--dig-holes"} & set(args) and "-l" in args: continue
         if t == "mktemp":
             # The letters are left to chance, but how many they are and where isn't.
             last = any("XX.XXX" in x for x in args); hide = lambda x: re.sub(r"(mk-X+\.)\w{3}(?=\w*)", r"\1XXX", y) if (y := re.sub(r"(mk-|tmp\.)(\w{3,})", lambda m: m[1] + "X" * len(m[2]), x)) and last else y

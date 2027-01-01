@@ -233,6 +233,10 @@ A copy is readable for its owner alone until it has its mode. If it can't be fin
 
 `dmesg -T` shows the messages of the kernel with the time of day, `-l err,warn` only the bad ones, `-w` waits for more. `sysctl kernel.hostname` shows a setting, `sysctl -w NAME=VALUE` changes it, `-p FILE` takes them from a file. `mountpoint DIR` tells whether something is mounted there, `namei -l PATH` shows who may pass on the way to a file, `whereis NAME` finds a program and its manual, `run-parts DIR` runs all programs in a folder, and `script` keeps what happens on a terminal.
 
+`lslocks` shows who holds a lock on which file, and with `-o +BLOCKER` who keeps others waiting. `fallocate -l 1G FILE` gives a file its room at once, `-d` turns its zeros into holes. `mkswap -F -s 2G FILE` makes a swap file, `swapon FILE` uses it, `swapon` alone shows what is in use, and `swapoff FILE` ends that.
+
+`strings FILE` shows the texts in a program or any other file, `-n 8` only longer ones, and `-t x` where they are.
+
 ## Options for shell scripts
 
 `getopt` takes the options of a script apart and quotes them for the shell, with all options of util-linux's.

@@ -1,0 +1,265 @@
+/// `lslocks`: who holds a lock on which file.
+namespace bcore
+
+priv const LSLOCKS_HELP: str = "Usage: lslocks [OPTION]...\nShow the locks on files that processes hold or wait for.\n\n  -p, --pid=PID  only those of PID\n  -i, --noinaccessible  none whose file can't be told\n  -b, --bytes  sizes in bytes; -u, --notruncate  nothing, for no column is ever cut\n  -o, --output=LIST  these columns, or with a plus in front these as well; --output-all  all; -H, --list-columns  what there is\n  -n, --noheadings; -r, --raw  one blank between columns; -J, --json\n"
+
+priv const LOCK_COLUMNS: [str; 13] = ["COMMAND", "PID", "TYPE", "SIZE", "INODE", "MAJ:MIN", "MODE", "M", "START", "END", "PATH", "BLOCKER", "HOLDERS"]
+priv const LOCK_TEXTS: [str; 13] = ["command of the process holding the lock", "PID of the process holding the lock", "kind of lock", "size of the lock, use <number> if --bytes is given", "inode number", "major:minor device number", "lock access mode", "mandatory state of the lock: 0 (none), 1 (set)", "relative byte offset of the lock", "ending offset of the lock", "path of the locked file", "PID of the process blocking the lock", "holders of the lock"]
+priv const LOCK_KINDS: [str; 13] = ["string", "integer", "string", "string|number", "integer", "string", "string", "boolean", "integer", "integer", "string", "integer", "string"]
+
+/// A line of `/proc/locks`: number, words, and everything behind the number as the files in `fdinfo` have it too.
+priv struct Lock { id: std.bytes.Bytes, rest: std.bytes.Bytes, kind: std.bytes.Bytes, must: bool, mode: std.bytes.Bytes, waits: bool, pid: i64, major: u64, minor: u64, inode: u64, from: u64, to: u64, blocker: i64 = 0, command: std.bytes.Bytes, path: std.bytes.Bytes, size: u64 = 0, holders: Vec<std.bytes.Bytes> }
+
+priv fn lock_read(line: [u8]) -> Option<Lock> {
+    let w: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    let second: u64 = 0
+    while at < line.len() {
+        let end = std.bytes.find_byte(line, at, line.len(), ' ')
+        if end > at { if w.len() == 1 { second = at }; w.push(own(line[at..end])) }
+        at = end + 1
+    }
+    let waits = w.len() > 1 && std.bytes.eq(w[1], b"->")
+    let k: u64 = if waits { 2 } else { 1 }
+    if w.len() < k + 7 { return .None }
+    let place = w[k + 4].clone()
+    let a = std.bytes.find_byte(place, 0, place.len(), ':')
+    let b = if a < place.len() { std.bytes.find_byte(place, a + 1, place.len(), ':') } else { a }
+    if b >= place.len() { return .None }
+    let pid = w[k + 3].clone()
+    let id = w[0].clone()
+    if id.len() > 0 { id.truncate(id.len() - 1) }
+    .Some(Lock {
+        id: move id, rest: own(line[second..]), kind: w[k].clone(), must: std.bytes.eq(w[k + 1], b"MANDATORY"), mode: w[k + 2].clone(), waits, pid: if pid.byte(0) == '-' { -1 } else { (count_of(pid) ?? 0).to_i64() }
+        major: lock_hex(place.view_range(0, a)), minor: lock_hex(place.view_range(a + 1, b)), inode: count_of(place.view_range(b + 1, place.len())) ?? 0
+        from: count_of(w[k + 5]) ?? 0, to: count_of(w[k + 6]) ?? 0, command: std.bytes.Bytes.new(), path: std.bytes.Bytes.new(), holders: []
+    })
+}
+
+priv fn lock_hex(t: [u8]) -> u64 { let n: u64 = 0; for b in t { n = n * 16 + opts_digit(b) % 16 }; n }
+
+priv fn lock_path(pid: i64, what: str) -> std.bytes.Bytes { let b = own(b"/proc/"); b.push_i64(pid); b.push_str(what); b }
+
+priv fn lock_names(path: [u8], mut batch: std.bytes.Bytes) -> Vec<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let out: Vec<std.bytes.Bytes> = []
+    let fd = files_open(HERE, path, O_RDONLY | O_DIRECTORY, 0)
+    if fd < 0 { return out }
+    let names = files_names(fd, mut batch)
+    let _ = Sys.sys_close(fd)
+    for n in names.all { let t = names.text.view_range(n.at, n.end - 1); if lines_digits(t, 0) == t.len() { out.push(own(t)) } }
+    out
+}
+
+priv fn lock_command(pid: i64) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let t = step_read(HERE, lock_path(pid, "/comm")) ?? std.bytes.Bytes.new()
+    if t.len() > 0 && t.byte(t.len() - 1) == '\n' { t.truncate(t.len() - 1) }
+    t
+}
+
+pub fn lslocks(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "bytes", takes: .Nothing, id: 'b' }, Long { name: "json", takes: .Nothing, id: 'J' }, Long { name: "noinaccessible", takes: .Nothing, id: 'i' }, Long { name: "noheadings", takes: .Nothing, id: 'n' },
+        Long { name: "output", takes: .Value, id: 'o' }, Long { name: "output-all", takes: .Nothing, id: 1 }, Long { name: "pid", takes: .Value, id: 'p' }, Long { name: "raw", takes: .Nothing, id: 'r' },
+        Long { name: "notruncate", takes: .Nothing, id: 'u' }, Long { name: "list-columns", takes: .Nothing, id: 'H' }, Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' },
+    ]
+    let shorts: [u8] = b"bJino:p:ruHhV"
+    let p = demand_part(c, 1, shorts, longs)
+    let columns: Vec<u64> = [0, 1, 2, 3, 6, 7, 8, 9, 10]
+    let t = Table {}
+    let bytes = false
+    let json = false
+    let sure = false
+    let list = false
+    let only: i64 = 0
+    for h in p.hits {
+        let v = h.value.clone() ?? std.bytes.Bytes.new()
+        match h.id {
+            'b' => { bytes = true }, 'J' => { json = true }, 'i' => { sure = true }, 'n' => { t.bare = true }, 'r' => { t.raw = true }, 'u' => {}, 'H' => { list = true }
+            1 => { columns.clear(); for k in 0..13 { columns.push(k) } }
+            'o' => { if !table_columns(mut c, mut columns, v, LOCK_COLUMNS, true) { return true } }
+            'p' => {
+                if v.len() == 0 || lines_digits(v, 0) != v.len() { return step_no(mut c, "invalid PID argument: '", v, "'") }
+                only = (count_of(v) ?? 0).to_i64()
+            }
+            'h' => { c.put(LSLOCKS_HELP); return true }
+            _ => { c.put(b"lslocks (bcore)\n"); return true }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, LSLOCKS_HELP, 1) }
+    if json && t.raw { c.complain("mutually exclusive arguments: --json --raw", 0); return true }
+    if list { lock_columns(mut c, mut t, json); return true }
+    let text = try { lock_file()? } catch { std.os.Errno { code } => { c.complain("cannot open /proc/locks", code); return true } }
+    let all: Vec<Lock> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        if lock_read(text.view_range(at, end)) is .Some(l) { all.push(move l) }
+        at = end + 1
+    }
+    // The newest is last in the file and first here. The one that holds a lock is in front of those that wait for it.
+    for k in 1..all.len() { if all[k].waits { for i in 0..k { if !all[i].waits && std.bytes.eq(all[i].id, all[k].id) { let who = all[i].pid; all[k].blocker = who } } } }
+    all.reverse()
+    let batch = std.bytes.Bytes.new()
+    let every = false
+    for k in columns { if k == 12 { every = true } }
+    for l in all { if l.pid < 0 { every = true } }
+    if every { lock_holders(mut all, mut batch) }
+    for i in 0..all.len() {
+        if only > 0 && all[i].pid != only { continue }
+        lock_fill(mut all[i], mut batch)
+    }
+    for k in columns { t.head.push(own(LOCK_COLUMNS[k])); t.right.push(k == 1 || k == 2 || k == 3 || k == 4 || k == 7 || k == 8 || k == 9 || k == 11) }
+    let out = own(b"{\n   \"locks\": [")
+    let first = true
+    for l in all {
+        if only > 0 && l.pid != only || sure && (l.path.len() == 0 || std.bytes.ends_with(l.path, b"...")) { continue }
+        let row: Vec<std.bytes.Bytes> = []
+        for k in columns {
+            let b = std.bytes.Bytes.new()
+            match k {
+                0 => { b.push_bytes(if l.command.len() == 0 { own(b"(undefined)") } else { l.command.clone() }); if !t.raw && !json && !(columns.len() == 1) { while b.len() < 15 { b.push_byte(' ') } } }
+                1 => b.push_i64(l.pid)
+                2 => b.push_bytes(l.kind)
+                3 => { if l.size > 0 { b.push_bytes(cpu_size(l.size, bytes, false)) } }
+                4 => b.push_u64(l.inode)
+                5 => { b.push_u64(l.major); b.push_byte(':'); b.push_u64(l.minor); if !t.raw && !json { let n = own(b""); pads(mut n, if l.major < 10 { 2 } else if l.major < 100 { 1 } else { 0 }); n.push_bytes(b); b = move n } }
+                6 => { b.push_bytes(l.mode); if l.waits { b.push_byte('*') } }
+                7 => b.push_byte(if l.must { '1' } else { '0' })
+                8 | 9 => { let v = own(b""); v.push_u64(if k == 8 { l.from } else { l.to }); if !t.raw && !json && (k == 9 || t.bare) && v.len() < 10 { pads(mut b, 10 - v.len()) }; b.push_bytes(v) }
+                10 => b.push_bytes(l.path)
+                11 => { if l.blocker != 0 { b.push_i64(l.blocker) } }
+                _ => { for i in 0..l.holders.len() { if i > 0 { b.push_byte('\n') }; b.push_bytes(l.holders[i]) } }
+            }
+            row.push(move b)
+        }
+        if !json {
+            if t.raw { for i in 0..row.len() { if columns[i] == 12 { let x = std.bytes.Bytes.new(); for b in row[i].view_of() { if b == '\n' { x.push_str("\\x0a") } else { x.push_byte(b) } }; row[i] = move x } }; t.rows.push(move row); continue }
+            // Each holder has a line of its own.
+            let more: Vec<std.bytes.Bytes> = []
+            for i in 0..row.len() { if columns[i] == 12 && l.holders.len() > 0 { row[i] = l.holders[0].clone(); for q in 1..l.holders.len() { more.push(l.holders[q].clone()) } } }
+            t.rows.push(move row)
+            for m in more { let r: Vec<std.bytes.Bytes> = []; for k in columns { r.push(if k == 12 { m.clone() } else { std.bytes.Bytes.new() }) }; t.rows.push(move r) }
+            continue
+        }
+        out.push_str(if first { "\n      {" } else { ",{" })
+        first = false
+        for i in 0..row.len() {
+            out.push_str(if i == 0 { "\n         " } else { ",\n         " })
+            let low = std.bytes.Bytes.new()
+            for x in own(LOCK_COLUMNS[columns[i]]).view_of() { low.push_byte(if x >= 'A' && x <= 'Z' { x + 32 } else { x }) }
+            json_text(mut out, low)
+            out.push_str(": ")
+            let k = columns[i]
+            if k == 12 {
+                if l.holders.len() == 0 { out.push_str("[]"); continue }
+                out.push_str("[\n             ")
+                for q in 0..l.holders.len() { if q > 0 { out.push_str(", ") }; json_text(mut out, l.holders[q]) }
+                out.push_str("\n         ]")
+            } else if k == 7 { out.push_str(if l.must { "true" } else { "false" }) } else if row[i].len() == 0 { out.push_str("null") }
+            else if k == 1 || k == 4 || k == 8 || k == 9 || k == 11 || k == 3 && bytes { out.push_bytes(row[i]) } else { json_text(mut out, row[i]) }
+        }
+        out.push_str("\n      }")
+    }
+    if json { out.push_str(if first { "\n\n   ]\n}\n" } else { "\n   ]\n}\n" }); if !first { c.put(out) } } else if t.rows.len() > 0 { t.show(mut c) }
+    true
+}
+
+priv fn lock_file() -> std.bytes.Bytes needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let fd = files_open(HERE, b"/proc/locks", O_RDONLY, 0)
+    if fd < 0 { fail std.os.Errno { code: -fd } }
+    defer { let _ = Sys.sys_close(fd) }
+    let d = std.bytes.Bytes.new()
+    while fill_more(mut d, fd, 65536)? > 0 {}
+    d
+}
+
+/// Finds which descriptors of which processes each lock belongs to. Those of an open file have no process of their own, so the first is named.
+priv fn lock_holders(mut all: Vec<Lock>, mut batch: std.bytes.Bytes) needs { Sys, std.os.Libc } {
+    for who in lock_names(b"/proc", mut batch) {
+        let pid = (count_of(who) ?? 0).to_i64()
+        let command: Option<std.bytes.Bytes> = .None
+        for fd in lock_names(lock_path(pid, "/fdinfo"), mut batch) {
+            let path = lock_path(pid, "/fdinfo/")
+            path.push_bytes(fd)
+            let d = step_read(HERE, path) ?? std.bytes.Bytes.new()
+            let at = std.bytes.find(d, 0, d.len(), b"lock:\t")
+            while at < d.len() {
+                let end = std.bytes.find_byte(d, at, d.len(), '\n')
+                let from = std.bytes.find_byte(d, at, end, ' ') + 1
+                for i in 0..all.len() {
+                    if all[i].waits || from >= end || !std.bytes.eq(all[i].rest, d.view_range(from, end)) { continue }
+                    let name = (if command is .Some(x) { x.clone() } else { lock_command(pid) })
+                    command = .Some(name.clone())
+                    if all[i].pid < 0 { all[i].pid = pid }
+                    let h = who.clone()
+                    h.push_byte(',')
+                    h.push_bytes(name)
+                    h.push_byte(',')
+                    h.push_bytes(fd)
+                    all[i].holders.push(move h)
+                }
+                at = std.bytes.find(d, end, d.len(), b"lock:\t")
+            }
+        }
+    }
+}
+
+/// What the process that has the lock knows: its name, and the path and size of the file.
+priv fn lock_fill(mut l: Lock, mut batch: std.bytes.Bytes) needs { Sys, std.os.Libc } {
+    if l.pid > 0 {
+        l.command = lock_command(l.pid)
+        let found = false
+        for fd in lock_names(lock_path(l.pid, "/fd"), mut batch) {
+            let path = lock_path(l.pid, "/fd/")
+            path.push_bytes(fd)
+            let look = cp_look(HERE, cpath(path), 0)
+            if look.code != 0 || look.id.ino != l.inode { continue }
+            let (major, minor) = (look.id.dev >> 8 & 0xfff, look.id.dev & 0xff | look.id.dev >> 12 & 0xfff00)
+            let exact = major == l.major && minor == l.minor
+            // Some file systems show another device here than the kernel's list has.
+            if found && !exact { continue }
+            found = true
+            let room = std.bytes.Bytes.zeroed(4097)
+            let n: i64 = try { Sys.sys_readlink(cpath(path), mut room.slice_mut(0, 4096))? } catch { std.os.Errno { .. } => 0 }
+            l.path = own(room.view_range(0, n.to_u64()))
+            l.size = look.i.size
+            if exact { return }
+        }
+        if found { return }
+    }
+    // Then at least where the file system is.
+    let d = step_read(HERE, "/proc/self/mountinfo") ?? std.bytes.Bytes.new()
+    let want = own(b" ")
+    want.push_u64(l.major)
+    want.push_byte(':')
+    want.push_u64(l.minor)
+    want.push_byte(' ')
+    let at = std.bytes.find(d, 0, d.len(), want)
+    if at >= d.len() { return }
+    let from = std.bytes.find_byte(d, at + want.len(), d.len(), ' ') + 1
+    let end = std.bytes.find_byte(d, from, d.len(), ' ')
+    if from < end { l.path = own(d.view_range(from, end)); l.path.push_str("...") }
+}
+
+/// `-H`.
+priv fn lock_columns(mut c: Ctx, mut t: Table, json: bool) needs { Sys, std.os.Libc } {
+    if json {
+        let b = own(b"{\n   \"lslocks-columns\": [")
+        for k in 0..13 {
+            b.push_str(if k == 0 { "\n      {\n         \"holder\": \"" } else { ",{\n         \"holder\": \"" })
+            b.push_str(LOCK_COLUMNS[k])
+            b.push_str("\",\n         \"type\": \"<")
+            b.push_str(LOCK_KINDS[k])
+            b.push_str(">\",\n         \"description\": \"")
+            b.push_str(LOCK_TEXTS[k])
+            b.push_str("\"\n      }")
+        }
+        b.push_str("\n   ]\n}\n")
+        c.put(b)
+        return
+    }
+    t.bare = true
+    for k in 0..3 { t.head.push(std.bytes.Bytes.new()); t.right.push(k == 0) }
+    for k in 0..13 { let kind = own(b"<"); kind.push_str(LOCK_KINDS[k]); kind.push_byte('>'); t.rows.push([own(LOCK_COLUMNS[k]), move kind, own(LOCK_TEXTS[k])]) }
+    t.show(mut c)
+}
