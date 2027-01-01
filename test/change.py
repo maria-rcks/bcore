@@ -269,7 +269,7 @@ def cut_off(ours, orig):
 def guard(ours, seconds):
     """Nothing here needs the original. Every line says what was tried and how often it went wrong."""
     import ctypes, threading; libc = ctypes.CDLL(None, use_errno=True); bad = 0
-    top = tempfile.mkdtemp(prefix="bt-guard-"); os.mkdir(top + "/bin"); [os.symlink(ours, f"{top}/bin/{t}") for t in ("cp", "mv", "rm", "chmod", "mkdir")]; go = lambda t, *a, **k: subprocess.run([t, *a], executable=ours, cwd=top, capture_output=True, env={"LC_ALL": "C", "PATH": "/none"}, **k)
+    top = tempfile.mkdtemp(prefix="bt-guard-"); os.mkdir(top + "/bin"); [os.symlink(ours, f"{top}/bin/{t}") for t in ("cp", "mv", "rm", "chmod", "mkdir", "ln")]; go = lambda t, *a, **k: subprocess.run([t, *a], executable=ours, cwd=top, capture_output=True, env={"LC_ALL": "C", "PATH": "/none"}, **k)
     def told(what, n, wrong): nonlocal bad; bad += len(wrong); print(f"{what}: {n} tries, {len(wrong)} wrong"); [print("  ", x) for x in wrong[:5]]
     # Names that nobody else gets: many at once, and where the first ones are taken, by files or by links that lead elsewhere.
     import concurrent.futures as cf
@@ -300,6 +300,16 @@ def guard(ours, seconds):
     # What the disk refuses shows.
     wrong = [(a, e) for a in (["mine"], ["-d", "mine"], ["-f", "mine"]) for e in ("EIO", "ENOSPC", "EDQUOT") if subprocess.run([STRACE, "-qq", "-o", "/dev/null", "-e", "trace=fsync,fdatasync,syncfs", "-e", f"inject=fsync,fdatasync,syncfs:error={e}", ours, "sync", *a], cwd=top, capture_output=True).returncode != 1]
     told("sync, a write that fails", 9, wrong)
+    # A target goes only once the new file is there.
+    wrong = []; tries = 0; far = tempfile.mkdtemp(prefix="bt-guard-far-", dir="/dev/shm" if not top.startswith("/dev/shm") else os.path.expanduser("~")); open(far + "/f", "w").write("far"); os.mkfifo(far + "/p"); os.symlink("f", far + "/lf"); apart = os.stat(far).st_dev != os.stat(top).st_dev
+    for args, fails in [(["cp", o, *x, n, "a"], None) for o in ("-lr", "-lpr", "-lR") for x in ([], ["-f"], ["-T"], ["--remove-destination"]) for n in ("b", "nope")] + [(["cp", *x, "ld", "a"], None) for x in (["-lr"], ["-lpr"], ["-l"], ["-lrL"], ["-s"])] + [
+            (["cp", "--remove-destination", "gone", "a"], "openat"), (["cp", "-l", "--remove-destination", "c", "a"], "linkat"), (["cp", "-lf", "c", "a"], "linkat"), (["cp", "-sf", "c", "a"], "symlinkat"), (["cp", "-dT", "ld", "a"], "symlinkat"), (["cp", "-dRT", "pipe", "a"], "mknodat"), (["ln", "-sf", "c", "a"], "symlinkat"), (["ln", "-f", "c", "a"], "linkat")] + (
+            [(["cp", "-l", "--remove-destination", far + "/f", "a"], None), (["cp", "-lf", far + "/f", "a"], None), (["mv", far + "/lf", "a"], "symlinkat"), (["mv", far + "/p", "a"], "mknodat")] if apart else []):
+        shutil.rmtree(top + "/same"); os.makedirs(top + "/same/d"); [open(f"{top}/same/{n}", "w").write(t) for n, t in (("a", "keep"), ("c", "other"), ("gone", "other"))]; [os.symlink(x, f"{top}/same/{n}") for n, x in (("b", "d"), ("nope", "nowhere"), ("ld", "c"))]; os.mkfifo(top + "/same/pipe")
+        hit = ["-e", "trace=" + fails, "-e", f"inject={fails}:error=ENOSPC"] if fails and fails != "openat" else ["-e", "trace=openat", "-P", "gone", "-e", "inject=openat:error=EACCES"] if fails else []
+        p = subprocess.run([STRACE, "-qq", "-o", "/dev/null", *hit, f"{top}/bin/{args[0]}", *args[1:]] if hit else args, executable=None if hit else ours, cwd=top + "/same", capture_output=True); tries += 1; a = top + "/same/a"
+        if p.returncode != 1 or os.path.islink(a) or not os.path.isfile(a) or open(a).read() != "keep" or any(x.startswith("Cu") for x in os.listdir(top + "/same")): wrong.append((args, fails, p.returncode, p.stderr))
+    told("cp, mv and ln, a target that can't be replaced", tries, wrong); shutil.rmtree(far)
     # A folder in the tree and a link to one outside change places all the time.
     os.makedirs(top + "/out/sub"); open(top + "/out/key", "w").write("secret"); open(top + "/out/sub/key2", "w").write("secret"); os.chmod(top + "/out/key", 0o600); os.chmod(top + "/out/sub", 0o700); os.chmod(top + "/out", 0o700)
     def tree():

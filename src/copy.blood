@@ -54,7 +54,7 @@ priv struct CpHow {
     /// Of `-i`, `-n` and, for `mv`, `-f` the last one counts.
     ask: bool = false, quiet: bool = false
     /// `P` never follows a link in the source, `L` always does, and `H` only on the command line.
-    follow: u8 = 0, follow_said: bool = false
+    follow: u8 = 0
     hard: bool = false, soft: bool = false, clear: bool = false, parents: bool = false, contents: bool = false
     mode: bool = false, owner: bool = false, times: bool = false, links: bool = false, xattr: bool = false
     /// Extended attributes that can't be kept are an error. And: new files don't look at the source's mode.
@@ -582,12 +582,14 @@ priv fn cp_item(mut c: Ctx, mut j: CpJob, s: CpSpot, mut from: std.bytes.Bytes, 
     }
     let there = b.code == 0
     let backup = std.bytes.Bytes.new()
+    // What has to go waits here until the new one is there.
+    let aside = std.bytes.Bytes.new()
     if there {
         if !a.folder() || h.move_ {
             if h.update == .Skip { return true }
             if h.update == .Refuse { c.complain(named("not replacing ", to), 0); return false }
         }
-        if h.hard && !a.folder() && !(h.follow == 'P' && h.follow_said) {
+        if h.hard && !a.folder() && follows {
             // The new name is one of what a link leads to, or the link itself.
             let named_ = cp_look(s.from_dir, s.from, NO_FOLLOW)
             if named_.link() {
@@ -634,13 +636,8 @@ priv fn cp_item(mut c: Ctx, mut j: CpJob, s: CpSpot, mut from: std.bytes.Bytes, 
             if code != 0 && code != ENOENT { c.complain(named("cannot backup ", to), code); return false }
             if code != 0 { backup.clear() }
             there = false
-        } else if !a.folder() && !b.folder() && !h.move_ && !h.bare && (h.clear || h.links && b.links > 1 && b.plain() || !data) {
-            let code = files_unlink(s.to_dir, s.to, 0)
-            if code != 0 && code != ENOENT { c.complain(named("cannot remove ", to), code); return false }
-            cp_removed(mut c, h, to)
-            there = false
-        } else if h.clear && !a.folder() && !b.folder() {
-            let code = files_unlink(s.to_dir, s.to, 0)
+        } else if !a.folder() && !b.folder() && (h.clear || !h.move_ && !h.bare && (h.links && b.links > 1 && b.plain() || !data && !follows)) {
+            let code = cp_aside(s, mut aside)
             if code != 0 && code != ENOENT { c.complain(named("cannot remove ", to), code); return false }
             cp_removed(mut c, h, to)
             there = false
@@ -650,13 +647,22 @@ priv fn cp_item(mut c: Ctx, mut j: CpJob, s: CpSpot, mut from: std.bytes.Bytes, 
     let kept = if backup.len() > 0 { cp_backup_shown(to, backup) } else { std.bytes.Bytes.new() }
     let done = false
     if h.move_ && s.top {
-        let moved = mv_item(mut c, mut j, s, a, there, from, to, kept)
+        let moved = mv_item(mut c, mut j, s, a, there, from, to, kept, mut aside)
         if moved is .Some(result) { done = result; if done { cp_note(mut j, s); return true }; cp_restore(mut c, h, s, backup, to, kept); return false }
         there = false
     }
     done = cp_make(mut c, mut j, s, a, b, there, data, through, mut from, mut to, kept)
     if done && h.move_ { let _ = j.took.insert(a.id); j.copied = true }
-    if done || cp_look(s.to_dir, s.to, NO_FOLLOW).code == 0 { cp_note(mut j, s) } else { cp_restore(mut c, h, s, backup, to, kept) }
+    if done || cp_look(s.to_dir, s.to, NO_FOLLOW).code == 0 {
+        if aside.len() > 0 { let _ = files_unlink(s.to_dir, aside, 0) }
+        cp_note(mut j, s)
+    } else {
+        if aside.len() > 0 {
+            let code = cp_rename(s.to_dir, aside, s.to)
+            if code != 0 { c.complain(named_two("cannot move ", aside.view_range(0, aside.len() - 1), " back to ", to), code) }
+        }
+        cp_restore(mut c, h, s, backup, to, kept)
+    }
     done
 }
 
@@ -711,8 +717,9 @@ priv fn cp_make(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, b: CpLook, there
     }
     let good = if h.soft { cp_soft(mut c, h, s, there, from, to) } else if h.hard {
         // What wasn't a link when it was looked at isn't followed if it has become one since.
-        let looked = !a.link() && !(h.follow == 'L' || h.follow == 'H' && s.top)
-        let code = cp_link(s.from_dir, s.from, s, if looked || h.follow == 'P' && h.follow_said { 0 } else { 0x400 }, there, h.force)
+        let follows = h.follow == 'L' || h.follow == 'H' && s.top
+        let looked = !a.link() && !follows
+        let code = cp_link(s.from_dir, s.from, s, if follows { 0x400 } else { 0 }, there, h.force)
         if code != 0 { c.complain(named_two("cannot create hard link ", to, " to ", from), code) }
         if code == 0 && looked && !(cp_look(s.to_dir, s.to, NO_FOLLOW).id == a.id) {
             let _ = files_unlink(s.to_dir, s.to, 0)
@@ -742,6 +749,18 @@ priv fn cp_fresh_name(name: [u8]) -> Option<std.bytes.Bytes> needs { Sys, std.os
     if !files_random(mut b, 6) { return .None }
     b.push_byte(0)
     .Some(move b)
+}
+
+/// Gives what is there another name, so that it can come back.
+priv fn cp_aside(s: CpSpot, mut aside: std.bytes.Bytes) -> i32 needs { Sys, std.os.Libc } {
+    for _try in 0..100 {
+        let .Some(fresh) = cp_fresh_name(s.to) else { return 5 }
+        if cp_look(s.to_dir, fresh, NO_FOLLOW).code != ENOENT { continue }
+        let code = cp_rename(s.to_dir, s.to, fresh)
+        if code == 0 { aside = move fresh }
+        return code
+    }
+    EEXIST
 }
 
 /// Makes a hard link, in the place of what is there if `force` says so.
@@ -1291,8 +1310,8 @@ priv fn cp_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if h.hard && h.soft { return usage(mut c, "cannot make both hard and symbolic links", 1) }
     j.clash = backs && (h.update == .Skip || h.update == .Refuse)
     if h.clone == .Always && h.sparse != .Auto { return usage(mut c, "--reflink can be used only with --sparse=auto", 1) }
-    h.follow_said = h.follow != 0
-    if h.follow == 0 { h.follow = if h.deep { 'P' } else { 'L' } }
+    // A hard link is made to what a link leads to, in a tree as well.
+    if h.follow == 0 { h.follow = if h.deep && !h.hard { 'P' } else { 'L' } }
     j.how = h
     if backs && !cp_backup_kind(mut c, mut j, w) { return true }
     cp_operands(mut c, mut j, w, p.rest)
@@ -1433,7 +1452,7 @@ priv fn cp_exchanged(mut c: Ctx, from: [u8], to: [u8]) needs { Sys, std.os.Libc 
 }
 
 /// Renames. `None` if it has to be copied to another disk; then what was there is gone already.
-priv fn mv_item(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, there: bool, from: [u8], to: [u8], kept: [u8]) -> Option<bool> needs { Sys, std.os.Libc } {
+priv fn mv_item(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, there: bool, from: [u8], to: [u8], kept: [u8], mut aside: std.bytes.Bytes) -> Option<bool> needs { Sys, std.os.Libc } {
     let how: i64 = if j.how.swap { 2 } else if there { 0 } else { 1 }
     let code = mv_rename(s.from.view_range(0, s.from.len() - 1), s.to_dir, s.to.view_range(0, s.to.len() - 1), how)
     // Not every disk can promise that the name is free.
@@ -1449,7 +1468,7 @@ priv fn mv_item(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, there: bool, fro
     }
     if code == 18 && !j.how.no_copy {
         if there {
-            let gone = files_unlink(s.to_dir, s.to, if a.folder() { AS_FOLDER } else { 0 })
+            let gone = if a.folder() { files_unlink(s.to_dir, s.to, AS_FOLDER) } else { cp_aside(s, mut aside) }
             if gone != 0 && gone != ENOENT {
                 c.complain(ending(named_two("inter-device move failed: ", from, " to ", to), "; unable to remove target"), gone)
                 return .Some(false)
