@@ -339,6 +339,8 @@ priv fn cp_attributes(mut c: Ctx, mut j: CpJob, a: CpLook, from_fd: i32, s: CpSp
         if code != 0 && fd >= 0 { code = try { Sys.sys_times_set_fd(fd, a.times)? } catch { std.os.Errno { code } => code } }
         if code != 0 { c.complain(named("preserving times for ", to), code); good = false }
     }
+    // What a new file has from its folder stays.
+    if !a.link() && h.owner && made is .None && cp_hands(a, s, fd) { CpBag.of(fd, s.to_dir, s.to).drop_(ACL) }
     if !a.link() && h.owner { owned = cp_owner(mut c, j, a, s, fd, to, mut mode, mut good) }
     let from = CpBag.of(from_fd, s.from_dir, s.from)
     let bag = CpBag.of(fd, s.to_dir, s.to)
@@ -364,6 +366,12 @@ priv fn cp_attributes(mut c: Ctx, mut j: CpJob, a: CpLook, from_fd: i32, s: CpSp
         if code != 0 { c.complain(named("setting permissions for ", to), code); good = false }
     }
     good
+}
+
+/// Whether the copy changes hands. An access list it has from before would let others into what is somebody else's now.
+priv fn cp_hands(a: CpLook, s: CpSpot, fd: i32) -> bool needs { Sys, std.os.Libc } {
+    let now = if fd >= 0 { cp_look_fd(fd) } else { cp_look(s.to_dir, s.to, NO_FOLLOW) }
+    now.code == 0 && (now.uid != a.uid || now.gid != a.gid)
 }
 
 /// Only root may give files away. For others the group is tried alone, and a file that isn't the same owner's must not
