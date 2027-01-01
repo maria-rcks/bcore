@@ -56,6 +56,32 @@ if [ -n "$base" ]; then
 fi
 # Texts and tables of 300 bytes and more, see the layout below. Every call reads the names of the tools.
 sed -i -E '/^@[^ ]+ = [a-z_ ]*constant \[([3-9][0-9]{2}|[0-9]{4,}) x i8\] c"/{/ section "|c" ?\[ arch /!{s/(, align [0-9]+)?$/, section ".blood_cold"\1/}}' "$w"/ir/*.ll
+# Every page that a call touches costs it a page fault. So what all calls run comes first and each tool's code stays
+# together, as src/order.txt has it. That lists the functions that small calls of every tool run, as
+# `qemu-x86_64 -d in_asm` tells it from a build without `-s`, arranged so that each call needs few stretches of 64 KB. Of the variables, those that
+# every call writes to come first and the room for blocks right behind, so that a small call needs a single page. In the compiled code a hash follows each name, and for some a second one.
+grep -h '^define ' "$w"/ir/*.ll | grep -o '@"\{0,1\}[^"(]*' | tr -d '@"' |
+  sed -E 'h; s/\$[0-9a-f]{16,}$//; /^__blood_drop/!s/_[0-9a-f]{16,}$//; s/^blood\$bcore_bcore\./bcore./; s/^blood\$//; G; s/\n/ /' > "$w/names"
+awk 'NR == FNR { all[$1] = all[$1] $2 "\n"; next } $1 in all { printf "%s", all[$1]; next } { print $1 }' "$w/names" "$here/src/order.txt" > "$w/order"
+# The shorter texts that only other functions read go behind the code as well, each with the record that points to it. What the listed
+# functions call counts as listed, for it may be merged into them, but not what the one that picks the tool calls.
+cat "$w"/ir/*.ll | awk '
+  NR == FNR { hot[$1]; next }
+  /^define / { match($0, /@"?[^"(]*/); name = substr($0, RSTART, RLENGTH); gsub(/[@"]/, "", name); inside = name ~ /main_run/ ? "" : name; next }
+  /^}/ { inside = "" }
+  inside != "" && / call / { if (match($0, /@"?blood\$[^"(]*/)) { to = substr($0, RSTART, RLENGTH); gsub(/[@"]/, "", to); calls[inside] = calls[inside] " " to } }
+  END { for (f in hot) todo[++n] = f; while (n) { f = todo[n--]; m = split(calls[f], t, " "); for (k = 1; k <= m; k++) if (!(t[k] in hot)) { hot[t[k]]; todo[++n] = t[k] } } for (f in hot) print f }' "$w/order" - > "$w/hot"
+cat > "$w/texts.awk" <<'AWK'
+FNR == 1 { pass++ }
+pass == 1 { hot[$1]; next }
+pass == 2 && /^@"?\.[^ ]*qstrh?_[^ ]* = / { name = $1; gsub(/[@"]/, "", name); line = $0; sub(/^[^=]*= /, "", line); if (match(line, /@"?[^ ",)}]*qstr_[^ ",)}]*/)) { to = substr(line, RSTART, RLENGTH); gsub(/[@"]/, "", to); leads[name] = to }; next }
+pass == 2 && /^define / { match($0, /@"?[^"(]*/); name = substr($0, RSTART, RLENGTH); gsub(/[@"]/, "", name); run = name in hot; next }
+pass == 2 && /^}/ { run = 0 }
+pass == 2 { if (run) while (match($0, /@"?[^ ",)}]*qstrh?_[^ ",)}]*/)) { name = substr($0, RSTART, RLENGTH); gsub(/[@"]/, "", name); keep[name]; if (name in leads) keep[leads[name]]; $0 = substr($0, RSTART + RLENGTH) }; next }
+/^@"?\.[^ ]*qstrh?_[^ ]* = / && !/ section "/ { name = $1; gsub(/[@"]/, "", name); if (!(name in keep)) { if (!sub(/, align [0-9]+$/, ", section \".blood_cold\"&")) $0 = $0 ", section \".blood_cold\"" } }
+{ print }
+AWK
+ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'awk -f "$2/texts.awk" "$2/hot" "$1" "$1" > "$1.new" && mv "$1.new" "$1"' _ {} "$w"
 mkdir "$w/o"
 ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'clang -c '"$cflags"' -flto=full "$1" -o "$2/$(basename "$1").o"' _ {} "$w/o"
 # Runs first, and says so on a processor that the rest isn't for.
@@ -70,13 +96,6 @@ clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protect
 clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/pager.c" -o "$w/o/pager.o"
 clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/scale.c" -o "$w/o/scale.o"
 clang -c -O2 -march=$arch -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/factor.c" -o "$w/o/factor.o"
-# Every page that a call touches costs it a page fault. So what all calls run comes first and each tool's code stays
-# together, as src/order.txt has it. That lists the functions that small calls of every tool run, as
-# `qemu-x86_64 -d in_asm` tells it from a build without `-s`, arranged so that each call needs few stretches of 64 KB. Of the variables, those that
-# every call writes to come first and the room for blocks right behind, so that a small call needs a single page. In the compiled code a hash follows each name, and for some a second one.
-grep -h '^define ' "$w"/ir/*.ll | grep -o '@"\{0,1\}[^"(]*' | tr -d '@"' |
-  sed -E 'h; s/\$[0-9a-f]{16,}$//; /^__blood_drop/!s/_[0-9a-f]{16,}$//; s/^blood\$bcore_bcore\./bcore./; s/^blood\$//; G; s/\n/ /' > "$w/names"
-awk 'NR == FNR { all[$1] = all[$1] $2 "\n"; next } $1 in all { printf "%s", all[$1]; next } { print $1 }' "$w/names" "$here/src/order.txt" > "$w/order"
 echo 'unsigned char room[512 << 10] __attribute__((aligned(64)));' | clang -c -O2 -fno-pic -flto=full --target=x86_64-unknown-linux-gnu -x c - -o "$w/room.o"
 # In front of the code stands only what small calls read. What a crash prints, long texts such as those of --help, and the
 # tables of single tools go behind it: each 64 KB in between would cost every call a page fault.

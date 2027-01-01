@@ -1,3 +1,4 @@
+start_image
 room_at
 room_end
 room_used
