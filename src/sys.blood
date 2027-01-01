@@ -152,6 +152,11 @@ pub shareable extern service Sys {
     @target(os: "linux") fn sys_priority_set(nr: i64, ...which: i64, who: i64, to: i64) -> i64 fails { std.os.Errno } = "syscall";
     @target(os: "linux") fn sys_number_hex(@ptr mut out: [u8], @ptr text: [u8], digits: i64, point: i64, @ptr mut told: [i64]) -> i64 = "number_hex";
     @target(os: "linux") fn sys_cksum_fold(crc: u32, data: [u8]) -> u32 = "cksum_fold";
+    @target(os: "linux") fn sys_zip_unpack(from: i32, size: u64, to: i32, packed: i32, most: u64, text: i32, @ptr mut key: [u32], @ptr mut told: [u64]) -> i64 = "zip_unpack";
+    @target(os: "linux") fn sys_zip_pack(from: i32, to: i32, level: i32, @ptr mut key: [u32], @ptr mut told: [u64]) -> i64 = "zip_pack";
+    @target(os: "linux") fn sys_zip_key(@ptr mut key: [u32], word: [u8]) = "zip_key";
+    @target(os: "linux") fn sys_zip_hide(@ptr mut key: [u32], @ptr mut text: [u8], size: u64, back: i32) = "zip_hide";
+    @target(os: "linux") fn sys_zip_crc(crc: u32, text: [u8]) -> u32 = "zip_crc";
     @target(os: "linux") fn sys_cpu_leaf(leaf: u32, @ptr mut out: [u32]) = "cpu_leaf";
     @target(os: "linux") fn sys_sum_wide() -> i32 = "sum_wide";
     @target(os: "linux") fn sys_sha512_start(@ptr mut m: [u64], short: i32) = "sha512_start";

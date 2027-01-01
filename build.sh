@@ -91,6 +91,7 @@ clang -c -O2 -march=$arch -ffreestanding -ffunction-sections -fdata-sections -fn
 clang -c -O2 -march=$arch -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/sum.c" -o "$w/o/sum.o"
 clang -c -O2 -march=$arch -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/many.c" -o "$w/o/many.o"
 clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/number.c" -o "$w/o/number.o"
+clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/deflate.c" -o "$w/o/deflate.o"
 clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/host.c" -o "$w/o/host.o"
 clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/signals.c" -o "$w/o/signals.o"
 clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/pager.c" -o "$w/o/pager.o"

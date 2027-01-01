@@ -1,0 +1,215 @@
+/// What is in a zip archive, for `unzip`, `zipinfo` and `zip`. Nothing in there is believed: every place and size is checked
+/// against the file before it is used.
+namespace bcore
+
+pub struct ZipItem {
+    name: std.bytes.Bytes, raw: std.bytes.Bytes, utf8: bool = false
+    made: u64 = 0, needs: u64 = 0, flags: u64 = 0, method: u64 = 0, clock: u64 = 0, day: u64 = 0, crc: u64 = 0, packed: u64 = 0, size: u64 = 0
+    inner: u64 = 0, outer: u64 = 0, at: u64 = 0, extra: std.bytes.Bytes = std.bytes.Bytes.new(), comment: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Modified, in seconds since 1970, if that is told. Else `day` and `clock` count, in local time.
+    when: Option<i64> = .None
+    /// It lies over another one, as in an archive made to fill disks.
+    twice: bool = false
+}
+
+pub struct ZipList { fd: i32 = -1, size: u64 = 0, items: Vec<ZipItem> = [], comment: std.bytes.Bytes = std.bytes.Bytes.new(), before: u64 = 0, start: u64 = 0 }
+
+priv fn zip_number(d: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    let k = n
+    while k > 0 { k -= 1; v = v << 8 | (if at + k < d.len() { d[at + k].to_u64() } else { 0 }) }
+    v
+}
+
+/// `n` bytes from a place, or fewer at the end of the file.
+priv fn zip_bytes(fd: i32, at: u64, n: u64) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    if seek(fd, at.to_i64(), 0) is .None { return .None }
+    let d = std.bytes.Bytes.new()
+    let good = try { while d.len() < n { if fill_more(mut d, fd, n - d.len())? == 0 { break } }; true } catch { std.os.Errno { .. } => false }
+    if good { .Some(d) } else { .None }
+}
+
+/// Where a part of the extra fields is, and how long.
+priv fn zip_field(extra: [u8], id: u64) -> Option<(u64, u64)> {
+    let at: u64 = 0
+    while at + 4 <= extra.len() {
+        let n = zip_number(extra, at + 2, 2)
+        if at + 4 + n > extra.len() { return .None }
+        if zip_number(extra, at, 2) == id { return .Some((at + 4, n)) }
+        at += 4 + n
+    }
+    .None
+}
+
+priv const ZIP_DOS: str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ "
+
+/// A name from DOS in UTF-8. Every sign of that table has two or three bytes.
+priv fn zip_dos_name(d: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for x in d {
+        if x < 128 { b.push_byte(x); continue }
+        let at: u64 = 0
+        for _ in 128..x.to_u64() { at += if ZIP_DOS.byte(at) >= 0xe0 { 3 } else { 2 } }
+        for k in 0..(if ZIP_DOS.byte(at) >= 0xe0 { 3u64 } else { 2 }) { b.push_byte(ZIP_DOS.byte(at + k)) }
+    }
+    b
+}
+
+/// Reads the directory. 0, or 9 if this is no archive, 3 if its directory isn't where it should be, and 1 if it holds nothing.
+pub fn ZipList.load(mut z: ZipList) -> i32 needs { Sys, std.os.Libc } {
+    let .Some(i) = file_info(z.fd) else { return 9 }
+    if !i.regular() { return 9 }
+    z.size = i.size
+    let take = if z.size < 65557 { z.size } else { 65557 }
+    let .Some(tail) = zip_bytes(z.fd, z.size - take, take) else { return 9 }
+    if tail.len() < 22 { return 9 }
+    let end = tail.len() - 22
+    while !(tail.byte(end) == 'P' && tail.byte(end + 1) == 'K' && tail.byte(end + 2) == 5 && tail.byte(end + 3) == 6) { if end == 0 { return 9 }; end -= 1 }
+    let place = z.size - take + end
+    let count = zip_number(tail, end + 10, 2)
+    let length = zip_number(tail, end + 12, 4)
+    let from = zip_number(tail, end + 16, 4)
+    let words = zip_number(tail, end + 20, 2)
+    let most = tail.len() - end - 22
+    z.comment = own(tail.view_range(end + 22, end + 22 + (if words < most { words } else { most })))
+    // Larger archives have a longer record in front of it, and something that says where.
+    if end >= 20 && zip_number(tail, end - 20, 4) == 0x0706_4b50 {
+        let far = zip_number(tail, end - 12, 8)
+        if place < 76 { return 3 }
+        let try_at = [far, place - 76]
+        for k in 0..2 {
+            if try_at[k] > place - 76 { continue }
+            let .Some(d) = zip_bytes(z.fd, try_at[k], 56) else { return 3 }
+            if d.len() < 56 || zip_number(d, 0, 4) != 0x0606_4b50 { continue }
+            count = zip_number(d, 32, 8)
+            length = zip_number(d, 40, 8)
+            from = zip_number(d, 48, 8)
+            place = try_at[k]
+            break
+        }
+    }
+    if length > place { return 3 }
+    z.start = place - length
+    if from > z.start { return 3 }
+    // Something stands in front, such as a program that unpacks it, and all places count from behind that.
+    z.before = z.start - from
+    if count == 0 && length == 0 { return 1 }
+    let .Some(d) = zip_bytes(z.fd, z.start, length) else { return 3 }
+    let at: u64 = 0
+    while at + 46 <= d.len() && zip_number(d, at, 4) == 0x0201_4b50 {
+        let n = zip_number(d, at + 28, 2)
+        let e = zip_number(d, at + 30, 2)
+        let w = zip_number(d, at + 32, 2)
+        if at + 46 + n + e + w > d.len() { break }
+        let x = ZipItem { name: own(d.view_range(at + 46, at + 46 + n)), raw: own(d.view_range(at + 46, at + 46 + n)) }
+        x.made = zip_number(d, at + 4, 2)
+        x.needs = zip_number(d, at + 6, 2)
+        x.flags = zip_number(d, at + 8, 2)
+        x.method = zip_number(d, at + 10, 2)
+        x.clock = zip_number(d, at + 12, 2)
+        x.day = zip_number(d, at + 14, 2)
+        x.crc = zip_number(d, at + 16, 4)
+        x.packed = zip_number(d, at + 20, 4)
+        x.size = zip_number(d, at + 24, 4)
+        x.inner = zip_number(d, at + 36, 2)
+        x.outer = zip_number(d, at + 38, 4)
+        x.at = zip_number(d, at + 42, 4)
+        x.extra = own(d.view_range(at + 46 + n, at + 46 + n + e))
+        x.comment = own(d.view_range(at + 46 + n + e, at + 46 + n + e + w))
+        // What doesn't fit into 32 bits stands here, in this order.
+        if zip_field(x.extra, 1) is .Some(f) {
+            let k = f.0
+            let stop = f.0 + f.1
+            if x.size == 0xffff_ffff && k + 8 <= stop { x.size = zip_number(x.extra, k, 8); k += 8 }
+            if x.packed == 0xffff_ffff && k + 8 <= stop { x.packed = zip_number(x.extra, k, 8); k += 8 }
+            if x.at == 0xffff_ffff && k + 8 <= stop { x.at = zip_number(x.extra, k, 8) }
+        }
+        if zip_field(x.extra, 0x5455) is .Some(f) && f.1 >= 5 && x.extra.byte(f.0) & 1 == 1 {
+            let t = zip_number(x.extra, f.0 + 1, 4)
+            x.when = .Some(if t >= 1u64 << 31 { t.to_i64() - (1i64 << 32) } else { t.to_i64() })
+        }
+        if x.flags & 0x800 != 0 { x.utf8 = true } else if zip_field(x.extra, 0x7075) is .Some(f) && f.1 > 5 && zip_number(x.extra, f.0 + 1, 4) == Sys.sys_zip_crc(0, x.raw).to_u64() {
+            x.name = own(x.extra.view_range(f.0 + 5, f.0 + f.1))
+            x.utf8 = true
+        } else if x.made >> 8 == 0 || x.made >> 8 == 11 && x.needs == 20 { x.name = zip_dos_name(x.raw) }
+        // The name ends at a NUL for every other program, so it does here.
+        let stop = std.bytes.find_byte(x.name, 0, x.name.len(), 0)
+        if stop < x.name.len() { x.name.truncate(stop) }
+        z.items.push(move x)
+        at += 46 + n + e + w
+    }
+    if z.items.len() == 0 { return 3 }
+    // Entries that share bytes: an honest archive has none.
+    let order: Vec<(u64, u64)> = []
+    for k in 0..z.items.len() { order.push((z.items[k].at, k)) }
+    order.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let edge: u64 = 0
+    for o in order {
+        if o.0 < edge { z.items[o.1].twice = true }
+        let x = z.items[o.1].clone()
+        let to = if x.packed > z.size || x.at > z.size { z.size } else { x.at + 30 + x.raw.len() + x.packed }
+        if to > edge { edge = to }
+    }
+    0
+}
+
+priv fn zip_low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Whether a name fits a pattern with `*`, `?` and `[a-z]`. With `dirs` a slash only fits itself, and `**` anything. It goes back to
+/// the last star only, so that no pattern takes for ever.
+priv fn zip_fits(p: [u8], t: [u8], loose: bool, dirs: bool) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star = std.u64.MAX
+    let back: u64 = 0
+    let wide = true
+    while j < t.len() {
+        let fits = false
+        let next = i + 1
+        if i < p.len() {
+            if p[i] == '*' {
+                wide = !dirs
+                star = i + 1
+                if dirs && star < p.len() && p[star] == '*' { wide = true; star += 1 }
+                back = j
+                i = star
+                continue
+            }
+            if p[i] == '?' {
+                // One sign, whatever its number of bytes.
+                fits = !(dirs && t[j] == '/')
+                if fits { while j + 1 < t.len() && t[j] >= 0xc0 && t[j + 1] & 0xc0 == 0x80 { j += 1; if j + 1 < t.len() && t[j + 1] & 0xc0 != 0x80 { break } } }
+            } else if p[i] == '[' && zip_set(p, i, t[j], loose, mut next) is .Some(yes) { fits = yes && !(dirs && t[j] == '/') }
+            else {
+                if p[i] == '\\' && i + 1 < p.len() { i += 1; next = i + 1 }
+                fits = p[i] == t[j] || loose && zip_low(p[i]) == zip_low(t[j])
+            }
+        }
+        if fits { i = next; j += 1; continue }
+        if star == std.u64.MAX || !wide && t[back] == '/' { return false }
+        back += 1
+        i = star
+        j = back
+    }
+    while i < p.len() && p[i] == '*' { i += 1 }
+    i == p.len()
+}
+
+priv fn zip_set(p: [u8], at: u64, b: u8, loose: bool, mut next: u64) -> Option<bool> {
+    let k = at + 1
+    let not = k < p.len() && (p[k] == '!' || p[k] == '^')
+    if not { k += 1 }
+    let first = k
+    let found = false
+    while k < p.len() && (p[k] != ']' || k == first) {
+        let a = p[k]
+        let z = a
+        if k + 2 < p.len() && p[k + 1] == '-' && p[k + 2] != ']' { z = p[k + 2]; k += 2 }
+        if b >= a && b <= z { found = true }
+        if loose { let other = if b >= 'a' && b <= 'z' { b - 32 } else if b >= 'A' && b <= 'Z' { b + 32 } else { b }; if other >= a && other <= z { found = true } }
+        k += 1
+    }
+    if k >= p.len() { return .None }
+    next = k + 1
+    .Some(found != not)
+}

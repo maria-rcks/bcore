@@ -1,0 +1,433 @@
+/* Deflate after RFC 1951, for zip and unzip: from one file to another in pieces, so that no size in an archive decides how
+ * much memory is taken. All that comes in is checked, for an archive can hold anything. */
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+enum { ROOM = 65536, WINDOW = 32768 };
+/* What a call answers besides 0. Errors of the system are negative. */
+enum { BAD_DATA = 1, BAD_END = 2, BAD_SIZE = 3 };
+
+static u32 crc_of[8][256];
+
+static u32 crc_more(u32 crc, const u8 *d, u64 n) {
+    if (!crc_of[0][1]) {
+        for (u32 i = 0; i < 256; i++) { u32 c = i; for (int k = 0; k < 8; k++) c = c >> 1 ^ (c & 1 ? 0xedb88320u : 0); crc_of[0][i] = c; }
+        for (int t = 1; t < 8; t++) for (int i = 0; i < 256; i++) crc_of[t][i] = crc_of[t - 1][i] >> 8 ^ crc_of[0][crc_of[t - 1][i] & 255];
+    }
+    crc = ~crc;
+    for (; n >= 8; d += 8, n -= 8) {
+        u64 w; memcpy(&w, d, 8); w ^= crc;
+        crc = crc_of[7][w & 255] ^ crc_of[6][w >> 8 & 255] ^ crc_of[5][w >> 16 & 255] ^ crc_of[4][w >> 24 & 255] ^ crc_of[3][w >> 32 & 255] ^ crc_of[2][w >> 40 & 255] ^ crc_of[1][w >> 48 & 255] ^ crc_of[0][w >> 56];
+    }
+    while (n--) crc = crc >> 8 ^ crc_of[0][(crc ^ *d++) & 255];
+    return ~crc;
+}
+
+u32 zip_crc(u32 crc, const u8 *d, u64 n) { return crc_more(crc, d, n); }
+
+/* The cipher of old: three numbers that every byte moves on. */
+static void key_step(u32 *k, u8 c) {
+    k[0] = ~crc_more(~k[0], &c, 1);
+    k[1] = (k[1] + (k[0] & 255)) * 134775813u + 1;
+    u8 h = k[1] >> 24;
+    k[2] = ~crc_more(~k[2], &h, 1);
+}
+static u8 key_byte(const u32 *k) { u32 t = (k[2] | 2) & 0xffff; return t * (t ^ 1) >> 8; }
+void zip_key(u32 *k, const u8 *word, u64 n) { k[0] = 0x12345678; k[1] = 0x23456789; k[2] = 0x34567890; while (n--) key_step(k, *word++); }
+void zip_hide(u32 *k, u8 *d, u64 n, int back) {
+    for (; n--; d++) { u8 b = key_byte(k); if (back) { *d ^= b; key_step(k, *d); } else { u8 c = *d; *d ^= b; key_step(k, c); } }
+}
+
+static long put_all(int fd, const u8 *d, u64 n) {
+    while (n) { long w = write(fd, d, n); if (w < 0) { if (errno == EINTR) continue; return -errno; } d += w; n -= w; }
+    return 0;
+}
+
+/* Unpacking. */
+
+struct code { u16 fast[1024], count[16], sym[320]; };
+
+struct un {
+    int in, out; long fail; /* of the system, or BAD_ */
+    u64 left, bits, done, most, total; int have;
+    u32 crc, *key; u32 text; int held; /* text: lines are to end as here; held: a CR waits */
+    u32 at, end, back; u8 buf[ROOM], win[ROOM + 8];
+    struct code lit, dist;
+};
+
+static int un_fill(struct un *u) {
+    if (!u->left) return 0;
+    for (;;) {
+        long n = read(u->in, u->buf, u->left < ROOM ? u->left : ROOM);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { u->fail = -errno; return 0; }
+        if (!n) { u->left = 0; return 0; }
+        u->left -= n; u->total += n; u->at = 0; u->end = n;
+        if (u->key) zip_hide(u->key, u->buf, n, 1);
+        return 1;
+    }
+}
+
+/* At least n bits, up to 32. At the end zeros follow, and more of them than belong to a code is an error. */
+static void un_need(struct un *u, int n) {
+    while (u->have < n) {
+        if (u->at == u->end && !un_fill(u)) { if (!u->fail) u->fail = BAD_END; u->have += 8; continue; }
+        u->bits |= (u64)u->buf[u->at++] << u->have; u->have += 8;
+    }
+}
+static u32 un_bits(struct un *u, int n) {
+    if (!n) return 0;
+    un_need(u, n); if (u->have < n) return 0;
+    u32 v = u->bits & ((1ull << n) - 1); u->bits >>= n; u->have -= n; return v;
+}
+
+/* Gives the text in the window on. */
+static void un_flush(struct un *u) {
+    u32 n = u->back & (WINDOW - 1); if (!n && u->back) n = WINDOW;
+    const u8 *d = u->win + (u->back - n); 
+    if (!n || u->fail) return;
+    if (u->done + n > u->most) { u->fail = BAD_SIZE; n = u->most - u->done; }
+    u->crc = crc_more(u->crc, d, n); u->done += n;
+    if (u->out < 0) return;
+    long e = 0;
+    if (!u->text) e = put_all(u->out, d, n);
+    else {
+        u8 t[WINDOW + 1]; u32 k = 0;
+        for (u32 i = 0; i < n; i++) {
+            u8 c = d[i];
+            if (u->held && c != '\n') t[k++] = '\n';
+            u->held = c == '\r';
+            if (c != '\r' && c != 26) t[k++] = c;
+            if (k >= WINDOW - 1) { if (!e) e = put_all(u->out, t, k); k = 0; }
+        }
+        if (k && !e) e = put_all(u->out, t, k);
+    }
+    if (e) u->fail = e;
+}
+static void un_put(struct un *u, u8 c) {
+    u->win[u->back++] = c;
+    if (!(u->back & (WINDOW - 1))) { un_flush(u); if (u->back == ROOM) u->back = 0; }
+}
+
+/* Codes of up to 15 bits by their lengths. 0 if they don't fit together. One code alone may leave room, as some packers do. */
+static int un_code(struct code *c, const u8 *len, int n, int single) {
+    u16 at[16]; int left = 1, used = 0;
+    memset(c, 0, sizeof *c);
+    for (int i = 0; i < n; i++) { c->count[len[i]]++; used += len[i] > 0; }
+    c->count[0] = 0;
+    for (int i = 1; i < 16; i++) { left = left * 2 - c->count[i]; if (left < 0) return 0; }
+    if (left > 0 && !(single && used <= 1)) return 0;
+    at[1] = 0; for (int i = 1; i < 15; i++) at[i + 1] = at[i] + c->count[i];
+    for (int i = 0; i < n; i++) if (len[i]) c->sym[at[len[i]]++] = i;
+    /* The short ones also by their bits, which come the other way round. */
+    u32 code = 0; int k = 0;
+    for (int l = 1; l <= 10; l++, code <<= 1) for (int i = 0; i < c->count[l]; i++, code++, k++) {
+        u32 r = 0; for (int b = 0; b < l; b++) r |= (code >> b & 1) << (l - 1 - b);
+        for (; r < 1024; r += 1u << l) c->fast[r] = c->sym[k] << 4 | l;
+    }
+    return 1;
+}
+static int un_symbol(struct un *u, const struct code *c) {
+    if (u->have < 15) {
+        /* Near the end there may be fewer bits than the longest code has. */
+        while (u->have < 15 && (u->at < u->end || un_fill(u))) { u->bits |= (u64)u->buf[u->at++] << u->have; u->have += 8; }
+        if (u->fail) return -1;
+    }
+    u16 f = c->fast[u->bits & 1023]; int l = f & 15;
+    if (f) { if (l > u->have) { u->fail = BAD_END; return -1; } u->bits >>= l; u->have -= l; return f >> 4; }
+    int code = 0, first = 0, index = 0;
+    for (l = 1; l < 16; l++) {
+        if (l > u->have) { u->fail = BAD_END; return -1; }
+        code |= u->bits >> (l - 1) & 1;
+        int n = c->count[l];
+        if (code - n < first) { u->bits >>= l; u->have -= l; return c->sym[index + code - first]; }
+        index += n; first = (first + n) << 1; code <<= 1;
+    }
+    u->fail = BAD_DATA; return -1;
+}
+
+static const u16 len_base[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+static const u8 len_more[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+static const u16 dist_base[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+static const u8 dist_more[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+static const u8 order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+
+static void un_block(struct un *u) {
+    while (!u->fail) {
+        int s = un_symbol(u, &u->lit);
+        if (s < 0 || s == 256) return;
+        if (s < 256) { un_put(u, s); continue; }
+        if ((s -= 257) > 28) { u->fail = BAD_DATA; return; }
+        u32 n = len_base[s] + un_bits(u, len_more[s]); int t = un_symbol(u, &u->dist);
+        if (t < 0) return;
+        if (t > 29) { u->fail = BAD_DATA; return; }
+        u32 far = dist_base[t] + un_bits(u, dist_more[t]);
+        if (u->fail) return;
+        /* Nothing lies before the beginning. */
+        if (far > u->done + ((u->back & (WINDOW - 1)))) { u->fail = BAD_DATA; return; }
+        u32 from = (u->back - far) & (ROOM - 1);
+        if (n <= far && from + n < ROOM && (u->back & (WINDOW - 1)) + n < WINDOW) { 
+            if (far >= 8) for (u32 i = 0; i < n; i += 8) memcpy(u->win + u->back + i, u->win + from + i, 8); else for (u32 i = 0; i < n; i++) u->win[u->back + i] = u->win[from + i];
+            u->back += n; continue;
+        }
+        while (n-- && !u->fail) { un_put(u, u->win[from]); from = (from + 1) & (ROOM - 1); }
+    }
+}
+
+static void un_all(struct un *u) {
+    static const u8 none[1];
+    for (int last = 0; !last && !u->fail;) {
+        last = un_bits(u, 1); u32 kind = un_bits(u, 2);
+        if (u->fail) return;
+        if (kind == 0) {
+            u->bits >>= u->have & 7; u->have &= ~7;
+            u32 n = un_bits(u, 16), m = un_bits(u, 16);
+            if (!u->fail && (n ^ m) != 0xffff) u->fail = BAD_DATA;
+            while (n-- && !u->fail) un_put(u, un_bits(u, 8));
+        } else if (kind == 1) {
+            u8 len[320]; memset(len, 8, 144); memset(len + 144, 9, 112); memset(len + 256, 7, 24); memset(len + 280, 8, 8);
+            un_code(&u->lit, len, 288, 0); memset(len, 5, 32); un_code(&u->dist, len, 32, 0); un_block(u);
+        } else if (kind == 2) {
+            u8 len[320] = {0}; int nl = un_bits(u, 5) + 257, nd = un_bits(u, 5) + 1, nc = un_bits(u, 4) + 4, i = 0;
+            for (int k = 0; k < nc; k++) len[order[k]] = un_bits(u, 3);
+            if (u->fail) return;
+            if (nl > 286 || nd > 30 || !un_code(&u->lit, len, 19, 0)) { u->fail = BAD_DATA; return; }
+            memset(len, 0, sizeof len);
+            while (i < nl + nd) {
+                int s = un_symbol(u, &u->lit), n; u8 v = 0;
+                if (s < 0) return;
+                if (s < 16) { len[i++] = s; continue; }
+                if (s == 16) { if (!i) { u->fail = BAD_DATA; return; } v = len[i - 1]; n = 3 + un_bits(u, 2); } else n = s == 17 ? 3 + un_bits(u, 3) : 11 + un_bits(u, 7);
+                if (i + n > nl + nd || u->fail) { if (!u->fail) u->fail = BAD_DATA; return; }
+                while (n--) len[i++] = v;
+            }
+            if (!len[256] || !un_code(&u->dist, len + nl, nd, 1)) { u->fail = BAD_DATA; return; }
+            if (!un_code(&u->lit, len, nl, 1)) { u->fail = BAD_DATA; return; }
+            un_block(u);
+        } else u->fail = BAD_DATA;
+    }
+}
+
+/* Takes `size` bytes of what `in` gives next, deflated or as they are, to `out`, or nowhere if that is -1. told: the checksum,
+ * how much came out, how much was read, and how much of that was too much. `most` is where it stops. told has
+ * 7 places; the last three have the bytes behind it. key is the cipher's, if its fourth number isn't 0. */
+long zip_unpack(int in, u64 size, int out, int packed, u64 most, int text, u32 *key, u64 *told) {
+    struct un *u = malloc(sizeof *u);
+    if (!u) return -ENOMEM;
+    if (key && !key[3]) key = 0;
+    memset(u, 0, offsetof(struct un, buf)); memset(u->win, 0, ROOM);
+    u->in = in; u->out = out; u->left = size; u->most = most; u->key = key; u->text = text;
+    if (packed) un_all(u);
+    else while (!u->fail && (u->at < u->end || un_fill(u))) {
+        u32 n = u->end - u->at, space = WINDOW - (u->back & (WINDOW - 1)); if (n > space) n = space;
+        memcpy(u->win + u->back, u->buf + u->at, n); u->at += n; u->back += n;
+        if (!(u->back & (WINDOW - 1))) { un_flush(u); if (u->back == ROOM) u->back = 0; }
+    }
+    /* What came out before an error is worth having. */
+    long fail = u->fail; if (fail != BAD_SIZE && fail >= 0) { u->fail = 0; if (u->back & (WINDOW - 1)) un_flush(u); if (!fail || u->fail < 0) fail = u->fail; }
+    if (!fail && !packed && u->left == 0 && u->total < size) fail = BAD_END;
+    if (u->held && u->out >= 0 && fail >= 0) { long e = put_all(u->out, (const u8 *)"\n", 1); if (e) fail = e; }
+    told[0] = u->crc; told[1] = u->done; told[2] = u->total; told[3] = u->end - u->at + u->have / 8;
+    /* The first bytes behind it, which a pipe won't give twice. */
+    u8 after[24] = {0}; for (u32 i = 0; i < 24 && i < told[3]; i++) after[i] = i < (u32)u->have / 8 ? u->bits >> (u->have & 7) >> 8 * i : u->buf[u->at + i - u->have / 8];
+    memcpy(told + 4, after, 24);
+    free(u); return fail;
+}
+
+/* Packing. */
+
+enum { HASH = 32768, SYMBOLS = 16384, NEAR = 258 };
+struct pk {
+    int out; long fail; u64 written; u32 *key;
+    u64 bits; int have; u32 n; u8 buf[ROOM];
+    u32 head[HASH], prev[WINDOW]; u8 win[2 * WINDOW + NEAR + 8 + WINDOW];
+    u32 lits[SYMBOLS]; u32 count; u32 lf[286], df[30];
+};
+
+static void pk_flush(struct pk *p) {
+    if (p->key) zip_hide(p->key, p->buf, p->n, 0);
+    if (!p->fail) p->fail = put_all(p->out, p->buf, p->n);
+    p->written += p->n; p->n = 0;
+}
+static void pk_bits(struct pk *p, u32 v, int n) {
+    p->bits |= (u64)v << p->have; p->have += n;
+    while (p->have >= 8) { p->buf[p->n++] = p->bits; p->bits >>= 8; p->have -= 8; if (p->n == ROOM) pk_flush(p); }
+}
+
+/* Lengths of codes for how often each symbol comes, none longer than `most`. */
+static void pk_lengths(const u32 *freq, int n, int most, u8 *len) {
+    u32 w[2 * 286]; u16 up[2 * 286], list[286]; int used = 0;
+    memset(len, 0, n);
+    for (int i = 0; i < n; i++) if (freq[i]) list[used++] = i;
+    if (!used) return;
+    if (used == 1) { len[list[0]] = 1; return; }
+    for (int gap = used / 2; gap; gap /= 2) for (int i = gap; i < used; i++) {
+        u16 x = list[i]; int j = i; for (; j >= gap && (freq[list[j - gap]] > freq[x] || (freq[list[j - gap]] == freq[x] && list[j - gap] > x)); j -= gap) list[j] = list[j - gap];
+        list[j] = x;
+    }
+    for (int i = 0; i < used; i++) w[i] = freq[list[i]];
+    /* Two queues: the symbols in order, and the sums, which come in order too. */
+    int a = 0, b = used, e = used;
+    while (e < 2 * used - 1) {
+        int x = a < used && (b == e || w[a] <= w[b]) ? a++ : b++, y = a < used && (b == e || w[a] <= w[b]) ? a++ : b++;
+        w[e] = w[x] + w[y]; up[x] = up[y] = e++;
+    }
+    u8 deep[2 * 286]; int count[64] = {0};
+    deep[e - 1] = 0;
+    for (int i = e - 2; i >= 0; i--) { deep[i] = deep[up[i]] + 1; if (i < used) count[deep[i] > most ? most : deep[i]]++; }
+    /* Those that were cut short took too much room. Others get longer until it fits. */
+    long room = 0; for (int l = 1; l <= most; l++) room += (long)count[l] << (most - l);
+    while (room > 1l << most) { int l = most - 1; while (!count[l]) l--; count[l]--; count[l + 1]++; room -= 1l << (most - l - 1); }
+    while (room < 1l << most) { int l = most; while (!count[l] || room + (1l << (most - l)) > 1l << most) l--; count[l]--; count[l - 1]++; room += 1l << (most - l); }
+    int i = 0; for (int l = most; l; l--) for (int k = count[l]; k; k--) len[list[i++]] = l;
+}
+static void pk_codes(const u8 *len, int n, u16 *code) {
+    u16 next[17] = {0}, count[17] = {0};
+    for (int i = 0; i < n; i++) count[len[i]]++;
+    count[0] = 0; for (int l = 1; l < 16; l++) next[l + 1] = (next[l] + count[l]) << 1;
+    for (int i = 0; i < n; i++) { u16 c = len[i] ? next[len[i]]++ : 0, r = 0; for (int b = 0; b < len[i]; b++) r |= (c >> b & 1) << (len[i] - 1 - b); code[i] = r; }
+}
+static int len_of(u32 n) { int s = 28; while (len_base[s] > n) s--; return s; }
+static int dist_of(u32 d) { int a = 0, b = 29; while (a < b) { int m = (a + b + 1) / 2; if (dist_base[m] <= d) a = m; else b = m - 1; } return a; }
+
+static void pk_block(struct pk *p, const u8 *from, u64 size, int last) {
+    u8 ll[288], dl[32], cl[19], run[320], fl[288], fd[30]; u16 lc[288], dc[32], cc[19], seq[320]; u8 more[320]; u32 cf[19] = {0};
+    p->lf[256]++;
+    pk_lengths(p->lf, 286, 15, ll); pk_lengths(p->df, 30, 15, dl);
+    int nl = 286, nd = 30, all, k = 0; while (nl > 257 && !ll[nl - 1]) nl--; while (nd > 1 && !dl[nd - 1]) nd--;
+    memcpy(run, ll, nl); memcpy(run + nl, dl, nd); all = nl + nd;
+    for (int i = 0; i < all;) {
+        int j = i + 1; while (j < all && run[j] == run[i]) j++;
+        int n = j - i;
+        if (!run[i] && n >= 3) { if (n > 138) n = 138; seq[k] = n > 10 ? 18 : 17; more[k++] = n - (n > 10 ? 11 : 3); }
+        else if (n >= 4) { seq[k] = run[i]; more[k++] = 0; if (--n > 6) n = 6; seq[k] = 16; more[k++] = n - 3; n++; }
+        else { n = 1; seq[k] = run[i]; more[k++] = 0; }
+        i += n;
+    }
+    for (int i = 0; i < k; i++) cf[seq[i]]++;
+    pk_lengths(cf, 19, 7, cl);
+    int nc = 19; while (nc > 4 && !cl[order[nc - 1]]) nc--;
+    memset(fl, 8, 144); memset(fl + 144, 9, 112); memset(fl + 256, 7, 24); memset(fl + 280, 8, 8); memset(fd, 5, 30);
+    u64 own = 14 + 3 * nc, fixed = 0, extra = 0;
+    for (int i = 0; i < 19; i++) own += (u64)cf[i] * cl[i];
+    own += 2 * cf[16] + 3 * cf[17] + 7 * cf[18];
+    for (int i = 0; i < 286; i++) { own += (u64)p->lf[i] * ll[i]; fixed += (u64)p->lf[i] * fl[i]; if (i > 256) extra += (u64)p->lf[i] * len_more[i - 257]; }
+    for (int i = 0; i < 30; i++) { own += (u64)p->df[i] * dl[i]; fixed += p->df[i] * 5ull; extra += (u64)p->df[i] * dist_more[i]; }
+    own += extra; fixed += extra;
+    u64 plain = size * 8 + (size / 65535 + 1) * 40;
+    if (plain <= own && plain <= fixed) {
+        do {
+            u32 n = size > 65535 ? 65535 : size; size -= n;
+            pk_bits(p, last && !size, 1); pk_bits(p, 0, 2); if (p->have) pk_bits(p, 0, 8 - p->have);
+            pk_bits(p, n, 16); pk_bits(p, n ^ 0xffff, 16);
+            while (n) { u32 m = ROOM - p->n; if (m > n) m = n; memcpy(p->buf + p->n, from, m); p->n += m; from += m; n -= m; if (p->n == ROOM) pk_flush(p); }
+        } while (size);
+    } else {
+        int mine = own < fixed;
+        pk_bits(p, last, 1); pk_bits(p, mine ? 2 : 1, 2);
+        if (mine) {
+            pk_codes(cl, 19, cc); pk_bits(p, nl - 257, 5); pk_bits(p, nd - 1, 5); pk_bits(p, nc - 4, 4);
+            for (int i = 0; i < nc; i++) pk_bits(p, cl[order[i]], 3);
+            for (int i = 0; i < k; i++) { pk_bits(p, cc[seq[i]], cl[seq[i]]); if (seq[i] > 15) pk_bits(p, more[i], seq[i] == 16 ? 2 : seq[i] == 17 ? 3 : 7); }
+        } else { memcpy(ll, fl, 288); memcpy(dl, fd, 30); }
+        pk_codes(ll, mine ? 286 : 288, lc); pk_codes(dl, 30, dc);
+        for (u32 i = 0; i < p->count; i++) {
+            u32 v = p->lits[i], d = v >> 9, n = v & 511;
+            if (!d) { pk_bits(p, lc[n], ll[n]); continue; }
+            int s = len_of(n), t = dist_of(d);
+            pk_bits(p, lc[257 + s], ll[257 + s]); pk_bits(p, n - len_base[s], len_more[s]); pk_bits(p, dc[t], dl[t]); pk_bits(p, d - dist_base[t], dist_more[t]);
+        }
+        pk_bits(p, lc[256], ll[256]);
+    }
+    p->count = 0; memset(p->lf, 0, sizeof p->lf); memset(p->df, 0, sizeof p->df);
+}
+
+/* Packs what `in` gives up to its end at a level from 0 to 9. told: the checksum, how much was read and how much written, and
+ * whether it looks like text. 0 or an error of the system; told[4] says whether it came from `in`. */
+long zip_pack(int in, int out, int level, u32 *key, u64 *told) {
+    static const u16 chain[10] = {0, 4, 6, 12, 16, 32, 128, 256, 1024, 4096}, good[10] = {0, 8, 16, 32, 16, 32, 128, 128, 258, 258};
+    struct pk *p = malloc(sizeof *p);
+    if (!p) return -ENOMEM;
+    if (key && !key[3]) key = 0;
+    memset(p, 0, offsetof(struct pk, win)); p->count = 0; memset(p->lf, 0, sizeof p->lf); memset(p->df, 0, sizeof p->df);
+    p->out = out; p->key = key;
+    u64 total = 0; u32 crc = 0, at = 0, end = 0, start = 0; int over = 0, odd = 0; u8 *w = p->win; told[4] = 0;
+    /* Places count from 1, so that 0 means none. base is the place of w[0]. */
+    u32 base = 1; u32 had = 0, hadd = 0; int waits = 0;
+    for (;;) {
+        while (!over && end - at < WINDOW) {
+            if (end > 2 * WINDOW + NEAR) {
+                /* The block isn't over, but its text is needed only if it is to be stored. So it ends first. */
+                if (start < at - WINDOW && level) { u32 to = at - waits; if (waits) { p->lits[p->count++] = w[to]; p->lf[w[to]]++; waits = 0; to = at; } pk_block(p, w + start, to - start, 0); start = to; had = 0; }
+                u32 cut = (at > WINDOW ? at - WINDOW : 0); if (cut > start) cut = start; 
+                if (!cut) break;
+                memmove(w, w + cut, end - cut); at -= cut; end -= cut; start -= cut; base += cut;
+            }
+            long n = read(in, w + end, 3 * WINDOW - end);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) { p->fail = -errno; told[4] = 1; over = 1; break; }
+            if (!n) { over = 1; break; }
+            if (!odd) for (long i = 0; i < n; i++) { u8 c = w[end + i]; if (c < 7 || (c > 13 && c < 32 && c != 27 && c != 26)) { odd = 1; break; } }
+            crc = crc_more(crc, w + end, n); total += n; end += n;
+        }
+        if (p->fail) break;
+        if (!level) {
+            if (key) zip_hide(key, w + at, end - at, 0);
+            p->fail = put_all(out, w + at, end - at); p->written += end - at; at = end = start = 0; if (over) break; continue;
+        }
+        if (at == end) break;
+        u32 stop = over ? end : end - NEAR - 4;
+        while (at < stop) {
+            u32 best = 0, far = 0, left = end - at; if (left > NEAR) left = NEAR;
+            if (left >= 4) {
+                u32 h, v; memcpy(&v, w + at, 4); h = (v & 0xffffff) * 0x9e3779b1u >> 17;
+                u32 c = p->head[h], here = base + at; p->prev[here & (WINDOW - 1)] = c; p->head[h] = here;
+                int tries = chain[level]; if (waits && had >= 32) tries = tries / 4 + 1;
+                u32 least = waits ? had : 2; best = least;
+                while (c && here - c <= WINDOW - 1 && c >= base && tries-- && best < left) {
+                    const u8 *a = w + at, *b = w + (c - base);
+                    if (b[best] == a[best] && b[0] == a[0] && b[1] == a[1]) {
+                        u32 n = 0; while (n + 8 <= left) { u64 x, y; memcpy(&x, a + n, 8); memcpy(&y, b + n, 8); if (x != y) { n += __builtin_ctzll(x ^ y) >> 3; goto met; } n += 8; }
+                        while (n < left && a[n] == b[n]) n++;
+                    met:
+                        if (n > best) { best = n; far = here - c; if (n >= good[level]) break; }
+                    }
+                    u32 next = p->prev[c & (WINDOW - 1)]; if (next >= c) break; c = next;
+                }
+                if (!far || (best == 3 && far > 4096)) { best = 0; far = 0; }
+            }
+            u32 done = 1;
+            if (waits && had >= 3 && had >= best) {
+                /* The one before was better. */
+                p->lits[p->count++] = hadd << 9 | had; p->lf[257 + len_of(had)]++; p->df[dist_of(hadd)]++; done = had - 1; waits = 0; had = 0;
+            } else {
+                if (waits) { p->lits[p->count++] = w[at - 1]; p->lf[w[at - 1]]++; waits = 0; had = 0; }
+                if (level < 4 && best >= 3) { p->lits[p->count++] = far << 9 | best; p->lf[257 + len_of(best)]++; p->df[dist_of(far)]++; done = best; }
+                else { waits = 1; had = best; hadd = far; }
+            }
+            for (u32 i = 1; i < done; i++) if (at + i + 4 <= end) { u32 v, h; memcpy(&v, w + at + i, 4); h = (v & 0xffffff) * 0x9e3779b1u >> 17; p->prev[(base + at + i) & (WINDOW - 1)] = p->head[h]; p->head[h] = base + at + i; }
+            at += done;
+            if (p->count >= SYMBOLS - 2) { u32 to = at - waits; pk_block(p, w + start, to - start, 0); start = to; }
+        }
+        /* Long before the places come to their end, all begins anew. */
+        if (base > 0xf0000000u) { memset(p->head, 0, sizeof p->head); memset(p->prev, 0, sizeof p->prev); base = 1; }
+        if (p->fail) break;
+    }
+    if (level && !p->fail) {
+        if (waits) { p->lits[p->count++] = w[at - 1]; p->lf[w[at - 1]]++; }
+        pk_block(p, w + start, at - start, 1);
+        if (p->have) pk_bits(p, 0, 8 - p->have);
+        pk_flush(p);
+    }
+    told[0] = crc; told[1] = total; told[2] = p->written; told[3] = total && !odd;
+    long fail = p->fail; free(p); return fail;
+}

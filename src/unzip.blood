@@ -1,0 +1,1135 @@
+/// `unzip`, `zipinfo` and `funzip`. An archive may come from anybody: its names stay below the folder it is unpacked to, its links are
+/// made only when all else is done, so that nothing is ever written through one, and no size it tells is trusted.
+namespace bcore
+
+priv const UNZIP_HELP: str = "Usage: unzip [-OPTIONS] FILE[.zip] [NAME]... [-x NAME...] [-d DIR]\nUnpack a zip archive, or only the NAMEs in it, which may have *, ? and [a-z]; those behind -x stay out.\n\n  -d DIR  where to; -l  list; -v  list with more; -t  test; -p  to standard output; -c  the same with names; -z  only the comment\n  -n  keep files that are there; -o  overwrite without asking; -f  only newer ones of those; -u  these and new ones\n  -j  no folders; -C  capitals don't count; -L, -LL  small letters; -a, -aa  lines end as here in text, or in all files\n  -q, -qq  say less; -B  keep what is overwritten as NAME~; -D, -DD  no times for folders, or for anything\n  -K  keep setuid bits; -X  owners; -P WORD  the password; -T  give the archive the time of its newest file\n  -:  let .. in names count; -^  control characters in names; -V  keep ;1 at their end; -W  * and ? stop at a /; -Z  as zipinfo\n"
+priv const ZIPINFO_HELP: str = "Usage: zipinfo [-OPTIONS] FILE[.zip] [NAME]... [-x NAME...]\n       unzip -Z [-OPTIONS] FILE[.zip] [NAME]... [-x NAME...]\nList what is in a zip archive.\n\n  -1  only names; -2  names, and what -h, -t and -z add\n  -s  like ls -l; -m  with how much was saved; -l  with the packed size\n  -h  a line about the archive; -t  the sums; -z  the comment; -T  times as numbers; -C  capitals don't count\n"
+
+priv struct Unzip {
+    /// `x` to unpack, or `l`, `v`, `t`, `p`, `c`, `z`, `T`, and `i` for `zipinfo`.
+    act: u8 = 'x', quiet: i64 = 0, ask: u8 = 0, fresh: bool = false, update: bool = false, flat: bool = false, loose: bool = false, low: i64 = 0, text: i64 = 0
+    backup: bool = false, undated: i64 = 0, keep: bool = false, owners: bool = false, up: bool = false, raw: bool = false, versions: bool = false, dirs: bool = false, plain: i64 = 0
+    word: Option<std.bytes.Bytes> = .None, to: std.bytes.Bytes = std.bytes.Bytes.new(), only: Vec<std.bytes.Bytes> = [], not: Vec<std.bytes.Bytes> = []
+    form: u8 = 0, head: bool = false, foot: bool = false, note: bool = false, sorted: bool = false
+    zone: Zone, status: i32 = 0, archive: std.bytes.Bytes = std.bytes.Bytes.new(), called: std.bytes.Bytes = std.bytes.Bytes.new()
+    links: Vec<UnzipLink> = [], folders: Vec<(std.bytes.Bytes, u32, Option<i64>)> = [], done: u64 = 0, skipped: u64 = 0, locked: u64 = 0, asked: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// A link that waits. Its place holds a small file with the target until then.
+priv struct UnzipLink { path: std.bytes.Bytes, to: std.bytes.Bytes, id: FileId }
+
+priv fn zip_say(mut c: Ctx, text: [u8]) needs { Sys, std.os.Libc } { c.flush(); let _ = try write_all(2, text) }
+
+/// Errors are part of the report where that is what was asked for.
+priv fn Unzip.say(u: Unzip, mut c: Ctx, text: [u8]) needs { Sys, std.os.Libc } { if u.act == 't' || u.act == 'i' { c.put(text) } else { zip_say(mut c, text) } }
+
+priv fn Unzip.worse(mut u: Unzip, status: i32) { if status > u.status { u.status = status } }
+
+/// A name as it may be shown.
+priv fn zip_shown(d: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for x in d { if x < 32 || x == 127 { b.push_byte('^'); b.push_byte(x ^ 64) } else { b.push_byte(x) } }
+    b
+}
+
+priv fn zip_pad(mut b: std.bytes.Bytes, text: [u8], n: u64, right: bool) {
+    if right { for _ in text.len()..n { b.push_byte(' ') } }
+    b.push_bytes(text)
+    if !right { for _ in text.len()..n { b.push_byte(' ') } }
+}
+
+priv fn zip_count(n: u64) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_u64(n); b }
+
+priv fn zip_two(mut b: std.bytes.Bytes, n: u64) { b.push_byte('0' + (n / 10 % 10).to_u8()); b.push_byte('0' + (n % 10).to_u8()) }
+
+/// Year, month, day, hour, minute and second of an entry, by the clock on the wall.
+priv fn zip_clock(x: ZipItem, z: Zone) -> [u64; 6] {
+    if x.when is .Some(t) && zone_parts(z, t, 0) is .Some(p) {
+        let f = p.tm.f
+        return [(f[5] + 1900).to_u64(), (f[4] + 1).to_u64(), f[3].to_u64(), f[2].to_u64(), f[1].to_u64(), f[0].to_u64()]
+    }
+    [(x.day >> 9) + 1980, x.day >> 5 & 15, x.day & 31, x.clock >> 11, x.clock >> 5 & 63, (x.clock & 31) * 2]
+}
+
+priv fn zip_moment(x: ZipItem, z: Zone) -> i64 {
+    if x.when is .Some(t) { return t }
+    let w = zip_clock(x, z)
+    let flat = date_days(w[0].to_i64(), (if w[1] == 0 { 1 } else if w[1] > 12 { 12 } else { w[1] }).to_i64(), (if w[2] == 0 { 1 } else { w[2] }).to_i64()) * 86400 + (w[3] * 3600 + w[4] * 60 + w[5]).to_i64()
+    zone_near(z, flat, -1, 0)
+}
+
+/// How much was saved, in thousandths, rounded.
+priv fn zip_saved(size: u64, packed: u64) -> i64 {
+    if size == 0 { return 0 }
+    // Large numbers lose what nobody sees.
+    let a = size
+    let b = packed
+    while a >= 1u64 << 50 || b >= 1u64 << 50 { a /= 2; b /= 2 }
+    if b > a { -(((b - a) * 1000 + a / 2) / a).to_i64() } else { (((a - b) * 1000 + a / 2) / a).to_i64() }
+}
+
+priv fn zip_percent(size: u64, packed: u64) -> std.bytes.Bytes {
+    let s = zip_saved(size, packed)
+    let b = std.bytes.Bytes.new()
+    b.push_i64(if s < 0 { -((-s + 5) / 10) } else { (s + 5) / 10 })
+    b.push_byte('%')
+    b
+}
+
+priv fn zip_hidden(x: ZipItem) -> u64 { if x.flags & 1 == 1 && x.packed >= 12 { x.packed - 12 } else { x.packed } }
+
+priv fn zip_method(x: ZipItem, long: bool) -> std.bytes.Bytes {
+    let speed = x.flags >> 1 & 3
+    if x.method == 0 { return own(if long { "Stored" } else { "stor" }) }
+    if x.method == 8 { let b = own(if long { "Defl:" } else { "def" }); b.push_byte("NXFS".byte(speed)); return b }
+    if x.method == 9 { let b = own(if long { "Df64:" } else { "d64" }); b.push_byte("NXFS".byte(speed)); return b }
+    if x.method == 12 { return own(if long { "BZip2" } else { "bzp2" }) }
+    if x.method == 14 { return own(if long { "LZMA" } else { "lzma" }) }
+    if x.method == 1 { return own(if long { "Shrunk" } else { "shrk" }) }
+    let b = own(if long { "Unk:" } else { "u" })
+    if x.method < 1000 { b.push_byte('0' + (x.method / 100).to_u8()); zip_two(mut b, x.method) } else { b.push_u64(x.method) }
+    b
+}
+
+/// Takes `text` as the options of Info-ZIP: a minus within takes one of the next letter back. False if there is a wrong one.
+priv fn Unzip.options(mut u: Unzip, mut c: Ctx, text: [u8], words: Vec<std.bytes.Bytes>, mut at: u64) -> i32 needs { Sys, std.os.Libc } {
+    let i: u64 = 1
+    let take: i64 = 1
+    while i < text.len() {
+        let b = text[i]
+        i += 1
+        if b == '-' { take = -1; continue }
+        let yes = take > 0
+        let more = take
+        take = 1
+        if u.act == 'i' {
+            match b {
+                '1' | '2' | 's' | 'm' | 'l' => { if yes { u.form = b } }
+                'h' => { u.head = yes; u.plain |= 1 }
+                't' => { u.foot = yes; u.plain |= if yes { 2 } else { 4 } }
+                'z' => { u.note = yes }
+                'T' => { u.sorted = yes }
+                'C' => { u.loose = yes }
+                'U' | 'q' => {}
+                'v' | 'M' => { zip_say(mut c, if b == 'v' { "zipinfo: -v isn't there; unzip -v lists the sizes and checksums\n" } else { "zipinfo: -M isn't there; send the list to less\n" }); return 10 }
+                _ => return 99
+            }
+            continue
+        }
+        match b {
+            'l' | 'v' | 't' | 'p' | 'c' | 'z' | 'T' => { if yes && !(b == 'l' && u.act != 'x') && !(b == 'v' && u.act != 'x' && u.act != 'l') { u.act = b } else if !yes && u.act == b { u.act = 'x' } }
+            'q' => { u.quiet += more; if u.quiet < 0 { u.quiet = 0 } }
+            'n' | 'o' => { if yes { if u.ask != 0 && u.ask != b { zip_say(mut c, "caution:  both -n and -o specified; ignoring -o\n"); u.ask = 'n' } else { u.ask = b } } else { u.ask = 0 } }
+            'f' => { u.fresh = yes }
+            'u' => { u.update = yes }
+            'j' => { u.flat = yes }
+            'C' => { u.loose = yes }
+            'L' => { u.low += more }
+            'a' => { u.text += more }
+            'b' => { u.text = 0 }
+            'B' => { u.backup = yes }
+            'D' => { u.undated += more }
+            'K' => { u.keep = yes }
+            'X' => { u.owners = yes }
+            ':' => { u.up = yes }
+            '^' => { u.raw = yes }
+            'V' => { u.versions = yes }
+            'W' => { u.dirs = yes }
+            'U' | 's' => {}
+            'P' | 'd' => {
+                let v = own(text[i..])
+                i = text.len()
+                if v.len() == 0 { if at >= words.len() { zip_say(mut c, if b == 'P' { "error:  must give decryption password with -P option\n" } else { "error:  must specify directory to which to extract with -d option\n" }); return 10 }; v = words[at].clone(); at += 1 }
+                if b == 'P' { u.word = .Some(move v) } else { u.to = move v }
+            }
+            'h' => { c.put(UNZIP_HELP); return 98 }
+            'M' => { zip_say(mut c, "unzip: -M isn't there; send the output to less\n"); return 10 }
+            _ => return 99
+        }
+    }
+    0
+}
+
+pub fn unzip(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let u = Unzip { zone: zone_load(env_get("TZ\0")) }
+    let at: u64 = 1
+    let w = c.words.clone()
+    let info = std.bytes.eq(c.tool, b"zipinfo")
+    if info { u.act = 'i' } else if w.len() > 1 && std.bytes.starts_with(w[1], b"-Z") { u.act = 'i'; info = true; w[1].consume(1); w[1].set(0, '-'); if w[1].len() == 1 { at = 2 } }
+    let help: str = if info { ZIPINFO_HELP } else { UNZIP_HELP }
+    c.werr_status = 50
+    let set = env_get(if info { "ZIPINFO\0" } else { "UNZIP\0" }) ?? env_get(if info { "ZIPINFOOPT\0" } else { "UNZIPOPT\0" }) ?? std.bytes.Bytes.new()
+    let all: Vec<std.bytes.Bytes> = []
+    let from: u64 = 0
+    while from < set.len() { let end = std.bytes.find_byte(set, from, set.len(), ' '); if end > from { all.push(own(set.view_range(from, end))) }; from = end + 1 }
+    let first = all.len()
+    for k in at..w.len() { all.push(w[k].clone()) }
+    at = 0
+    while at < all.len() && all[at].len() > 0 && all[at].byte(0) == '-' {
+        let word = all[at].clone()
+        at += 1
+        if std.bytes.eq(word, b"--") { break }
+        if std.bytes.eq(word, b"--help") || std.bytes.eq(word, b"-hh") || word.len() == 2 && word.byte(1) == 'h' && !info { c.put(help); return true }
+        if std.bytes.eq(word, b"--version") || std.bytes.eq(word, b"-v") && at == all.len() && !info { c.put(if info { "zipinfo (bcore)\n" } else { "unzip (bcore)\n" }); return true }
+        if std.bytes.eq(word, b"-x") { continue }
+        let got = if word.len() == 1 { 99 } else { u.options(mut c, word, all, mut at) }
+        if got == 98 { return true }
+        if got == 99 { zip_say(mut c, help) }
+        if got != 0 { c.status = 10; return true }
+    }
+    if at >= all.len() {
+        if at <= first { c.put(help); return true }
+        zip_say(mut c, help)
+        c.status = 10
+        return true
+    }
+    u.archive = all[at].clone()
+    at += 1
+    let out = false
+    while at < all.len() {
+        let word = all[at].clone()
+        at += 1
+        if std.bytes.eq(word, b"-x") { out = true; continue }
+        if !info && std.bytes.starts_with(word, b"-d") {
+            if word.len() > 2 { word.consume(2); u.to = move word } else if at < all.len() { u.to = all[at].clone(); at += 1 } else { zip_say(mut c, "error:  must specify directory to which to extract with -d option\n"); c.status = 10; return true }
+            continue
+        }
+        if out { u.not.push(move word) } else { u.only.push(move word) }
+    }
+    while u.to.len() > 1 && u.to.byte(u.to.len() - 1) == '/' { u.to.truncate(u.to.len() - 1) }
+    if info { unzip_info_form(mut u) }
+    let files = unzip_archives(u.archive)
+    u.called = u.archive.clone()
+    if files.len() == 0 {
+        let m = own(if info { b"zipinfo" } else { b"unzip  " })
+        if !info { m.truncate(5) }
+        m.push_str(":  cannot find or open ")
+        m.push_bytes(u.archive)
+        m.push_str(", ")
+        m.push_bytes(u.archive)
+        m.push_str(".zip or ")
+        m.push_bytes(u.archive)
+        m.push_str(".ZIP.\n")
+        if std.bytes.find_byte(u.archive, 0, u.archive.len(), '*') < u.archive.len() { m.push_str("\nNo zipfiles found.\n") }
+        zip_say(mut c, m)
+        c.status = 9
+        return true
+    }
+    let sums: [u64; 3] = [0, 0, 0]
+    let worst: i32 = 0
+    for k in 0..files.len() {
+        if k > 0 && (u.quiet == 0 || u.act == 'l') { c.put(b"\n") }
+        u.status = 0
+        u.archive = files[k].clone()
+        if files.len() > 1 { u.called = files[k].clone() }
+        unzip_one(mut c, mut u)
+        sums[if u.status == 0 { 0 } else if u.status == 1 { 1 } else { 2 }] += 1
+        if u.status > worst { worst = u.status }
+    }
+    if files.len() > 1 && u.act != 'p' && !(info && u.form != 0 && u.form != 's') {
+        let m = own(b"\n")
+        for x in [(sums[0], " successfully processed.\n"), (sums[1], " warnings but no fatal errors.\n"), (sums[2], " fatal errors.\n")] {
+            if x.0 == 0 { continue }
+            m.push_u64(x.0)
+            m.push_str(if x.0 == 1 { " archive " } else { " archives " })
+            if x.1.byte(1) == 's' { m.push_str(if x.0 == 1 { "was" } else { "were" }) } else { m.push_str("had") }
+            m.push_str(x.1)
+        }
+        c.put(m)
+    }
+    c.flush()
+    if c.status == 0 || worst > 0 { c.status = worst.to_u8() }
+    true
+}
+
+/// The archives that a word means: the file, or with `.zip` behind, or all that fit a pattern.
+priv fn unzip_archives(word: [u8]) -> Vec<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    for end in ["", ".zip", ".ZIP"] {
+        let n = own(word)
+        n.push_str(end)
+        if path_info(n) is .Some(i) && i.mode & 0xf000 != 0x4000 { return [move n] }
+    }
+    let found: Vec<std.bytes.Bytes> = []
+    let cut: u64 = if std.bytes.rfind_byte(word, '/') is .Some(k) { k + 1 } else { 0 }
+    let wild = false
+    for b in word[cut..] { if b == '*' || b == '?' || b == '[' { wild = true } }
+    if !wild { return found }
+    let fd = files_open(HERE, if cut == 0 { own(b".") } else { own(word[..cut]) }, O_RDONLY | O_DIRECTORY, 0)
+    if fd < 0 { return found }
+    let room = std.bytes.Bytes.new()
+    let n = files_names(fd, mut room)
+    let _ = Sys.sys_close(fd)
+    for f in n.all {
+        let name = n.text.view_range(f.at, f.end - 1)
+        if name[0] == '.' || !zip_fits(word[cut..], name, false, false) { continue }
+        let p = own(word[..cut])
+        p.push_bytes(name)
+        if path_info(p) is .Some(i) && i.regular() { found.push(move p) }
+    }
+    found.sort_by { (a: std.bytes.Bytes, b: std.bytes.Bytes) -> Ordering => std.bytes.cmp(a, b) }
+    found
+}
+
+/// What `zipinfo` shows follows from what was asked, and from whether names were given.
+priv fn unzip_info_form(mut u: Unzip) {
+    let asked = u.plain & 7 != 0
+    let named = u.only.len() > 0 || u.not.len() > 0
+    if u.form == 0 && asked && !named && u.plain & 4 == 0 { u.form = 'n'; return }
+    if u.form == 0 { u.form = 's' }
+    if u.form == '1' { u.head = false; u.foot = false; u.note = false; return }
+    if u.form == '2' { return }
+    if !named { if u.plain & 1 == 0 { u.head = true }; if u.plain & 6 == 0 { u.foot = true } }
+}
+
+priv fn Unzip.wants(u: Unzip, x: ZipItem, mut hit: Vec<bool>) -> bool {
+    let yes = u.only.len() == 0
+    for k in 0..u.only.len() { if (!yes || !hit[k]) && zip_fits(u.only[k], x.name, u.loose, u.dirs) { yes = true; hit[k] = true; break } }
+    for n in u.not { if zip_fits(n, x.name, u.loose, u.dirs) { return false } }
+    yes
+}
+
+priv fn unzip_one(mut c: Ctx, mut u: Unzip) needs { Sys, std.os.Libc } {
+    let z = ZipList {}
+    let code: i32 = try { z.fd = open_read(u.archive)?; 0 } catch { std.os.Errno { code } => code }
+    let info = u.act == 'i'
+    let m = std.bytes.Bytes.new()
+    if code != 0 {
+        m.push_str(if info { "error:  cannot open zipfile [ " } else { "error:  cannot open zipfile [ " })
+        m.push_bytes(u.archive)
+        m.push_str(" ]\n        ")
+        m.push_str(reason(code))
+        m.push_byte('\n')
+        u.say(mut c, m)
+        u.worse(9)
+        return
+    }
+    defer { let _ = Sys.sys_close(z.fd) }
+    let got = z.load()
+    let loud = u.act == 'i' && u.head || !(u.act == 'i' || u.act == 'p' || u.act == 'T') && (u.quiet == 0) && !(u.act == 'z' && u.quiet > 0)
+    if loud { m.push_str("Archive:  "); m.push_bytes(zip_shown(u.archive)); m.push_byte('\n'); c.put(m); m.clear() }
+    if got == 9 {
+        m.push_str("  End-of-central-directory signature not found.  Either this file is not\n  a zipfile, or it constitutes one disk of a multi-part archive.  In the\n  latter case the central directory and zipfile comment will be found on\n  the last disk(s) of this archive.\n")
+        if info { let b = own(b"["); b.push_bytes(u.archive); b.push_str("]\n"); b.push_bytes(m); m = move b }
+        m.push_str(if info { "zipinfo:  cannot find zipfile directory in one of " } else { "unzip:  cannot find zipfile directory in one of " })
+        m.push_bytes(u.called)
+        m.push_str(if info { " or\n          " } else { " or\n        " })
+        m.push_bytes(u.called)
+        m.push_str(".zip, and cannot find ")
+        m.push_bytes(u.called)
+        m.push_str(".ZIP, period.\n")
+        u.say(mut c, m)
+        u.worse(9)
+        return
+    }
+    if got == 3 {
+        m.push_str("error [")
+        m.push_bytes(u.archive)
+        m.push_str("]:  start of central directory not found;\n  zipfile corrupt.\n")
+        u.say(mut c, m)
+        u.worse(3)
+        return
+    }
+    if info {
+        if u.note && z.comment.len() > 0 { c.put(z.comment); c.put(b"\n") }
+        if u.head { m.push_str("Zip file size: "); m.push_u64(z.size); m.push_str(" bytes, number of entries: "); m.push_u64(z.items.len()); m.push_byte('\n'); c.put(m); m.clear() }
+    }
+    if got == 1 {
+        m.push_str(if info { "Empty zipfile.\n" } else { "warning [" })
+        if !info { m.push_bytes(u.archive); m.push_str("]:  zipfile is empty\n") }
+        u.say(mut c, m)
+        u.worse(1)
+        return
+    }
+    if z.before > 0 {
+        m.push_str("warning [")
+        m.push_bytes(u.archive)
+        m.push_str("]:  ")
+        m.push_u64(z.before)
+        m.push_str(" extra byte")
+        if z.before > 1 { m.push_byte('s') }
+        m.push_str(" at beginning or within zipfile\n  (attempting to process anyway)\n")
+        u.say(mut c, m)
+        m.clear()
+        u.worse(1)
+    }
+    if !info && z.comment.len() > 0 && (u.act == 'z' || u.quiet == 0 && u.act != 'p' && u.act != 'T') {
+        c.put(zip_comment(z.comment))
+    }
+    if u.act == 'z' { return }
+    let hit: Vec<bool> = Vec.filled(u.only.len() + 1, false)
+    let picked: Vec<u64> = []
+    for k in 0..z.items.len() {
+        if u.low > 1 || u.low == 1 && (z.items[k].made >> 8 == 0 || z.items[k].made >> 8 == 2) { let n = std.bytes.Bytes.new(); for b in z.items[k].name.view_of() { n.push_byte(zip_low(b)) }; z.items[k].name = move n }
+        if u.wants(z.items[k], mut hit) { picked.push(k) }
+    }
+    if u.act == 'T' { unzip_stamp(mut c, mut u, z); return }
+    if u.act == 'l' || u.act == 'v' { unzip_list(mut c, u, z, picked); if picked.len() == 0 { u.worse(11) }; return }
+    if u.act == 'i' { unzip_info(mut c, u, z, picked) } else { unzip_go(mut c, mut u, z, picked) }
+    for k in 0..u.only.len() {
+        if hit[k] { continue }
+        m.push_str("caution: filename not matched:  ")
+        m.push_bytes(u.only[k])
+        m.push_byte('\n')
+        if !info || picked.len() == 0 { u.worse(11) }
+    }
+    if m.len() > 0 { if u.act == 't' { c.put(m) } else { zip_say(mut c, m) }; m.clear() }
+    if u.act != 'i' && picked.len() == 0 { u.worse(11) }
+    if u.act != 't' || u.quiet > 1 || picked.len() == 0 || u.status == 12 { return }
+    let some = u.only.len() > 0 || u.not.len() > 0 || u.skipped > 0
+    if u.done == 0 && u.skipped > 0 { m.push_str("Caution:  zero files tested in ") } else if u.status > 1 && u.status != 81 { m.push_str("At least one error was detected in ") } else if u.status == 1 && z.before == 0 { m.push_str("At least one warning-error was detected in ") }
+    else { m.push_str(if some { "No errors detected in " } else { "No errors detected in compressed data of " }) }
+    m.push_bytes(zip_shown(u.archive))
+    if u.done > 0 && some && (u.status == 0 || u.status == 81) { m.push_str(" for the "); m.push_u64(u.done); m.push_str(if u.done == 1 { " file tested" } else { " files tested" }) }
+    m.push_str(".\n")
+    if u.skipped > 0 { m.push_u64(u.skipped); m.push_str(if u.skipped == 1 { " file" } else { " files" }); m.push_str(" skipped because of unsupported compression or encoding.\n") }
+    c.put(m)
+}
+
+/// A comment may hold anything, and the terminal shouldn't follow it.
+priv fn zip_comment(d: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for x in d { if x == '\n' || x == '\t' || x >= 32 && x != 127 { b.push_byte(x) } else if x != '\r' { b.push_byte('^'); b.push_byte(x ^ 64) } }
+    if b.len() == 0 || b.byte(b.len() - 1) != '\n' { b.push_byte('\n') }
+    b
+}
+
+priv fn unzip_stamp(mut c: Ctx, mut u: Unzip, z: ZipList) needs { Sys, std.os.Libc } {
+    let newest: Option<i64> = .None
+    for x in z.items { if x.name.len() > 0 && x.name.byte(x.name.len() - 1) != '/' { let t = zip_moment(x, u.zone); if newest is .None || t > (newest ?? 0) { newest = .Some(t) } } }
+    let m = std.bytes.Bytes.new()
+    if newest is .Some(t) {
+        let code: i32 = try { let _ = Sys.sys_times_set(HERE, cpath(u.archive), [t, 0, t, 0], 0)?; 0 } catch { std.os.Errno { code } => code }
+        m.push_str(if code == 0 { "Updated time stamp for " } else { "warning:  cannot set time for " })
+        m.push_bytes(u.archive)
+        m.push_str(".\n")
+        if code == 0 { if u.quiet == 0 { c.put(m) } } else { u.say(mut c, m); u.worse(1) }
+    }
+}
+
+priv fn unzip_list(mut c: Ctx, u: Unzip, z: ZipList, picked: Vec<u64>) needs { Sys, std.os.Libc } {
+    let more = u.act == 'v'
+    if u.quiet < 2 { c.put(if more { " Length   Method    Size  Cmpr    Date    Time   CRC-32   Name\n--------  ------  ------- ---- ---------- ----- --------  ----\n" } else if u.low > 0 { "  Length      Date    Time    Name (\"^\" ==> case\n---------  ---------- -----   ----   conversion)\n" } else { "  Length      Date    Time    Name\n---------  ---------- -----   ----\n" }) }
+    let sum: u64 = 0
+    let small: u64 = 0
+    for k in picked {
+        let x = z.items[k].clone()
+        let b = std.bytes.Bytes.new()
+        sum = sum.wrapping_add(x.size)
+        small = small.wrapping_add(zip_hidden(x))
+        zip_pad(mut b, zip_count(x.size), if more { 8 } else { 9 }, true)
+        b.push_str("  ")
+        if more {
+            zip_pad(mut b, zip_method(x, true), 7, false)
+            zip_pad(mut b, zip_count(zip_hidden(x)), 8, true)
+            b.push_byte(' ')
+            zip_pad(mut b, zip_percent(x.size, zip_hidden(x)), 4, true)
+            b.push_byte(' ')
+        }
+        let t = zip_clock(x, u.zone)
+        zip_pad(mut b, zip_count(t[0]), 4, true)
+        b.push_byte('-')
+        zip_two(mut b, t[1])
+        b.push_byte('-')
+        zip_two(mut b, t[2])
+        b.push_byte(' ')
+        zip_two(mut b, t[3])
+        b.push_byte(':')
+        zip_two(mut b, t[4])
+        if more { b.push_byte(' '); for j in 0..8 { b.push_byte(HEX_LOW.byte(x.crc >> (28 - j * 4) & 15)) } }
+        let changed = u.low > 1 || u.low == 1 && (x.made >> 8 == 0 || x.made >> 8 == 2)
+        b.push_str(if !changed { if more { "  " } else { "   " } } else if more { " ^" } else { "  ^" })
+        b.push_bytes(zip_shown(x.name))
+        b.push_byte('\n')
+        if x.comment.len() > 0 && u.quiet == 0 { b.push_bytes(zip_comment(x.comment)) }
+        c.put(b)
+    }
+    if u.quiet > 1 { return }
+    let b = own(if more { "--------          -------  ---                            -------\n" } else { "---------                     -------\n" })
+    zip_pad(mut b, zip_count(sum), if more { 8 } else { 9 }, true)
+    if more {
+        b.push_byte(' ')
+        zip_pad(mut b, zip_count(small), 16, true)
+        b.push_byte(' ')
+        zip_pad(mut b, zip_percent(sum, small), 4, true)
+        b.push_str("                            ")
+    } else { b.push_str("                     ") }
+    b.push_u64(picked.len())
+    b.push_str(if picked.len() == 1 { " file\n" } else { " files\n" })
+    c.put(b)
+}
+
+priv const ZIP_HOSTS: str = "fatamivmsunxcmsatahpfmacz/scp/mntfqdoacovmsmvsbe tanthsathdos"
+priv const ZIP_MONTHS: str = "000JanFebMarAprMayJunJulAugSepOctNovDec"
+
+priv fn unzip_info(mut c: Ctx, u: Unzip, z: ZipList, picked: Vec<u64>) needs { Sys, std.os.Libc } {
+    let sum: u64 = 0
+    let small: u64 = 0
+    for k in picked {
+        let x = z.items[k].clone()
+        sum = sum.wrapping_add(x.size)
+        small = small.wrapping_add(zip_hidden(x))
+        if u.form == 'n' { continue }
+        let b = std.bytes.Bytes.new()
+        if u.form != '1' && u.form != '2' {
+            let host = x.made >> 8
+            let mode = (x.outer >> 16).to_u32()
+            if host == 3 || host == 19 || host == 2 || host == 5 || host == 16 || mode & 0xf000 != 0 {
+                let m = ls_mode(mode)
+                if mode & 0xf000 == 0 { m.set(0, '?') }
+                b.push_bytes(m)
+            } else {
+                // As DOS has it: may it be written, run, was it saved since, is it hidden, does it belong to the system.
+                let a = x.outer
+                let n = x.name.clone()
+                let run = false
+                for e in [".exe", ".com", ".bat", ".cmd", ".btm"] { if n.len() > 4 && same_word(n.view_range(n.len() - 4, n.len()), e) { run = true } }
+                b.push_byte(if a & 16 != 0 { 'd' } else { '-' })
+                b.push_byte('r')
+                b.push_byte(if a & 1 == 0 { 'w' } else { '-' })
+                b.push_byte(if run || a & 16 != 0 { 'x' } else { '-' })
+                b.push_byte(if a & 32 != 0 { 'a' } else { '-' })
+                b.push_byte(if a & 2 != 0 { 'h' } else { '-' })
+                b.push_byte(if a & 4 != 0 { 's' } else { '-' })
+                b.push_str("   ")
+            }
+            b.push_str("  ")
+            b.push_u64((x.made & 255) / 10)
+            b.push_byte('.')
+            b.push_u64((x.made & 255) % 10)
+            b.push_byte(' ')
+            if host < 20 { for j in 0..3 { b.push_byte(ZIP_HOSTS.byte(host * 3 + j)) } } else { b.push_str("???") }
+            b.push_byte(' ')
+            zip_pad(mut b, zip_count(x.size), 8, true)
+            b.push_byte(' ')
+            let kind: u8 = if x.inner & 1 == 1 { 't' } else { 'b' }
+            b.push_byte(if x.flags & 1 == 1 { kind - 32 } else { kind })
+            b.push_byte(if x.flags & 8 != 0 { if x.extra.len() > 0 { 'X' } else { 'l' } } else if x.extra.len() > 0 { 'x' } else { '-' })
+            if u.form == 'm' { zip_pad(mut b, zip_percent(x.size, zip_hidden(x)), 4, true) } else if u.form == 'l' { b.push_byte(' '); zip_pad(mut b, zip_count(x.packed), 8, true) }
+            b.push_byte(' ')
+            b.push_bytes(zip_method(x, false))
+            b.push_byte(' ')
+            let t = zip_clock(x, u.zone)
+            if u.sorted {
+                b.push_u64(t[0])
+                zip_two(mut b, t[1]); zip_two(mut b, t[2]); b.push_byte('.'); zip_two(mut b, t[3]); zip_two(mut b, t[4]); zip_two(mut b, t[5])
+            } else {
+                zip_two(mut b, t[0] % 100)
+                b.push_byte('-')
+                if t[1] > 0 && t[1] < 13 { for j in 0..3 { b.push_byte(ZIP_MONTHS.byte(t[1] * 3 + j)) } } else { b.push_byte('0'); zip_two(mut b, t[1]) }
+                b.push_byte('-')
+                zip_two(mut b, t[2]); b.push_byte(' '); zip_two(mut b, t[3]); b.push_byte(':'); zip_two(mut b, t[4])
+            }
+            b.push_byte(' ')
+        }
+        b.push_bytes(zip_shown(x.name))
+        b.push_byte('\n')
+        c.put(b)
+    }
+    if !u.foot || picked.len() == 0 { return }
+    let b = zip_count(picked.len())
+    b.push_str(if picked.len() == 1 { " file, " } else { " files, " })
+    b.push_u64(sum)
+    b.push_str(" bytes uncompressed, ")
+    b.push_u64(small)
+    b.push_str(" bytes compressed:  ")
+    let s = zip_saved(sum, small)
+    if s < 0 { b.push_byte('-'); s = -s }
+    b.push_i64(s / 10)
+    b.push_byte('.')
+    b.push_i64(s % 10)
+    b.push_str("%\n")
+    c.put(b)
+}
+
+/// A line about an entry: what is done, the name with blanks behind it, and the rest.
+priv fn Unzip.line(u: Unzip, mut c: Ctx, what: str, name: [u8], after: [u8]) needs { Sys, std.os.Libc } {
+    if u.act == 'p' { return }
+    let b = std.bytes.Bytes.new()
+    zip_pad(mut b, what, 11, true)
+    b.push_str(": ")
+    zip_pad(mut b, zip_shown(name), if what.len() == 8 && what.byte(0) == 'c' { 0 } else { 22 }, false)
+    b.push_bytes(after)
+    c.put(b)
+}
+
+priv fn unzip_go(mut c: Ctx, mut u: Unzip, z: ZipList, picked: Vec<u64>) needs { Sys, std.os.Libc } {
+    u.links.clear()
+    u.folders.clear()
+    u.done = 0
+    u.skipped = 0
+    u.locked = 0
+    if u.act == 'x' && u.to.len() > 0 && path_info(u.to) is .None {
+        let code = files_mkdir(u.to, 0x1ff)
+        if code != 0 {
+            let m = own(b"checkdir:  cannot create extraction directory: ")
+            m.push_bytes(u.to)
+            m.push_str("\n           ")
+            m.push_str(reason(code))
+            m.push_byte('\n')
+            u.say(mut c, m)
+            u.worse(2)
+            return
+        }
+    }
+    let slashes = false
+    let back = false
+    for k in picked { for b in z.items[k].name.view_of() { if b == '/' { slashes = true }; if b == '\\' { back = true } } }
+    let dos = u.act == 'x' && back && !slashes && z.items[picked[0]].made >> 8 == 0
+    if dos { let m = own(b"warning:  "); m.push_bytes(u.archive); m.push_str(" appears to use backslashes as path separators\n"); u.say(mut c, m); u.worse(1) }
+    for k in picked {
+        let x = z.items[k].clone()
+        if dos { for i in 0..x.name.len() { if x.name.byte(i) == '\\' { x.name.set(i, '/') } } }
+        if !unzip_entry(mut c, mut u, z, x, k + 1) { break }
+    }
+    if u.links.len() > 0 { unzip_links(mut c, mut u) }
+    // Folders last and from the inside, for they may end up closed.
+    let i = u.folders.len()
+    while i > 0 {
+        i -= 1
+        let f = u.folders[i].clone()
+        let p = cpath(f.0)
+        if f.2 is .Some(t) && u.undated == 0 { let _ = try Sys.sys_times_set(HERE, p, [t, 0, t, 0], 0) }
+        if f.1 != 0 { let _ = try Sys.sys_chmod_at(268, HERE.to_i64(), p, f.1.to_u64(), 0) }
+    }
+    if u.locked > 0 && u.done == 0 && u.status < 82 && u.word.is_some() { u.worse(82) }
+}
+
+/// Makes the links now that nothing more is written. One whose place has changed is left out.
+priv fn unzip_links(mut c: Ctx, mut u: Unzip) needs { Sys, std.os.Libc } {
+    if u.quiet == 0 { c.put(b"finishing deferred symbolic links:\n") }
+    for l in u.links {
+        let p = cpath(l.path)
+        let now = cp_look(HERE, p, NO_FOLLOW)
+        let good = now.code == 0 && now.id == l.id && now.i.size == l.to.len()
+        if u.quiet == 0 && good { let b = own(b"  "); zip_pad(mut b, zip_shown(l.path), 22, false); b.push_str(" -> "); b.push_bytes(zip_shown(l.to)); b.push_byte('\n'); c.put(b) }
+        if !good {
+            let m = own(b"warning:  deferred symlink (")
+            m.push_bytes(zip_shown(l.path))
+            m.push_str(") failed:\n          invalid placeholder file\n")
+            u.say(mut c, m)
+            continue
+        }
+        let _ = files_unlink(HERE, p, 0)
+        let code: i32 = try { let _ = Sys.sys_symlink(cpath(l.to), p)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { let m = own(b"symlink error: "); m.push_str(reason(code)); m.push_byte('\n'); u.say(mut c, m); u.worse(2) }
+    }
+}
+
+/// Where an entry goes: its name without all that could lead elsewhere. `None` after a complaint if nothing is left.
+priv fn Unzip.path(mut u: Unzip, mut c: Ctx, x: ZipItem) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let n = x.name.clone()
+    let m = std.bytes.Bytes.new()
+    if n.len() > 0 && n.byte(0) == '/' { m.push_str("warning:  stripped absolute path spec from "); m.push_bytes(zip_shown(n)); m.push_byte('\n'); u.worse(1) }
+    let b = u.to.clone()
+    if b.len() > 0 && b.byte(b.len() - 1) != '/' { b.push_byte('/') }
+    let base = b.len()
+    let at: u64 = 0
+    let up = false
+    let folder = n.len() > 0 && n.byte(n.len() - 1) == '/'
+    while at < n.len() {
+        let end = std.bytes.find_byte(n, at, n.len(), '/')
+        let part = std.bytes.Bytes.new()
+        for v in n.view_range(at, end) { if u.raw || v >= 32 && v != 127 { part.push_byte(v) } }
+        at = end + 1
+        if part.len() == 0 || std.bytes.eq(part, b".") { continue }
+        if std.bytes.eq(part, b"..") && !u.up { up = true; continue }
+        // VMS counts its versions with a semicolon.
+        if end == n.len() && !u.versions && std.bytes.rfind_byte(part, ';') is .Some(k) && k > 0 && k + 1 < part.len() && lines_digits(part, k + 1) == part.len() { part.truncate(k) }
+        if u.flat { b.truncate(base) } else if b.len() > base { b.push_byte('/') }
+        b.push_bytes(part)
+    }
+    if up { let w = own(b"warning:  skipped \"../\" path component(s) in "); w.push_bytes(zip_shown(n)); w.push_byte('\n'); c.put(w); u.worse(1) }
+    if b.len() == base {
+        if folder { if m.len() > 0 { u.say(mut c, m) }; return .None }
+        m.push_str("mapname:  conversion of ")
+        m.push_bytes(zip_shown(n))
+        m.push_str(" failed\n")
+        u.worse(2)
+        u.say(mut c, m)
+        return .None
+    }
+    if m.len() > 0 { u.say(mut c, m) }
+    if folder { b.push_byte('/') }
+    .Some(b)
+}
+
+/// Makes the folders above a file. False after a complaint.
+priv fn Unzip.above(mut u: Unzip, mut c: Ctx, path: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let at: u64 = if u.to.len() > 0 { u.to.len() + 1 } else { 1 }
+    loop {
+        let end = if at < path.len() { std.bytes.find_byte(path, at, path.len(), '/') } else { path.len() }
+        if end >= path.len() { return true }
+        let part = path[..end]
+        if path_info(part) is .Some(i) {
+            if i.mode & 0xf000 != 0x4000 {
+                let m = own(b"checkdir error:  ")
+                m.push_bytes(zip_shown(part))
+                m.push_str(" exists but is not directory\n                 unable to process ")
+                m.push_bytes(zip_shown(path))
+                m.push_str(".\n")
+                u.say(mut c, m)
+                u.worse(2)
+                return false
+            }
+        } else {
+            let code = files_mkdir(part, 0x1ff)
+            if code != 0 {
+                let m = own(b"checkdir error:  cannot create ")
+                m.push_bytes(zip_shown(part))
+                m.push_str("\n                 ")
+                m.push_str(reason(code))
+                m.push_str("\n                 unable to process ")
+                m.push_bytes(zip_shown(path))
+                m.push_str(".\n")
+                u.say(mut c, m)
+                u.worse(2)
+                return false
+            }
+        }
+        at = end + 1
+        continue()
+    }
+}
+
+/// Asks what to do with a file that is there. Yes, no, or another name.
+priv fn Unzip.question(mut u: Unzip, mut c: Ctx, mut path: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    loop {
+        let m = own(b"replace ")
+        m.push_bytes(zip_shown(path))
+        m.push_str("? [y]es, [n]o, [A]ll, [N]one, [r]ename: ")
+        u.say(mut c, m)
+        let line = zip_answer()
+        if line is .None {
+            u.say(mut c, " NULL\n(EOF or read error, treating as \"[N]one\" ...)\n")
+            u.ask = 'n'
+            u.worse(1)
+            return false
+        }
+        let a = line ?? std.bytes.Bytes.new()
+        let b: u8 = if a.len() > 0 { a.byte(0) } else { '\n' }
+        if b == 'y' || b == 'Y' { return true }
+        if b == 'n' { return false }
+        if b == 'N' { u.ask = 'n'; return false }
+        if b == 'A' { u.ask = 'o'; return true }
+        if b == 'r' || b == 'R' {
+            u.say(mut c, "new name: ")
+            let n = zip_answer() ?? std.bytes.Bytes.new()
+            if n.len() == 0 { continue() }
+            path = move n
+            return cp_look(HERE, cpath(path), NO_FOLLOW).code != 0 || u.question(mut c, mut path)
+        }
+        m = own(b"error:  invalid response [")
+        m.push_bytes(if b == '\n' { own(b"{ENTER}") } else { zip_shown(a) })
+        m.push_str("]\n")
+        u.say(mut c, m)
+        continue()
+    }
+}
+
+/// A line from standard input, read byte by byte, so that the rest stays there for others.
+priv fn zip_answer() -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = try { fill_more(mut b, 0, 1)? } catch { std.os.Errno { .. } => 0 }
+        if n == 0 { return if b.len() > 0 { .Some(b) } else { .None } }
+        if b.byte(b.len() - 1) == '\n' { b.truncate(b.len() - 1); return .Some(b) }
+        if b.len() > 4096 { return .Some(b) }
+        continue()
+    }
+}
+
+/// Asks for a password on the terminal without showing it.
+priv fn zip_password(mut c: Ctx, text: [u8]) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    c.flush()
+    let tty = files_open(HERE, "/dev/tty", O_RDWR, 0)
+    if tty < 0 { return .None }
+    defer { let _ = Sys.sys_close(tty) }
+    let had: [u32; 16] = [0; 16]
+    let set = try { let _ = Sys.sys_termios(tty, 0x5401, mut had)?; true } catch { std.os.Errno { .. } => false }
+    let now = had
+    now[3] &= 0xffff_fff7
+    if set { let _ = try Sys.sys_termios(tty, 0x5404, mut now) }
+    let _ = try write_all(tty, text)
+    let b = std.bytes.Bytes.new()
+    let good = true
+    loop {
+        let n: u64 = try { fill_more(mut b, tty, 1)? } catch { std.os.Errno { .. } => 0 }
+        if n == 0 { good = b.len() > 0; break }
+        if b.byte(b.len() - 1) == '\n' { b.truncate(b.len() - 1); break }
+        continue()
+    }
+    if set { let _ = try Sys.sys_termios(tty, 0x5404, mut had) }
+    let _ = try write_all(tty, b"\n")
+    if good { .Some(b) } else { .None }
+}
+
+/// The cipher's numbers for an entry whose 12 bytes come next. 0 with the right password, 5 if none can be asked for, 1 for a wrong one.
+priv fn Unzip.unlock(mut u: Unzip, mut c: Ctx, fd: i32, x: ZipItem, mut key: [u32; 4]) -> i32 needs { Sys, std.os.Libc } {
+    let head = std.bytes.Bytes.new()
+    let _ = try { while head.len() < 12 { if fill_more(mut head, fd, 12 - head.len())? == 0 { break } } } catch { std.os.Errno { .. } => () }
+    if head.len() < 12 { return 1 }
+    let want = (if x.flags & 8 != 0 { x.clock >> 8 } else { x.crc >> 24 }).to_u8()
+    for round in 0..4 {
+        if u.word is .None {
+            let m = own(b"[")
+            m.push_bytes(u.archive)
+            m.push_str("] ")
+            m.push_bytes(zip_shown(x.name))
+            m.push_str(if round == 0 { " password: " } else { " password incorrect--reenter: " })
+            let .Some(w) = zip_password(mut c, m) else { return 5 }
+            u.word = .Some(move w)
+            u.asked = own(b"y")
+        }
+        let w = u.word.clone() ?? std.bytes.Bytes.new()
+        Sys.sys_zip_key(mut key, w)
+        key[3] = 1
+        let d: [u8; 12] = [0; 12]
+        for k in 0..12 { d[k] = head.byte(k) }
+        Sys.sys_zip_hide(mut key, mut d, 12, 1)
+        if d[11] == want { return 0 }
+        // One from the command line counts for all. One that was typed is asked for again.
+        if u.asked.len() == 0 { return 1 }
+        u.word = .None
+    }
+    1
+}
+
+/// Unpacks or tests one entry. False if the archive isn't worth going on with.
+priv fn unzip_entry(mut c: Ctx, mut u: Unzip, z: ZipList, x: ZipItem, number: u64) -> bool needs { Sys, std.os.Libc } {
+    let m = std.bytes.Bytes.new()
+    if x.twice {
+        u.say(mut c, "error: invalid zip file with overlapped components (possible zip bomb)\n")
+        u.worse(12)
+        return false
+    }
+    let at = if x.at > z.size { z.size } else { x.at + z.before }
+    let head = zip_bytes(z.fd, at, 30) ?? std.bytes.Bytes.new()
+    if head.len() < 30 || zip_number(head, 0, 4) != 0x0403_4b50 {
+        m.push_str("file #")
+        m.push_u64(number)
+        m.push_str(if head.len() < 30 { ":  bad zipfile offset (EOF):  " } else { ":  bad zipfile offset (local header sig):  " })
+        m.push_u64(x.at.wrapping_add(z.before))
+        m.push_byte('\n')
+        u.say(mut c, m)
+        u.worse(if head.len() < 30 { 3 } else { 2 })
+        return true
+    }
+    let n = zip_number(head, 26, 2)
+    let data = at + 30 + n + zip_number(head, 28, 2)
+    let local = zip_bytes(z.fd, at + 30, n) ?? std.bytes.Bytes.new()
+    if !std.bytes.eq(local, x.raw) {
+        m.push_bytes(zip_shown(x.name))
+        m.push_str(":  mismatching \"local\" filename (")
+        m.push_bytes(zip_shown(local))
+        m.push_str("),\n         continuing with \"central\" filename version\n")
+        u.say(mut c, m)
+        m.clear()
+        u.worse(1)
+    }
+    if data > z.start || x.packed > z.start - data {
+        m.push_str("file #")
+        m.push_u64(number)
+        m.push_str(" (")
+        m.push_bytes(zip_shown(x.name))
+        m.push_str("):  its data goes on past the end of the archive\n")
+        u.say(mut c, m)
+        u.worse(3)
+        return true
+    }
+    let folder = x.name.len() > 0 && x.name.byte(x.name.len() - 1) == '/'
+    let size = x.size
+    if x.method == 0 && size != zip_hidden(x) {
+        m.push_bytes(zip_shown(x.name))
+        m.push_str(":  ucsize ")
+        m.push_u64(size)
+        m.push_str(" <> csize ")
+        m.push_u64(zip_hidden(x))
+        m.push_str(" for STORED entry\n         continuing with \"compressed\" size value\n")
+        u.say(mut c, m)
+        m.clear()
+        size = zip_hidden(x)
+        u.worse(1)
+    }
+    if x.method != 0 && x.method != 8 {
+        if x.method == 14 || x.method == 12 || x.method == 9 || x.method == 1 { m.push_byte('`'); m.push_str(if x.method == 14 { "LZMA" } else if x.method == 12 { "BZip2" } else if x.method == 9 { "Deflate64" } else { "Shrunk" }); m.push_str("' method not supported\n") } else { m.push_str("unsupported compression method "); m.push_u64(x.method); m.push_byte('\n') }
+        let b = own(b"  ")
+        b.push_bytes(m)
+        unzip_skip(mut c, u, x.name, b)
+        u.skipped += 1
+        u.worse(81)
+        return true
+    }
+    let mode = (x.outer >> 16).to_u32()
+    let host = x.made >> 8
+    let unix = host == 3 || host == 19 || host == 16 || host == 2 || host == 5
+    let link = u.act == 'x' && unix && mode & 0xf000 == 0xa000 && size > 0
+    let path = x.name.clone()
+    if u.act == 'x' {
+        let .Some(p) = u.path(mut c, x) else { return true }
+        path = move p
+        if folder {
+            if u.flat || u.fresh && path_info(path) is .None { return true }
+            if !u.above(mut c, path.view_range(0, path.len() - 1)) { return true }
+            let dir = own(path.view_range(0, path.len() - 1))
+            if path_info(dir) is .Some(i) {
+                if i.mode & 0xf000 != 0x4000 { m.push_str("checkdir error:  "); m.push_bytes(zip_shown(dir)); m.push_str(" exists but is not directory\n"); u.say(mut c, m); u.worse(2) }
+                return true
+            }
+            let code = files_mkdir(dir, 0x1ff)
+            if code != 0 { m.push_str("checkdir error:  cannot create "); m.push_bytes(zip_shown(dir)); m.push_str("\n                 "); m.push_str(reason(code)); m.push_byte('\n'); u.say(mut c, m); u.worse(2); return true }
+            if u.quiet == 0 { u.line(mut c, "creating", path, b"\n") }
+            let bits = if u.keep { mode & 0xfff } else { mode & 0x1ff }
+            if !unix { bits = 0 }
+            u.folders.push((dir, bits, .Some(zip_moment(x, u.zone))))
+            u.done += 1
+            return true
+        }
+        let had = cp_look(HERE, cpath(path), NO_FOLLOW)
+        if had.code == 0 {
+            if (u.fresh || u.update) && zip_moment(x, u.zone) <= had.times[0] { return true }
+            if had.mode & 0xf000 == 0x4000 { m.push_str("error:  cannot delete old "); m.push_bytes(zip_shown(path)); m.push_str("\n        Is a directory\n"); u.say(mut c, m); u.worse(50); return true }
+            if u.ask == 'n' || u.ask != 'o' && !u.backup && !u.question(mut c, mut path) {
+                if had.mode & 0xf000 == 0xa000 { m.push_bytes(zip_shown(path)); m.push_str(" exists and is a symbolic link.\n"); c.put(m) }
+                return true
+            }
+        } else if u.fresh { return true }
+    }
+    if x.flags & 1 == 1 && x.packed < 12 { m.push_str("  invalid encrypted data\n"); unzip_skip(mut c, u, x.name, m); u.worse(2); return true }
+    if seek(z.fd, data.to_i64(), 0) is .None { u.worse(3); return true }
+    let key: [u32; 4] = [0; 4]
+    if x.flags & 1 == 1 {
+        let got = u.unlock(mut c, z.fd, x, mut key)
+        if got != 0 {
+            unzip_skip(mut c, u, x.name, if got == 5 { "  unable to get password\n" } else { "  incorrect password\n" })
+            u.locked += 1
+            u.worse(if got == 5 { 5 } else { 1 })
+            return true
+        }
+    }
+    // Where it goes: nowhere, to standard output, or to a new file.
+    let to: i32 = -1
+    let text = (u.text > 1 || u.text == 1 && x.inner & 1 == 1) && !link
+    if u.act == 'x' {
+        if !u.above(mut c, path) { return true }
+        if u.backup && cp_look(HERE, cpath(path), NO_FOLLOW).code == 0 && !unzip_backup(mut c, mut u, path) { return true }
+        // The old one goes first, so that no other name of it, and nothing behind a link, is written to.
+        let _ = files_unlink(HERE, cpath(path), 0)
+        to = files_open(HERE, path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, if link { 0x180 } else { 0x1b6 })
+        if to < 0 {
+            m.push_str("error:  cannot create ")
+            m.push_bytes(zip_shown(path))
+            m.push_str("\n        ")
+            m.push_str(reason(-to))
+            m.push_byte('\n')
+            u.say(mut c, m)
+            u.worse(50)
+            return true
+        }
+    } else if u.act == 'p' || u.act == 'c' { to = 1 }
+    let shown = u.act == 'x' && u.quiet == 0 || u.act == 't' && u.quiet == 0 || u.act == 'c' && u.quiet == 0
+    if shown {
+        let kind: str = if u.text == 1 && u.act != 't' { if text { "[text]  " } else { "[binary]" } } else { "" }
+        let after = own(b"  ")
+        after.push_str(kind)
+        if link { after.clear() }
+        if u.act == 'c' { after.push_byte('\n') }
+        u.line(mut c, if u.act == 't' { "testing" } else if link { "linking" } else if x.method == 0 { "extracting" } else { "inflating" }, path, after)
+    }
+    c.flush()
+    let told: [u64; 7] = [0; 7]
+    let got = Sys.sys_zip_unpack(z.fd, zip_hidden(x), to, if x.method == 8 { 1 } else { 0 }, size, if text { 1 } else { 0 }, mut key, mut told)
+    let wrong = false
+    if got < 0 {
+        m.push_str(if shown { "\n" } else { "" })
+        m.push_bytes(zip_shown(if to == 1 { own(b"standard output") } else { path.clone() }))
+        m.push_str(":  ")
+        m.push_str(if got == -28 { "write error (disk full?)" } else { "read or write error: " })
+        if got != -28 { m.push_str(reason((0 - got).to_i32())) }
+        m.push_byte('\n')
+        wrong = true
+        u.worse(50)
+    } else if got > 0 {
+        m.push_str(if shown { "\n" } else { "" })
+        if !shown { m.push_bytes(zip_shown(x.name)); m.push_str(":") }
+        m.push_str(if got == 3 { "  error:  more data than the archive said\n" } else { "  error:  invalid compressed data to inflate\n" })
+        wrong = true
+        u.worse(2)
+    } else if told[0] != x.crc {
+        if !shown { m.push_bytes(zip_shown(x.name)); m.push_byte(' ') }
+        m.push_str(" bad CRC ")
+        for j in 0..8 { m.push_byte(HEX_LOW.byte(told[0] >> (28 - j * 4) & 15)) }
+        m.push_str("  (should be ")
+        for j in 0..8 { m.push_byte(HEX_LOW.byte(x.crc >> (28 - j * 4) & 15)) }
+        m.push_str(")\n")
+        wrong = true
+        u.worse(2)
+    } else if told[1] != size {
+        m.push_str("  error:  fewer data than the archive said\n")
+        wrong = true
+        u.worse(2)
+    }
+    if wrong { u.say(mut c, m) } else if shown {
+        if link { let b = own(b"  -> "); b.push_bytes(zip_shown(unzip_target(path, size))); b.push_str(" \n"); c.put(b) } else { c.put(if u.act == 't' { " OK\n" } else { "\n" }) }
+    }
+    u.done += 1
+    if u.act != 'x' { return got != -28 }
+    if link && !wrong {
+        let t = unzip_target(path, size)
+        u.links.push(UnzipLink { path: path.clone(), to: move t, id: cp_look_fd(to).id })
+    } else {
+        if unix || host == 0 {
+            let bits = if unix { if u.keep { mode & 0xfff } else { mode & 0x1ff } } else if x.outer & 1 == 1 { 0x124 } else { 0 }
+            if u.owners && unix { unzip_owner(to, x) }
+            if unix || bits != 0 { let _ = try Sys.sys_fchmod(to, bits) }
+        }
+        if u.undated < 2 { let t = zip_moment(x, u.zone); let _ = try Sys.sys_times_set_fd(to, [t, 0, t, 0]) }
+    }
+    // Some disks only say here that they had no room.
+    if ask(3, to.to_u64(), 0, 0, 0, 0) < 0 { u.worse(50) }
+    // A full disk stays full.
+    got != -28
+}
+
+priv fn unzip_skip(mut c: Ctx, u: Unzip, name: [u8], why: [u8]) needs { Sys, std.os.Libc } {
+    let b = own(b"   skipping: ")
+    zip_pad(mut b, zip_shown(name), 22, false)
+    b.push_bytes(why)
+    u.say(mut c, b)
+}
+
+/// What the placeholder of a link holds.
+priv fn unzip_target(path: [u8], size: u64) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let fd = files_open(HERE, path, O_RDONLY | O_NOFOLLOW, 0)
+    if fd < 0 { return std.bytes.Bytes.new() }
+    defer { let _ = Sys.sys_close(fd) }
+    zip_bytes(fd, 0, if size > 65536 { 65536 } else { size }) ?? std.bytes.Bytes.new()
+}
+
+priv fn unzip_owner(fd: i32, x: ZipItem) needs { Sys, std.os.Libc } {
+    if zip_field(x.extra, 0x7875) is .Some(f) && f.1 >= 3 {
+        let a = zip_number(x.extra, f.0 + 1, 1)
+        if a > 8 || f.1 < 3 + a { return }
+        let b = zip_number(x.extra, f.0 + 2 + a, 1)
+        if b > 8 || f.1 < 3 + a + b { return }
+        let _ = files_chown(fd, HERE, b"\0", zip_number(x.extra, f.0 + 2, a), zip_number(x.extra, f.0 + 3 + a, b), 0)
+    }
+}
+
+/// The old file gets another name: `NAME~`, or with a number if that is taken and not everything is to be overwritten.
+priv fn unzip_backup(mut c: Ctx, mut u: Unzip, path: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let to = own(path)
+    to.push_byte('~')
+    let base = to.len()
+    let n: u64 = 0
+    while u.ask != 'o' && cp_look(HERE, cpath(to), NO_FOLLOW).code == 0 && n < 99999 { n += 1; to.truncate(base); to.push_u64(n) }
+    let code: i32 = try { Sys.sys_rename(cpath(path), cpath(to))? } catch { std.os.Errno { code } => code }
+    if code == 0 { return true }
+    let m = own(b"error:  cannot rename old ")
+    m.push_bytes(zip_shown(path))
+    m.push_str("\n        ")
+    m.push_str(reason(code))
+    m.push_byte('\n')
+    u.say(mut c, m)
+    u.worse(50)
+    false
+}
+
+// funzip
+
+priv const FUNZIP_HELP: str = "Usage: ... | funzip [-PASSWORD] | ...\n       funzip [-PASSWORD] FILE\nUnpack the first file of a zip archive, or a gzip file, to standard output.\n"
+
+priv fn funzip_end(mut c: Ctx, text: str, status: u8) -> bool needs { Sys, std.os.Libc } {
+    let m = own(if status == 0 { b"funzip warning: " } else { b"funzip error:   " })
+    if status != 0 { m.truncate(14) }
+    m.push_str(text)
+    m.push_byte('\n')
+    zip_say(mut c, m)
+    c.status = status
+    true
+}
+
+pub fn funzip(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let u = Unzip { zone: zone_load(.None) }
+    let at: u64 = 1
+    if c.words.len() > 1 && (std.bytes.eq(c.words[1], b"--help") || std.bytes.eq(c.words[1], b"--version")) { c.put(if c.words[1].len() == 6 { FUNZIP_HELP } else { "funzip (bcore)\n" }); return true }
+    if c.words.len() > at && c.words[at].len() > 1 && c.words[at].byte(0) == '-' { let w = c.words[at].clone(); w.consume(1); u.word = .Some(move w); at += 1 }
+    let fd: i32 = 0
+    if c.words.len() > at {
+        u.archive = c.words[at].clone()
+        fd = -1
+        for end in ["", ".zip", ".gz"] { let n = u.archive.clone(); n.push_str(end); if fd < 0 { fd = files_open(HERE, n, O_RDONLY, 0) } }
+        if fd < 0 { return funzip_end(mut c, "cannot find input file", 2) }
+    } else if Sys.sys_isatty(0) == 1 { zip_say(mut c, FUNZIP_HELP); c.status = 3; return true }
+    let d = std.bytes.Bytes.new()
+    if !funzip_need(mut d, fd, 10) { return funzip_end(mut c, "input not a zip or gzip file", 3) }
+    let gzip = d.byte(0) == 0x1f && d.byte(1) == 0x8b
+    let x = ZipItem { name: std.bytes.Bytes.new(), raw: std.bytes.Bytes.new() }
+    if gzip {
+        if d.byte(2) != 8 { return funzip_end(mut c, "unknown compression method", 3) }
+        let f = d.byte(3)
+        if f & 0xe0 != 0 { return funzip_end(mut c, "input has an unknown part", 3) }
+        let good = true
+        if f & 4 != 0 { let from = d.len(); good = funzip_need(mut d, fd, from + 2); let n = zip_number(d, from, 2); good = good && funzip_need(mut d, fd, from + 2 + n) }
+        for bit in [8u8, 16] { if f & bit != 0 { while good { good = funzip_need(mut d, fd, d.len() + 1); if good && d.byte(d.len() - 1) == 0 { break } } } }
+        if f & 2 != 0 { good = good && funzip_need(mut d, fd, d.len() + 2) }
+        if !good { return funzip_end(mut c, "unexpected end of file", 3) }
+        x.method = 8
+        x.packed = std.u64.MAX
+    } else {
+        if zip_number(d, 0, 4) != 0x0403_4b50 || !funzip_need(mut d, fd, 30) { return funzip_end(mut c, "input not a zip or gzip file", 3) }
+        x.flags = zip_number(d, 6, 2)
+        x.method = zip_number(d, 8, 2)
+        x.clock = zip_number(d, 10, 2)
+        x.crc = zip_number(d, 14, 4)
+        x.packed = zip_number(d, 18, 4)
+        x.size = zip_number(d, 22, 4)
+        let n = zip_number(d, 26, 2)
+        let e = zip_number(d, 28, 2)
+        if !funzip_need(mut d, fd, 30 + n + e) { return funzip_end(mut c, "unexpected end of file", 3) }
+        x.name = own(d.view_range(30, 30 + n))
+        x.extra = own(d.view_range(30 + n, 30 + n + e))
+        if x.packed == 0xffff_ffff || x.size == 0xffff_ffff { if zip_field(x.extra, 1) is .Some(f) && f.1 >= 16 { x.size = zip_number(x.extra, f.0, 8); x.packed = zip_number(x.extra, f.0 + 8, 8) } }
+        if x.method != 0 && x.method != 8 { return funzip_end(mut c, "first entry not deflated or stored--cannot unpack", 3) }
+        if x.flags & 8 != 0 && x.packed == 0 {
+            // The sizes come behind the data.
+            if x.method == 0 { return funzip_end(mut c, "first entry has no size in front--cannot unpack it from a stream", 3) }
+            x.packed = std.u64.MAX
+        }
+    }
+    let key: [u32; 4] = [0; 4]
+    if x.flags & 1 == 1 {
+        let got = u.unlock(mut c, fd, x, mut key)
+        if got == 5 { return funzip_end(mut c, "no tty to prompt for password", 1) }
+        if got != 0 { return funzip_end(mut c, "incorrect password", 1) }
+        if x.packed != std.u64.MAX { x.packed = if x.packed > 12 { x.packed - 12 } else { 0 } }
+    }
+    let told: [u64; 7] = [0; 7]
+    let got = Sys.sys_zip_unpack(fd, x.packed, 1, if x.method == 8 { 1 } else { 0 }, if gzip || x.flags & 8 != 0 { std.u64.MAX } else { x.size }, 0, mut key, mut told)
+    if got < 0 { c.complain("error on output or input", (0 - got).to_i32()); c.status = 1; return true }
+    if got > 0 { return funzip_end(mut c, "invalid compressed data--format violated", 4) }
+    let after = std.bytes.Bytes.new()
+    for k in 4..7 { for j in 0..8 { if after.len() < told[3] && after.len() < 24 { after.push_byte((told[k] >> (j * 8) & 255).to_u8()) } } }
+    let crc = x.crc
+    let size = x.size
+    if gzip || x.flags & 8 != 0 {
+        if key[3] != 0 { Sys.sys_zip_hide(mut key, mut after.slice_mut(0, after.len()), 0, 0) }
+        let _ = funzip_need(mut after, fd, if gzip { 8 } else { 16 })
+        let from: u64 = if !gzip && zip_number(after, 0, 4) == 0x0807_4b50 { 4 } else { 0 }
+        if after.len() < from + 8 { return funzip_end(mut c, "unexpected end of file", 3) }
+        crc = zip_number(after, from, 4)
+        size = if gzip { zip_number(after, 4, 4) } else { zip_number(after, from + 8, 4) }
+        after.consume(if gzip { 8 } else { from + 12 })
+    }
+    if told[0] != crc && key[3] == 0 || told[0] != crc && x.flags & 8 == 0 { return funzip_end(mut c, "invalid compressed data--crc error", 4) }
+    if told[1] & 0xffff_ffff != size & 0xffff_ffff && key[3] == 0 { return funzip_end(mut c, "invalid compressed data--length error", 4) }
+    if !gzip {
+        let _ = funzip_need(mut after, fd, 4)
+        if zip_number(after, 0, 4) == 0x0403_4b50 { return funzip_end(mut c, "zipfile has more than one entry--rest ignored", 0) }
+    }
+    true
+}
+
+/// Reads on until there are `n` bytes.
+priv fn funzip_need(mut d: std.bytes.Bytes, fd: i32, n: u64) -> bool needs { Sys, std.os.Libc } {
+    try { while d.len() < n { if fill_more(mut d, fd, n - d.len())? == 0 { return false } }; true } catch { std.os.Errno { .. } => false }
+}

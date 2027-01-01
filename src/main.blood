@@ -10,7 +10,7 @@ priv fn truth(mut c: Ctx, status: u8) -> bool needs { Sys, std.os.Libc } {
 }
 
 /// Every name this program answers to, with a space around each.
-priv const MAIN_NAMES: str = " [ arch b2sum base32 base64 basename basenc cat chcon chgrp chmod chown chroot cksum cmp column comm cp csplit cut date dd df dir dircolors dirname dnsdomainname domainname du echo env expand expr factor false file fmt fold getopt groups head hostid hostname id install join less link ln logname ls lscpu md5sum mkdir mkfifo mknod mktemp more mv nice nisdomainname nl nohup nproc nsenter numfmt od paste pathchk pinky pr printenv printf prlimit ptx pwd readlink realpath rev rm rmdir runcon seq setpriv sha1sum sha224sum sha256sum sha384sum sha512sum shasum shred shuf sleep sort split stat stdbuf stty sum sync tac tail tee test timeout touch tr tree true truncate tsort tty uname unexpand uniq unlink unshare users vdir wc which who whoami xargs xxd yes ypdomainname "
+priv const MAIN_NAMES: str = " [ arch b2sum base32 base64 basename basenc cat chcon chgrp chmod chown chroot cksum cmp column comm cp csplit cut date dd df dir dircolors dirname dnsdomainname domainname du echo env expand expr factor false file fmt fold funzip getopt groups head hostid hostname id install join less link ln logname ls lscpu md5sum mkdir mkfifo mknod mktemp more mv nice nisdomainname nl nohup nproc nsenter numfmt od paste pathchk pinky pr printenv printf prlimit ptx pwd readlink realpath rev rm rmdir runcon seq setpriv sha1sum sha224sum sha256sum sha384sum sha512sum shasum shred shuf sleep sort split stat stdbuf stty sum sync tac tail tee test timeout touch tr tree true truncate tsort tty uname unexpand uniq unlink unshare unzip users vdir wc which who whoami xargs xxd yes ypdomainname zipinfo "
 
 pub fn main() -> u8 {
     provide { std.sys.Host, Sys, std.os.Libc } {
@@ -134,6 +134,9 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "fold" => fold(mut c)
         "getopt" => getopt(mut c)
         "unshare" => unshare(mut c)
+        "unzip" => unzip(mut c)
+        "zipinfo" => unzip(mut c)
+        "funzip" => funzip(mut c)
         "nsenter" => nsenter(mut c)
         "setpriv" => setpriv(mut c)
         "prlimit" => prlimit(mut c)
