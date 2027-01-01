@@ -159,6 +159,8 @@ def fuzz(a):
         if t in ("chown", "chgrp"): res = [(tuple(re.sub(rb"(failed to change (?:ownership|group) of [^\n]*) from [0-9a-z:]+ to ", rb"\1 to ", x) if isinstance(x, bytes) else x for x in o), left) for o, left in res]
         # Through a tree with every link followed, and the links themselves changed, it names the group of what is behind them.
         if t in ("chown", "chgrp") and any(re.match(r"-[A-Za-z]*L", x) for x in args) and any(x == "--no-dereference" or re.match(r"-[A-Za-z]*h", x) for x in args): res = [((o[0], o[2]) if len(o) > 2 else o, left) for o, left in res]
+        # A target that the new file can't take the place of is gone with GNU's, and stays here.
+        if t in ("cp", "mv", "install") and res[0][0] == res[1][0] and res[0][0][0] == 1: [res[1][1].pop(k) for k in list(res[1][1]) if k not in res[0][1] and "new" not in res[1][1][k]]
         # Copying a folder into itself follows the order the disk lists names in, different for every folder.
         # An empty target counts as the folder at hand for some of cp's and mv's options, and here never.
         # And where a backup makes GNU lose sight of its source, or leaves the old file under the backup's name, here nothing changes.

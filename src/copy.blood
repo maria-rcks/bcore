@@ -956,16 +956,22 @@ priv fn cp_folder(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, b: CpLook, the
             c.complain(named_two("cannot copy a directory, ", j.from, ", into itself, ", j.to), 0)
             return false
         }
-        // With links followed, one folder can be met in many places.
-        if !s.top && h.follow == 'P' || j.made.contains(a.id) {
-            if j.trees.get_view(a.id) is .Some(first) {
-                let first_path = first.to_owned()
+        if j.trees.get_view(a.id) is .Some(first) {
+            let first_path = first.to_owned()
+            let now = cp_look(s.to_dir, s.to, 0)
+            if !j.made.contains(a.id) && now.code == 0 && now.id == cp_look(HERE, cpath(first_path), 0).id {
+                c.warn(ending(named("warning: source directory ", j.from), " specified more than once"))
+                return true
+            }
+            // With links followed, one folder can be met in many places.
+            if h.follow == 'P' || h.follow == 'H' && !s.top || j.made.contains(a.id) {
                 c.complain(named_two("will not create hard link ", to, " to directory ", first_path), 0)
                 return false
             }
         }
     }
-    j.trees.insert(a.id, own(to))
+    // Of the folders that are copied, only the operands must not come twice.
+    if s.top { j.trees.insert(a.id, own(to)) }
     let want: Option<u32> = .None
     let id = b.id
     if !there {

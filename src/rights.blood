@@ -39,10 +39,10 @@ priv fn mode_parse(text: [u8]) -> Option<Vec<ModeStep>> {
             if i < text.len() && text[i] >= '0' && text[i] <= '7' {
                 // A number already says who.
                 if who != 0 { return .None }
-                let from = i
                 s.bits = mode_octal(text, mut i)?
                 s.octal = true
-                s.digits = i - from
+                // Behind an operator a number speaks of all bits, however short it is.
+                s.digits = 5
                 if i < text.len() && text[i] != ',' { return .None }
             } else if i < text.len() && (text[i] == 'u' || text[i] == 'g' || text[i] == 'o') {
                 s.from = text[i]

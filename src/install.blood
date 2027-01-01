@@ -91,7 +91,8 @@ pub fn install(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         mention = 0
         i.folder_mode = mode_make(steps, 0, true, 0, mut mention)
         // A number of five digits or more speaks of the special bits as well.
-        i.spoken = if steps[0].octal && steps[0].digits >= 5 { 0xfff } else { mention }
+        i.spoken = mention
+        for s in steps { if s.op == '=' { if s.octal && s.digits >= 5 { i.spoken = 0xfff } else if s.octal || s.who == 0 || s.who & ALL == ALL { i.spoken |= 0x200 } } }
     }
     if i.strip && program is false && i.program.len() == 0 { i.program = own(b"strip") }
     if program && !i.strip { c.warn("WARNING: ignoring --strip-program option as -s option was not specified") }
