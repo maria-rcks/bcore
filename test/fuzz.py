@@ -443,6 +443,8 @@ def work(a):
                 if t == "unshare" and "deny" in args and b"setgroups: Operation" in g[2] or t == "nsenter" and b"setgroups failed" in (o[2] or b"") or t == "setpriv" and "777" in args and "--reset-env" in args: continue
                 # What it told of before a step failed wasn't so yet. And --keep-caps only works there if more than the users' namespace is entered.
                 if t == "prlimit" and g[0] == o[0] == 1 and g[2] == o[2]: continue
+                # With another user, too, --keep-caps keeps them here. There they are gone without a word.
+                if t in ("unshare", "nsenter") and "--keep-caps" in args and "-S" in args and isinstance(g[1], bytes): g, o = ((x[0], re.sub(rb"Cap(Inh|Prm|Eff|Amb).*", b"", x[1]), *x[2:]) for x in (g, o))
                 if t == "nsenter" and "--keep-caps" in args and isinstance(g[1], bytes): g, o = ((x[0], re.sub(rb"Cap(Inh|Amb).*", b"", x[1]), *x[2:]) for x in (g, o))
                 if t == "prlimit" and isinstance(g[1], bytes): g, o = ((x[0], re.sub(rb"pid \d+:", b"", x[1]), *x[2:]) for x in (g, o))
                 # It takes no more columns than there are, and an error of the output has a reason here.
