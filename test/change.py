@@ -29,7 +29,7 @@ def setup(d, r):
         # Another disk, so that `mv` has to copy; and what a copy can lose: attributes, access lists and owners.
         far = far_of(d); os.makedirs(far + "/sub/k"); os.symlink(far, d + "/far"); os.link(d + "/dir/a", d + "/dir/sub/a2"); open(far + "/a", "w").write("far a\n"); open(far + "/sub/k/z", "w").write("far z\n"); os.link(far + "/a", far + "/sub/b"); os.chmod(far + "/sub/k", 0o2750)
         acl = lambda *e: struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *x) for x in e); me = os.getuid(); mine = acl((1, 6, 0xffffffff), (2, 5, me), (4, 4, 0xffffffff), (16, 7, 0xffffffff), (32, 0, 0xffffffff))
-        for n in ("x", "dir", "dir/in", "suid"): os.setxattr(f"{d}/{n}", "user.note", n.encode())
+        for n in ("x", "dir", "dir/in", "suid", "ro"): os.chmod(f"{d}/{n}", (m := os.stat(f"{d}/{n}").st_mode) | 0o200); os.setxattr(f"{d}/{n}", "user.note", n.encode()); os.chmod(f"{d}/{n}", m)
         for n in ("b", "dir/a", "empty"): os.setxattr(f"{d}/{n}", "system.posix_acl_access", mine)
         os.setxattr(d + "/full", "system.posix_acl_default", mine)
         if me == 0:

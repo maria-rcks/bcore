@@ -928,6 +928,9 @@ priv fn cp_file(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, b: CpLook, there
     }
     // Until it has its owner, nobody else may look into the copy.
     let mode = if h.install { 0x180 } else if h.mode_new { 0x1b6 } else { now.mode & ALL & ~(if h.owner { 0x3f } else { 0 }) }
+    // Attributes can only be set by who may write. The owner may until they are there, and then the mode is set as it is to be.
+    let lent = h.xattr && mode & 0x80 == 0
+    if lent { mode |= 0x80 }
     let open: i32 = 0
     let fresh = !there
     if there {
@@ -970,7 +973,7 @@ priv fn cp_file(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, b: CpLook, there
         // A part of it may be in there, so it stays shut.
         if failed.step == .Clone && h.clone == .Always && fresh { let _ = files_unlink(s.to_dir, s.to, 0) }
     } else {
-        good = cp_attributes(mut c, mut j, now, src, s, open, to, if fresh && h.mode_new { .Some(0x1b6 & ~j.mask) } else if fresh && h.owner { .Some(now.mode & ALL & ~j.mask) } else { .None })
+        good = cp_attributes(mut c, mut j, now, src, s, open, to, if fresh && h.mode_new { .Some(0x1b6 & ~j.mask) } else if fresh && (h.owner || lent) { .Some(now.mode & ALL & ~j.mask) } else { .None })
     }
     let closed = cp_close(open)
     if closed != 0 { c.complain(named("failed to close ", to), closed); good = false }
