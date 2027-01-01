@@ -27,7 +27,7 @@ priv struct CpuModel { facts: Vec<std.bytes.Bytes>, bogo: std.bytes.Bytes }
 priv const MODEL_KEYS: [str; 7] = ["vendor_id", "model name", "cpu family", "model", "stepping", "flags", "address sizes"]
 
 priv struct Lscpu {
-    root: std.bytes.Bytes = std.bytes.Bytes.new()
+    root: std.bytes.Bytes = std.bytes.Bytes.new(), rooted: bool = false
     cpus: Vec<Cpu> = [], models: Vec<CpuModel> = [], nodes: Vec<(u64, Vec<u64>)> = [], caches: Vec<CpuCache> = []
     json: bool = false, hex: bool = false, physical: bool = false, bytes: bool = false, room: u64 = 0
 }
@@ -373,7 +373,7 @@ pub fn lscpu(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             'B' => { l.bytes = true }
             'J' => { l.json = true }
             'r' => { raw = true }
-            's' => { l.root = move v }
+            's' => { l.root = move v; l.rooted = true }
             'x' => { l.hex = true }
             'y' => { l.physical = true }
             '1' => {
@@ -619,7 +619,7 @@ priv fn lscpu_overview(mut c: Ctx, l: Lscpu, groups: bool) needs { Sys, std.os.L
     }
     let heads: u64 = all.len()
     if cpu_has(flags, b" svm ") { line_add(mut all, 1, "Virtualization", "AMD-V") } else if cpu_has(flags, b" vmx ") { line_add(mut all, 1, "Virtualization", "VT-x") }
-    if l.root.len() == 0 && cpu_has(flags, b" hypervisor ") {
+    if !l.rooted && cpu_has(flags, b" hypervisor ") {
         // The processor itself answers with a name of 12 letters.
         let w: [u32; 4] = [0; 4]
         Sys.sys_cpu_leaf(0x4000_0000, mut w)

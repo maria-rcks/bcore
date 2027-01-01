@@ -124,6 +124,13 @@ def _(w):
         write(d + "/out", b"1\n2\n"); p = subprocess.run(["bash", "-c", "ulimit -n 5; sort -m -o out out out"], cwd=d, env={**ENV, "PATH": WHO[w] + ":/usr/bin:/bin"}, capture_output=True); got.append(open(d + "/out", "rb").read() in (b"1\n2\n", b"1\n1\n2\n2\n") and (p.returncode == 0) == (len(open(d + "/out").read()) == 8))
     return got
 
+@example("column counts hidden columns from the end, and whereis knows endings")
+def _(w):
+    return scenes(w, r"""
+        for a in "-H -1" "-H -2" "-H 1,-1" "-H -1,-2" "-H -2,-1" "-H -9" "-H -1 -O 3,1" "-H -1 -N A,B,C,D" "-R -2"; do printf 'a b c d\nee ff gg hh\n1 2\n' | column -t $a; done
+        mkdir b m s; touch b/ls b/ls.1 b/ls.exe m/ls m/ls.1 m/ls.1.gz m/ls.1p.gz m/ls.1.lzma m/ls.so.1 m/ls.n s/ls.c s/s.ls s/ls,v s/ls.tar.gz s/ls.java; ln -s b l; for n in ls ls.1 ls.1.gz ls.c ls.tar ls.so; do for k in "-b -B l" "-m -M m/../m" "-s -S ./s"; do whereis $k -f $n | sed 's#/[^ ]*/w*##g' | tr ' ' '\n' | sort; done; done
+    """)
+
 @example("names with control codes, as the original cleans them")
 def _(w):
     got = []

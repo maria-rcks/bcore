@@ -101,7 +101,7 @@ priv fn column_plain(mut c: Ctx, p: Column, lines: Vec<std.bytes.Bytes>) needs {
 }
 
 /// The columns that a list names, each as a place. `None` after a complaint.
-priv fn column_which(mut c: Ctx, p: Column, list: [u8], plain: bool) -> Option<Vec<u64>> needs { Sys, std.os.Libc } {
+priv fn column_which(mut c: Ctx, p: Column, list: [u8], plain: bool, hides: bool) -> Option<Vec<u64>> needs { Sys, std.os.Libc } {
     let all: Vec<u64> = []
     let at: u64 = 0
     let count = p.cols.len()
@@ -112,7 +112,18 @@ priv fn column_which(mut c: Ctx, p: Column, list: [u8], plain: bool) -> Option<V
         // The order takes only names and numbers.
         if plain && !std.bytes.eq(w, b"-1") && lines_digits(w, 0) < w.len() && (w.len() == 0 || w[0] == '-' || lines_digits(w, 0) > 0) || plain && std.bytes.eq(w, b"0") { c.complain(named("undefined column name ", w), 0); return .None }
         if std.bytes.eq(w, b"0") { for k in 0..count { all.push(k) }; continue }
-        if std.bytes.eq(w, b"-1") { let k = p.order.len(); while k > 0 { k -= 1; if !p.cols[p.order[k]].hidden { all.push(p.order[k]); break } }; continue }
+        if w.len() > 1 && w[0] == '-' && lines_digits(w[1..], 0) == w.len() - 1 {
+            // From the end, and only those count that are still seen, without the ones that this list hides.
+            let left = count_of(w[1..]) ?? std.u64.MAX
+            let k = p.order.len()
+            while k > 0 && left > 0 {
+                k -= 1
+                let seen = !p.cols[p.order[k]].hidden
+                if hides { for x in all { if x == p.order[k] { seen = false } } }
+                if seen { left -= 1; if left == 0 { all.push(p.order[k]) } }
+            }
+            continue
+        }
         if std.bytes.eq(w, b"-") { for k in 0..count { if p.cols[k].name is .None { all.push(k) } }; continue }
         let known = false
         for k in 0..count { if p.cols[k].name is .Some(n) && std.bytes.eq(n, w) { all.push(k); known = true; break } }
@@ -125,7 +136,7 @@ priv fn column_which(mut c: Ctx, p: Column, list: [u8], plain: bool) -> Option<V
             let a = count_of(w[..digits]) ?? 0
             let b = count_of(w[digits + 1..]) ?? 0
             if a > 0 { let k = a; while k <= b && k <= count { all.push(k - 1); k += 1 }; continue }
-        } else if w.len() > 1 && w[0] == '-' && lines_digits(w[1..], 0) == w.len() - 1 { continue }
+        }
         c.complain(named("undefined column name ", w), 0)
         return .None
     }
@@ -548,7 +559,7 @@ pub fn column(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if names is .None { let any = false; for x in p.cols { if x.name.is_some() { any = true } }; if !any && given.len() == 0 { p.heads = false } }
     for i in [1u64, 3, 4, 0, 5, 6] {
         if lists[i] is .Some(l) {
-            let .Some(which) = column_which(mut c, p, l, false) else { return true }
+            let .Some(which) = column_which(mut c, p, l, false, i == 1) else { return true }
             for k in which { match i { 0 => { p.cols[k].loose = true }, 1 => { p.cols[k].hidden = true }, 3 => { p.cols[k].right = true }, 4 => { p.cols[k].cuts = true }, 5 => { p.cols[k].wraps = true }, _ => { p.cols[k].tree = true } } }
         }
     }
@@ -558,7 +569,7 @@ pub fn column(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         while k > 0 { k -= 1; if !p.cols[p.order[k]].hidden { p.cols[p.order[k]].loose = true; break } }
     }
     if lists[2] is .Some(l) {
-        let .Some(first) = column_which(mut c, p, l, true) else { return true }
+        let .Some(first) = column_which(mut c, p, l, true, false) else { return true }
         let all = first.clone()
         for k in 0..p.cols.len() { let there = false; for f in first { if f == k { there = true } }; if !there { all.push(k) } }
         p.order = []
@@ -568,8 +579,8 @@ pub fn column(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if lists[6].is_some() {
         let said_id = lists[7].clone() ?? own(b"")
         let said_parent = lists[8].clone() ?? own(b"")
-        let .Some(id) = column_which(mut c, p, said_id, true) else { return true }
-        let .Some(parent) = column_which(mut c, p, said_parent, true) else { return true }
+        let .Some(id) = column_which(mut c, p, said_id, true, false) else { return true }
+        let .Some(parent) = column_which(mut c, p, said_parent, true, false) else { return true }
         rows = column_grow(mut p, id[0], parent[0])
     } else { for r in 0..p.rows.len() { rows.push((r, 0)) } }
     if p.json { column_json(mut c, p, rows); return true }

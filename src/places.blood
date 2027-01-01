@@ -45,18 +45,22 @@ priv fn where_usual(mut all: Vec<WhereDir>, kind: u8) needs { Sys, std.os.Libc }
     }
 }
 
-/// Whether a file is what was looked for: a program by its whole name, a manual by the number of its part, a source by its ending.
+/// Whether a file is what was looked for: a program by its whole name, a manual or a source by one ending more.
 priv fn where_fits(file: [u8], name: [u8], kind: u8) -> bool {
     if kind == 'b' { return std.bytes.eq(file, name) }
     let f = file
     if kind == 's' {
         if std.bytes.starts_with(f, b"s.") { f = f[2..] }
-        return std.bytes.eq(f, name) || f.len() > name.len() + 1 && f.len() < name.len() + 5 && std.bytes.starts_with(f, name) && f[name.len()] == '.'
+        return std.bytes.eq(file, name) || std.bytes.eq(f, name) || where_ends(f, name)
     }
-    for e in [".gz", ".xz", ".bz2", ".zst", ".Z", ".lzma"] { if std.bytes.ends_with(f, e) { f = f[..f.len() - e.len()]; break } }
-    if f.len() <= name.len() + 1 || !std.bytes.starts_with(f, name) || f[name.len()] != '.' { return false }
-    let end = f[name.len() + 1..]
-    end[0] >= '0' && end[0] <= '9' || std.bytes.eq(end, b"n") || std.bytes.eq(end, b"l") || std.bytes.eq(end, b"info")
+    if std.bytes.eq(f, name) { return true }
+    for e in [".gz", ".xz", ".bz2", ".zst", ".Z"] { if std.bytes.ends_with(f, e) { f = f[..f.len() - e.len()]; break } }
+    std.bytes.eq(f, name) || where_ends(f, name)
+}
+
+/// Whether a file has this name and one ending behind it.
+priv fn where_ends(f: [u8], name: [u8]) -> bool {
+    f.len() > name.len() + 1 && std.bytes.starts_with(f, name) && f[name.len()] == '.' && std.bytes.find_byte(f, name.len() + 1, f.len(), '.') == f.len()
 }
 
 pub fn whereis(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
@@ -101,7 +105,14 @@ pub fn whereis(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     // The usual folders first, and then those that were named.
     let given = std.mem.take(mut dirs)
     for k in 0..3 { if !own_dirs[k] && (want[k] || show) { where_usual(mut dirs, "bms".byte(k)) } }
-    for d in given { dirs.push(d.clone()) }
+    let here = names_cwd() ?? std.bytes.Bytes.new()
+    for d in given {
+        // One that was named is shown by its real path.
+        let real = std.bytes.Bytes.new()
+        let buf = std.bytes.Bytes.zeroed(256)
+        if names_resolve(d.path, .All, here, mut real, mut buf) != 0 { real = d.path.clone() }
+        dirs.push(WhereDir { path: move real, kind: d.kind, id: d.id })
+    }
     if show { for d in dirs { let b = own(if d.kind == 'b' { "bin: " } else if d.kind == 'm' { "man: " } else { "src: " }); b.push_bytes(d.path); b.push_byte('\n'); c.put(b) } }
     // Each folder is read once, however many names there are.
     let found: Vec<std.bytes.Bytes> = []
