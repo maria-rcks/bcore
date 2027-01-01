@@ -223,7 +223,7 @@ A copy is readable for its owner alone until it has its mode. If it can't be fin
 
 ## Zip archives
 
-`zip -r site.zip site` packs a folder, `zip -u` adds what is new or newer, `-d` takes files out, `-x '*.log'` leaves some out, and `zip -qr - site` writes to a pipe. `unzip site.zip -d there` unpacks, `-l` lists, `-t` checks, `-p` prints a file, and `-o` or `-n` says what happens to files that exist. `zipinfo` lists like `ls -l`, and `funzip` unpacks the first file of a pipe. Passwords use the old cipher of zip, which is easy to break.
+`zip -r site.zip site` packs a folder, `zip -u` adds what is new or newer, `-d` takes files out, `-x '*.log'` leaves some out, and `zip -qr - site` writes to a pipe. `unzip site.zip -d there` unpacks, `-l` lists, `-t` checks, `-p` prints a file, and `-o` or `-n` says what happens to files that exist. Give each archive you don't trust a new folder: a link that an earlier one left is followed. `zipinfo` lists like `ls -l`, and `funzip` unpacks the first file of a pipe. Passwords use the old cipher of zip, which is easy to break.
 
 ## Packed files
 

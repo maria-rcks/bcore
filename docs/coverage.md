@@ -59,7 +59,7 @@ Some calls work only here: `unshare --user=FILE`, `--setgroups=deny` together wi
 
 `lscpu` describes x86-64 processors. Without `/sys`, as on bernel, it uses `/proc/cpuinfo` alone, and leaves out caches and nodes. It doesn't read what the firmware calls the processor ("BIOS Model name"). Its JSON is always well-formed.
 
-`unzip` and `zip` know stored and deflated files, the old password cipher, and archives of any size. What is packed in another way, as with bzip2, is skipped with an error. An archive can't write outside of the folder it is unpacked to: `/` and `..` in front are left out as in the original, and links are made only when everything else is in place. An existing link in that folder is followed, as there. Stricter than the original:
+`unzip` and `zip` know stored and deflated files, the old password cipher, and archives of any size. What is packed in another way, as with bzip2, is skipped with an error. A single archive can't write outside of the folder it is unpacked to: `/` and `..` in front are left out as in the original, and links are made only when everything else is in place. A link that was in that folder before is followed, as there, for people do unpack through links of their own. So two archives can do together what one can't: if `one.zip` holds a link `docs` to `../outside` and `two.zip` a file `docs/note`, then unpacking both into one folder writes `outside/note`. Unpack archives you don't trust into a new folder each. Stricter than the original:
 
 - More data than the archive says ends with an error, and no more than that is written. The original writes all of it and is content.
 - A link that can't be made, and an entry that can't be read with `-p`, count as errors.
