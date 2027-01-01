@@ -62,34 +62,62 @@ if [ -n "$base" ]; then
     done
   done
 fi
-# Texts and tables of 300 bytes and more, see the layout below. Every call reads the names of the tools.
-sed -i -E '/^@[^ ]+ = [a-z_ ]*constant \[([3-9][0-9]{2}|[0-9]{4,}) x i8\] c"/{/ section "|c" ?\[ arch /!{s/(, align [0-9]+)?$/, section ".blood_cold"\1/}}' "$w"/ir/*.ll
-# Every page that a call touches costs it a page fault. So what all calls run comes first and each tool's code stays
-# together, as src/order.txt has it. That lists the functions that small calls of every tool run, as
-# `qemu-x86_64 -d in_asm` tells it from a build without `-s`, arranged so that each call needs few stretches of 64 KB. Of the variables, those that
-# every call writes to come first and the room for blocks right behind, so that a small call needs a single page. In the compiled code a hash follows each name, and for some a second one.
+# Every page that a call touches costs it a page fault, and the kernel maps 64 KB of the program at once. src/order.txt says what stands where. Up to
+# `# own` it lists the variables that every call writes to, and the functions that nearly every call runs: with what they read they have to fit into the
+# first 64 KB. Then come the functions that small calls of the tools run, arranged so that each call needs few such pieces; `valgrind --tool=lackey
+# --trace-mem=yes` tells what a call touches. A new function needs no entry: it goes behind all of these and moves none of them. In the compiled code
+# a hash follows each name, and for some a second one.
 grep -h '^define ' "$w"/ir/*.ll | grep -o '@"\{0,1\}[^"(]*' | tr -d '@"' |
   sed -E 'h; s/\$[0-9a-f]{16,}$//; /^__blood_drop/!s/_[0-9a-f]{16,}$//; s/^blood\$bcore_bcore\./bcore./; s/^blood\$//; G; s/\n/ /' > "$w/names"
-awk 'NR == FNR { all[$1] = all[$1] $2 "\n"; next } $1 in all { printf "%s", all[$1]; next } { print $1 }' "$w/names" "$here/src/order.txt" > "$w/order"
-# The shorter texts that only other functions read go behind the code as well, each with the record that points to it. What the listed
-# functions call counts as listed, for it may be merged into them, but not what the one that picks the tool calls.
+awk 'NR == FNR { all[$1] = all[$1] $2 "\n"; next } /^#/ { print "#"; next } $1 in all { printf "%s", all[$1]; next } { print $1 }' "$w/names" "$here/src/order.txt" > "$w/order"
+# Texts and tables go to the front only if one of the functions there reads them. Each of the others stands with one of its readers, the first by
+# name, so that another order of the functions moves nothing else. What isn't listed may be merged into its callers, so it counts for one of
+# them, but not what the one that picks the tool calls.
+awk '/^#/ { own = 1; next } !own { print $1, 0 }' "$w/order" > "$w/ranks"
+awk '/^#/ { own = 1; next } own' "$w/order" | LC_ALL=C sort -u | awk '{ print $1, NR }' >> "$w/ranks"
 cat "$w"/ir/*.ll | awk '
-  NR == FNR { hot[$1]; next }
+  FNR == NR { if (!($1 in place)) { place[$1] = $2; todo[++k] = $1 }; next }
   /^define / { match($0, /@"?[^"(]*/); name = substr($0, RSTART, RLENGTH); gsub(/[@"]/, "", name); inside = name ~ /main_run/ ? "" : name; next }
   /^}/ { inside = "" }
   inside != "" && / call / { if (match($0, /@"?blood\$[^"(]*/)) { to = substr($0, RSTART, RLENGTH); gsub(/[@"]/, "", to); calls[inside] = calls[inside] " " to } }
-  END { for (f in hot) todo[++n] = f; while (n) { f = todo[n--]; m = split(calls[f], t, " "); for (k = 1; k <= m; k++) if (!(t[k] in hot)) { hot[t[k]]; todo[++n] = t[k] } } for (f in hot) print f }' "$w/order" - > "$w/hot"
+  END {
+    for (i = 1; i <= k; i++) { f = todo[i]; m = split(calls[f], t, " "); for (j = 1; j <= m; j++) if (!(t[j] in place)) { place[t[j]] = place[f]; if (place[f]) later[++l] = t[j] }
+      # One listed function with all that only it calls comes before the next. From the front only the first step counts, or it would get the
+      # messages of every mistake.
+      while (done < l) { g = later[++done]; m = split(calls[g], t, " "); for (j = 1; j <= m; j++) if (!(t[j] in place)) { place[t[j]] = place[f]; later[++l] = t[j] } } }
+    for (f in place) print f, place[f]
+  }' "$w/ranks" - > "$w/readers"
 cat > "$w/texts.awk" <<'AWK'
-FNR == 1 { pass++ }
-pass == 1 { hot[$1]; next }
-pass == 2 && /^@"?\.[^ ]*qstrh?_[^ ]* = / { name = $1; gsub(/[@"]/, "", name); line = $0; sub(/^[^=]*= /, "", line); if (match(line, /@"?[^ ",)}]*qstr_[^ ",)}]*/)) { to = substr(line, RSTART, RLENGTH); gsub(/[@"]/, "", to); leads[name] = to }; next }
-pass == 2 && /^define / { match($0, /@"?[^"(]*/); name = substr($0, RSTART, RLENGTH); gsub(/[@"]/, "", name); run = name in hot; next }
-pass == 2 && /^}/ { run = 0 }
-pass == 2 { if (run) while (match($0, /@"?[^ ",)}]*qstrh?_[^ ",)}]*/)) { name = substr($0, RSTART, RLENGTH); gsub(/[@"]/, "", name); keep[name]; if (name in leads) keep[leads[name]]; $0 = substr($0, RSTART + RLENGTH) }; next }
-/^@"?\.[^ ]*qstrh?_[^ ]* = / && !/ section "/ { name = $1; gsub(/[@"]/, "", name); if (!(name in keep)) { if (!sub(/, align [0-9]+$/, ", section \".blood_cold\"&")) $0 = $0 ", section \".blood_cold\"" } }
+# `place` has where a function stands, 0 for the front. Tells for each text and table the first place of those that read it.
+function named(text) { gsub(/[@"]/, "", text); return text }
+function lower(name, at) { if (!(name in first) || at < first[name]) first[name] = at; if (!((name, at) in seen)) { seen[name, at]; readers[name]++ } }
+FNR == NR { place[$1] = $2; next }
+/^@"?\.?[^ ]*q(str|const)[^ ]* = / { name = named($1); if (length($0) > 1500) large[name]; line = $0; sub(/^[^=]*= /, "", line); while (match(line, /@"?[^ ",)}]*q(str|const)[^ ",)}]*/)) { leads[name] = leads[name] " " named(substr(line, RSTART, RLENGTH)); line = substr(line, RSTART + RLENGTH) }; next }
+/^define / { match($0, /@"?[^"(]*/); name = named(substr($0, RSTART, RLENGTH)); run = name in place; at = run ? place[name] : 0; next }
+/^}/ { run = 0 }
+run { while (match($0, /@"?[^ ",)}]*q(str|const)[^ ",)}]*/)) { lower(named(substr($0, RSTART, RLENGTH)), at); $0 = substr($0, RSTART + RLENGTH) } }
+END {
+  do { more = 0; for (name in leads) if (name in first) { m = split(leads[name], t, " "); for (i = 1; i <= m; i++) if (!(t[i] in first) || first[name] < first[t[i]]) { first[t[i]] = first[name]; more = 1 } } } while (more)
+  # What is small and read by many is in front, too.
+  for (name in leads) if (readers[name] >= 25) { m = split(leads[name], t, " "); for (i = 1; i <= m; i++) readers[t[i]] = readers[name] }
+  for (name in first) print name, first[name] && (readers[name] < 25 || name in large) ? sprintf(".blood_cold.%05d", first[name]) : ".blood_front"
+}
+AWK
+cat "$w"/ir/*.ll | awk -f "$w/texts.awk" "$w/readers" - > "$w/texts"
+cat > "$w/parts.awk" <<'AWK'
+FNR == NR { part[$1] = $2; next }
+/^@"?\.?[^ ]*q(str|const)[^ ]* = .*constant/ && !/ section "/ {
+  # Without a place of its own it stays one of those that are only there once.
+  name = $1; gsub(/[@"]/, "", name); if (!(name in part)) { print; next }
+  # The linker puts all texts that end with a zero in one place. A byte behind that, which nobody reads, keeps each where it belongs.
+  if (match($0, /constant \[[0-9]+ x i8\] c"/) && /\\00"/) {
+    size = substr($0, RSTART + 10, RLENGTH - 10); sub(/ .*/, "", size); head = substr($0, 1, RSTART - 1); rest = substr($0, RSTART); sub(/\[[0-9]+/, "[" size + 1, rest); sub(/\\00"/, "\\00\\01\"", rest); $0 = head rest
+  }
+  to = part[name]; if (!sub(/, align [0-9]+$/, ", section \"" to "\"&")) $0 = $0 ", section \"" to "\""
+}
 { print }
 AWK
-ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'awk -f "$2/texts.awk" "$2/hot" "$1" "$1" > "$1.new" && mv "$1.new" "$1"' _ {} "$w"
+ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'awk -f "$2/parts.awk" "$2/texts" "$1" > "$1.new" && mv "$1.new" "$1"' _ {} "$w"
 mkdir "$w/o"
 ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'clang -c '"$cflags"' -flto=full "$1" -o "$2/$(basename "$1").o"' _ {} "$w/o"
 # Runs first, and says so on a processor that the rest isn't for.
@@ -106,9 +134,15 @@ clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protect
 clang -c -Os -march=$arch -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/scale.c" -o "$w/o/scale.o"
 clang -c -O2 -march=$arch -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic "$here/src/factor.c" -o "$w/o/factor.o"
 echo 'unsigned char room[512 << 10] __attribute__((aligned(64)));' | clang -c -O2 -fno-pic -flto=full --target=x86_64-unknown-linux-gnu -x c - -o "$w/room.o"
-# In front of the code stands only what small calls read. What a crash prints, long texts such as those of --help, and the
-# tables of single tools go behind it: each 64 KB in between would cost every call a page fault.
-echo 'SECTIONS { .blood_blame : { *(.blood_blame) } .blood_cold : { *(.blood_cold) *(.rodata.blood$bcore_bcore.[!m]*) *(.rodata.blood$bcore_bcore.m[!a]*) } } INSERT AFTER .text;' > "$w/layout.ld"
+# First comes what nearly every call runs and reads, code, tables and texts together. The kernel maps 64 KB at once, and each further piece of that
+# size costs a call a page fault. Then, from the next such border on, so that the front can grow without moving them, each listed function with what it reads, and behind the other code what it reads and what a crash prints.
+{
+  echo 'SECTIONS { .blood_start : { *(.rodata.start_image* .rodata..L__const.start_able*) *(.blood_front) *(.rodata) *crt1.o(.text) *start.o(.text) *libc.a:memset.*(.text) *libc.a:__set_thread_area.*(.text)'
+  awk 'FNR == NR { rank[$1] = $2; next } /^#/ { own = 1; print "*(.rodata.cst*) . = ALIGN(0x10000);"; next }
+    { if (own) printf "*(.blood_cold.%05d) ", rank[$1]; printf "*(\".text.%s\" \".text.unlikely.%s\") *(\".rodata.%s\")\n", $1, $1, $1 }' "$w/ranks" "$w/order"
+  echo '} } INSERT BEFORE .text;'
+  echo 'SECTIONS { .blood_blame : { *(.blood_blame) } .blood_cold : { *(.blood_cold.*) *(.rodata.*) } } INSERT AFTER .text;'
+} > "$w/layout.ld"
 m=${MUSL:-/usr/lib/x86_64-linux-musl}
 clang -O2 -march=$arch -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections -Wl,-O2 -Wl,-s -Wl,--build-id=none \
   -Wl,-z,norelro -Wl,-z,noseparate-code -Wl,--no-rosegment -Wl,-e,core_start -Wl,-T,"$w/layout.ld" \

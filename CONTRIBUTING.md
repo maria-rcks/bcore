@@ -31,7 +31,7 @@ An answer has to be the original's, byte for byte: output, messages, exit status
 | `memory.c` | copying, and large blocks of memory, in place of the C library's. Blood ends a program that is refused memory, so whatever can do with less asks `sys_memory_there` first, and a large block that is refused comes out of the program's own room. `sys_memory_ahead` has large blocks filled at once, so its size has to be counted, never guessed from the beginning of the input |
 | `many.c` | several threads that read a large file into new memory |
 | `sum.c` | checksums: reading ahead, and the functions |
-| `order.txt` | the order of functions and variables in the program: first what every call runs, then what several tools do, then each tool's own. Only speed depends on it |
+| `order.txt` | the order of functions and variables in the program: first what nearly every call runs, in 64 KB together with what it reads, then what small calls of the tools run. What isn't listed stands behind that, so new code changes nothing for the others. Only speed depends on it |
 | `start.c` | runs first: sets the variables, and tries whether the processor can run the rest |
 
 A new tool needs its name in `MAIN_NAMES` and a line of its own in `main_run`. [bos](https://github.com/maria-rcks/bos) reads those lines to make its links, so each has one name in front of ` => `. `build.sh` makes the program `xz` from the same source and puts its three names there instead.
