@@ -252,6 +252,15 @@ def guard(ours, seconds):
     import ctypes, threading; libc = ctypes.CDLL(None, use_errno=True); bad = 0
     top = tempfile.mkdtemp(prefix="bt-guard-"); os.mkdir(top + "/bin"); [os.symlink(ours, f"{top}/bin/{t}") for t in ("cp", "mv", "rm", "chmod", "mkdir")]; go = lambda t, *a, **k: subprocess.run([t, *a], executable=ours, cwd=top, capture_output=True, env={"LC_ALL": "C", "PATH": "/none"}, **k)
     def told(what, n, wrong): nonlocal bad; bad += len(wrong); print(f"{what}: {n} tries, {len(wrong)} wrong"); [print("  ", x) for x in wrong[:5]]
+    # No name for a file, whatever links or slashes lead to it, may put a link to itself in its place.
+    wrong = []; os.mkdir(top + "/same"); tries = 0
+    for opt in (["-sf"], ["-srf"], ["-sfn"], ["-sfT"], ["-f"], ["-fL"], ["-sfr", "-n"]):
+        for name in ("a", "a/", "./a", "a//", "a/.", "la", "la/", "dir/../a", "ld/../a/", "lla"):
+            for to in ([], ["a"], ["a/"], ["./a"], ["."], ["dir/.."], ["ld/.."]):
+                shutil.rmtree(top + "/same"); os.makedirs(top + "/same/dir"); open(top + "/same/a", "w").write("keep"); [os.symlink(x, f"{top}/same/{y}") for x, y in (("a", "la"), ("la", "lla"), ("dir", "ld"))]
+                subprocess.run(["ln", *opt, name, *to], executable=ours, cwd=top + "/same", capture_output=True); tries += 1
+                if os.path.islink(top + "/same/a") or open(top + "/same/a").read() != "keep": wrong.append((opt, name, to))
+    told("ln, a file that is its own target", tries, wrong)
     # A folder in the tree and a link to one outside change places all the time.
     os.makedirs(top + "/out/sub"); open(top + "/out/key", "w").write("secret"); open(top + "/out/sub/key2", "w").write("secret"); os.chmod(top + "/out/key", 0o600); os.chmod(top + "/out/sub", 0o700); os.chmod(top + "/out", 0o700)
     def tree():

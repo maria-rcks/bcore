@@ -577,7 +577,7 @@ priv fn ln_make(mut c: Ctx, mut o: Ln, mut j: CpJob, from: [u8], to: std.bytes.B
         }
         // Taking a file's place with a link to itself would lose it.
         if ln_itself(o, source, old, from, to, j.how.backup != .Off) {
-            let m = quoted(from, true)
+            let m = if o.relative { quoted(text, true) } else { quoted(from, true) }
             m.push_str(" and ")
             m.push_bytes(quoted(to, true))
             m.push_str(" are the same file")
@@ -623,7 +623,29 @@ priv fn ln_make(mut c: Ctx, mut o: Ln, mut j: CpJob, from: [u8], to: std.bytes.B
 /// Whether the new link would take the place of the very file it is for.
 priv fn ln_itself(o: Ln, source: Seen, old: Seen, from: [u8], to: [u8], backup: bool) -> bool needs { Sys, std.os.Libc } {
     let same = if o.soft { files_look(HERE, from, 0) } else { source }
-    !(backup && o.soft) && same.code == 0 && files_same(same.i, old.i) && (backup || ln_one_name(from, to))
+    if backup && o.soft { return false }
+    same.code == 0 && files_same(same.i, old.i) && (backup || ln_one_name(from, to)) || (o.soft || o.logical || files_link(source)) && ln_one_end(from, to)
+}
+
+/// Whether `from` ends at the very place of `to`, by other links or with a slash behind it.
+priv fn ln_one_end(from: [u8], to: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let size = from.len()
+    loop {
+        size = names_unslashed(from, size)
+        if size > 2 && from[size - 1] == '.' && from[size - 2] == '/' { size -= 1; continue }
+        break
+    }
+    let here = names_cwd() ?? std.bytes.Bytes.new()
+    if here.len() == 1 { here.clear() }
+    let buf = std.bytes.Bytes.zeroed(256)
+    let end = names_unslashed(to, to.len())
+    while end > 0 && to[end - 1] != '/' { end -= 1 }
+    let goal = std.bytes.Bytes.new()
+    let place = std.bytes.Bytes.new()
+    if size == 0 || names_resolve(from[..size], .Nothing, here, mut goal, mut buf) != 0 || names_resolve(if end == 0 { "." } else { to[..end] }, .Nothing, here, mut place, mut buf) != 0 { return false }
+    if place.len() == 0 || place.byte(place.len() - 1) != '/' { place.push_byte('/') }
+    place.push_bytes(files_base(to))
+    std.bytes.eq(goal, place)
 }
 
 /// Whether both are the same name in the same folder, and not only the same file.
