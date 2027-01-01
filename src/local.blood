@@ -33,14 +33,14 @@ priv fn chown_local(mut c: Ctx, path: [u8], key: [u8], config: bool) -> bool nee
     true
 }
 
-/// The accounts in the local file, as far as its lines are whole. What other services know isn't there.
-priv fn local_entries(mut c: Ctx, mut entries: Vec<IdEntry>, groups: bool) needs { Sys, std.os.Libc } {
+/// The accounts in the local file, as far as its lines are whole. What other services know isn't there. 0, or why it couldn't be read.
+priv fn local_entries(mut c: Ctx, mut entries: Vec<IdEntry>, groups: bool) -> i32 needs { Sys, std.os.Libc } {
     let fd = files_open(HERE, if groups { "/etc/group" } else { "/etc/passwd" }, O_RDONLY | O_NONBLOCK, 0)
-    if fd < 0 { return }
+    if fd < 0 { return if fd == -ENOENT { 0 } else { -fd } }
     defer { let _ = Sys.sys_close(fd) }
     let reader = Reader.new(fd)
     loop {
-        let next = try { reader.line(mut c, '\n')? } catch { std.os.Errno { .. } => { return } }
+        let next = try { reader.line(mut c, '\n')? } catch { std.os.Errno { code } => { return code } }
         let .Some(line) = next else { break }
         let d = reader.buf.view_range(line.from, line.to)
         let end = std.bytes.find_byte(d, 0, d.len(), ':')
@@ -59,4 +59,12 @@ priv fn local_entries(mut c: Ctx, mut entries: Vec<IdEntry>, groups: bool) needs
         if number < CHOWN_KEEP { entries.push(IdEntry { name: own(d[..end]), number, primary, members: move members }) }
         continue()
     }
+    0
+}
+
+/// The same for a tool that changes rights. What can't be read isn't the same as what isn't there.
+priv fn accounts(mut c: Ctx, mut entries: Vec<IdEntry>, groups: bool) -> bool needs { Sys, std.os.Libc } {
+    let code = local_entries(mut c, mut entries, groups)
+    if code != 0 { c.complain(if groups { "cannot read /etc/group" } else { "cannot read /etc/passwd" }, code) }
+    code == 0
 }

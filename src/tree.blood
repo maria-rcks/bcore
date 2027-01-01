@@ -104,8 +104,8 @@ pub fn tree(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     let tops = p.rest.clone()
     if tops.len() == 0 { tops.push(own(b".")) }
-    if t.user { local_entries(mut c, mut t.users, false) }
-    if t.group { local_entries(mut c, mut t.groups, true) }
+    if t.user { let _ = local_entries(mut c, mut t.users, false) }
+    if t.group { let _ = local_entries(mut c, mut t.groups, true) }
     if t.dates { let now = std.os.Timespec { sec: 0, nsec: 0 }; let _ = clock_now(0, mut now); t.now = now.sec }
     if t.out is .Some(name) {
         let fd = files_open(HERE, name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0x1b6)

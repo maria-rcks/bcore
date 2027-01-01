@@ -482,8 +482,8 @@ pub fn chown(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let shorts: [u8] = b"HLPRcfhv"
     let p = demand_part(c, 1, shorts, longs)
     let j = RightsJob { own: true, walk: 'P', user: std.bytes.Bytes.new(), group: std.bytes.Bytes.new(), batch: std.bytes.Bytes.new() }
-    local_entries(mut c, mut j.users, false)
-    local_entries(mut c, mut j.groups, true)
+    let _ = local_entries(mut c, mut j.users, false)
+    let _ = local_entries(mut c, mut j.groups, true)
     let model: Option<std.bytes.Bytes> = .None
     for h in p.hits {
         match h.id {

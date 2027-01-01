@@ -1,0 +1,823 @@
+/// `unshare` and `nsenter`: programs in namespaces of their own, or in those of others.
+/// These tools take rights away, so each step that fails ends them before the program starts.
+namespace bcore
+
+priv const SPACE_NAMES: [str; 8] = ["user", "cgroup", "ipc", "uts", "net", "pid", "mnt", "time"]
+priv const SPACE_BITS: [u64; 8] = [0x1000_0000, 0x0200_0000, 0x0800_0000, 0x0400_0000, 0x4000_0000, 0x2000_0000, 0x0002_0000, 0x80]
+priv const SPACE_IDS: [u8; 8] = ['U', 'C', 'i', 'u', 'n', 'p', 'm', 'T']
+priv const SPACE_USER: u64 = 0
+priv const SPACE_PID: u64 = 5
+priv const SPACE_MNT: u64 = 6
+priv const SPACE_TIME: u64 = 7
+
+/// A system call that answers a number, or the error as a negative one.
+@inline(never)
+priv fn ask(nr: i64, a: u64, b: u64, d: u64, e: u64, f: u64) -> i64 needs { Sys, std.os.Libc } {
+    try { Sys.sys_any(nr, a, b, d, e, f)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+}
+
+/// Whether a step worked. If not, it says so and sets the status with which the tool has to end.
+priv fn step(mut c: Ctx, got: i64, text: [u8], status: u8) -> bool needs { Sys, std.os.Libc } {
+    if got >= 0 { return true }
+    c.complain(text, (0 - got).to_i32())
+    c.status = status
+    false
+}
+
+/// The same for what the kernel wasn't even asked.
+priv fn step_no(mut c: Ctx, before: str, word: [u8], after: str) -> bool needs { Sys, std.os.Libc } {
+    let m = own(before)
+    m.push_bytes(word)
+    m.push_str(after)
+    c.complain(m, 0)
+    true
+}
+
+priv fn step_mount(from: [u8], to: [u8], kind: [u8], flags: u64) -> i64 needs { Sys, std.os.Libc } {
+    let w = CWords.new([own(from), own(to), own(kind)], 0)
+    let got = ask(165, w.at[0], w.at[1], if kind.len() == 0 { 0 } else { w.at[2] }, flags, 0)
+    let _ = w.alive()
+    got
+}
+
+priv fn step_chdir(path: [u8]) -> i64 needs { Sys, std.os.Libc } {
+    try { let _ = Sys.sys_chdir(cpath(path))?; 0i64 } catch { std.os.Errno { code } => 0 - code.to_i64() }
+}
+
+priv fn step_chroot(path: [u8]) -> i64 needs { Sys, std.os.Libc } {
+    try { let _ = Sys.sys_chroot(161, cpath(path))?; 0i64 } catch { std.os.Errno { code } => 0 - code.to_i64() }
+}
+
+/// All in one write, as the files in `/proc` want it.
+priv fn step_write(path: [u8], text: [u8]) -> i64 needs { Sys, std.os.Libc } {
+    let fd = files_open(HERE, path, O_WRONLY, 0)
+    if fd < 0 { return fd.to_i64() }
+    defer { let _ = Sys.sys_close(fd) }
+    try { write_all(fd, text)?; 0i64 } catch { std.os.Errno { code } => 0 - code.to_i64() }
+}
+
+/// A short file as a whole.
+priv fn step_read(dir: i32, path: [u8]) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let fd = files_open(dir, path, O_RDONLY, 0)
+    if fd < 0 { return .None }
+    defer { let _ = Sys.sys_close(fd) }
+    let text = std.bytes.Bytes.new()
+    let good = try { while fill_more(mut text, fd, 65536)? > 0 { continue() }; true } catch { std.os.Errno { .. } => false }
+    if good { .Some(text) } else { .None }
+}
+
+priv fn proc_path(pid: i64, rest: str) -> std.bytes.Bytes {
+    let p = own(b"/proc/")
+    p.push_i64(pid)
+    p.push_byte('/')
+    p.push_str(rest)
+    p
+}
+
+priv fn space_path(pid: i64, k: u64) -> std.bytes.Bytes {
+    let p = proc_path(pid, "ns/")
+    p.push_str(SPACE_NAMES[k])
+    p
+}
+
+/// A whole number without a sign, up to `most`. The code says what is wrong with it.
+priv fn plain_number(text: [u8], most: u64, mut code: i32) -> Option<u64> {
+    code = 0
+    let from: u64 = if text.len() > 1 && text[0] == '-' { 1 } else { 0 }
+    if text.len() == from || lines_digits(text, from) != text.len() { return .None }
+    let n = if from == 1 { std.u64.MAX } else { count_of(text) ?? std.u64.MAX }
+    if n > most { code = ERANGE_ID; return .None }
+    .Some(n)
+}
+priv const ERANGE_ID: i32 = 34
+
+/// A user or a group by its number, or also by its name. The last number means nobody to the kernel, so a
+/// call with it would leave the rights as they are.
+priv fn step_id(mut c: Ctx, what: str, text: [u8], names: bool) -> Option<u64> needs { Sys, std.os.Libc } {
+    let code: i32 = 0
+    if plain_number(text, 0xffff_fffe, mut code) is .Some(n) { return .Some(n) }
+    if names {
+        let list: Vec<IdEntry> = []
+        if !accounts(mut c, mut list, std.bytes.find_byte(what, 0, what.len(), 'g') < what.len()) { return .None }
+        for e in list { if std.bytes.eq(e.name, text) { return .Some(e.number) } }
+    }
+    let m = own(b"failed to parse ")
+    m.push_str(what)
+    m.push_str(": '")
+    m.push_bytes(text)
+    m.push_byte('\'')
+    c.complain(m, code)
+    .None
+}
+
+/// Who the program is to be. `dropped` says that the other groups are gone already.
+priv fn step_become(mut c: Ctx, uid: Option<u64>, gid: Option<u64>, dropped: bool, keep: bool) -> bool needs { Sys, std.os.Libc } {
+    if gid is .Some(g) {
+        let got = ask(116, 0, 0, 0, 0, 0)
+        if !dropped && !step(mut c, got, "setgroups failed", 1) { return false }
+        if !step(mut c, ask(119, g, g, g, 0, 0), "setgid() failed", 1) { return false }
+    }
+    if uid is .Some(u) {
+        if keep && !step(mut c, ask(157, 8, 1, 0, 0, 0), "keeping the capabilities failed", 1) { return false }
+        if !step(mut c, ask(117, u, u, u, 0, 0), "setuid() failed", 1) { return false }
+    }
+    if !keep { return true }
+    // What is permitted has to be inheritable, too, before it can outlive the start of a program.
+    let caps = Caps {}
+    if !step(mut c, caps.load(), "capget failed", 1) { return false }
+    caps.inheritable = caps.permitted
+    caps.effective = caps.permitted
+    if !step(mut c, caps.store(), "capset failed", 1) { return false }
+    for k in 0..64 {
+        if caps.permitted >> k & 1 == 1 && !step(mut c, ask(157, 47, 2, k, 0, 0), "keeping the capabilities failed", 1) { return false }
+    }
+    true
+}
+
+/// Starts the program. Without one it is a login shell.
+priv fn step_start(mut c: Ctx, words: Vec<std.bytes.Bytes>, vars: Option<Vec<std.bytes.Bytes>>) needs { Sys, std.os.Libc } {
+    let path = if vars is .Some(v) { env_path(v) } else { env_get("PATH\0") }
+    let list: Option<CWords> = if vars is .Some(v) { .Some(CWords.new(v, 0)) } else { .None }
+    if words.len() > 0 {
+        let name = words[0].clone()
+        let code = launch_become(name, words, 0, list, path)
+        launch_failed(mut c, "failed to execute ", name, code)
+        return
+    }
+    let shell = env_get("SHELL\0") ?? own(b"/bin/sh")
+    let first = own(b"-")
+    first.push_bytes(if std.bytes.rfind_byte(shell, '/') is .Some(k) { shell.view_range(k + 1, shell.len()) } else { shell.view_of() })
+    let code = launch_exec(shell, CWords.new([move first], 0), list)
+    launch_failed(mut c, "failed to execute ", shell, code)
+}
+
+/// Waits for a child, and answers how it ended as `waitpid` tells. With `stops` this process stops and goes on together with it.
+priv fn step_wait(mut c: Ctx, pid: i32, stops: bool) -> i32 needs { Sys, std.os.Libc } {
+    let status: i32 = 0
+    loop {
+        let got = Sys.sys_waitpid(pid, mut status, if stops { 2 } else { 0 })
+        if got < 0 {
+            if date_errno() == EINTR { continue() }
+            c.complain("waitpid failed", date_errno())
+            return 1 << 8
+        }
+        if status & 0xff != 0x7f { return status }
+        let _ = Sys.sys_raise(19)
+        let _ = Sys.sys_kill(pid, SIGCONT)
+        continue()
+    }
+}
+
+/// Ends as the child did.
+priv fn step_end(mut c: Ctx, status: i32) needs { Sys, std.os.Libc } {
+    let died = status & 0x7f
+    if died == 0 { c.status = ((status >> 8) & 0xff).to_u8(); return }
+    // The same way, but the core dump is the child's.
+    let _ = Sys.sys_prctl(4, 0, 0, 0, 0)
+    let _ = Sys.sys_signal(died, 0)
+    let old = sig_set(0)
+    let _ = Sys.sys_sigprocmask(1, sig_set(sig_bit(died)), mut old)
+    let _ = Sys.sys_raise(died)
+    c.status = (128 + died).to_u8()
+}
+
+/// Two processes that take turns: one sign at a time through a pipe. If the other one is gone, `take` says no.
+priv struct Turn { take: i32 = -1, give: i32 = -1 }
+
+priv fn Turn.new(mut c: Ctx, mut t: Turn) -> bool needs { Sys, std.os.Libc } {
+    let ends: [i32; 2] = [0, 0]
+    let code: i32 = try { let _ = Sys.sys_pipe(mut ends, O_CLOEXEC)?; 0 } catch { std.os.Errno { code } => code }
+    t = Turn { take: ends[0], give: ends[1] }
+    step(mut c, 0 - code.to_i64(), "pipe failed", 1)
+}
+
+priv fn Turn.pass(t: Turn, mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let code: i32 = try { write_all(t.give, b"x")?; 0 } catch { std.os.Errno { code } => code }
+    step(mut c, 0 - code.to_i64(), "write to a pipe failed", 1)
+}
+
+/// The other one may have ended, and has said why then.
+priv fn Turn.wait(t: Turn, mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    let got = try { fill_more(mut b, t.take, 1)?.to_i64() } catch { std.os.Errno { code } => 0 - code.to_i64() }
+    step(mut c, got, "read from a pipe failed", 1) && got == 1
+}
+
+priv fn step_fork(mut c: Ctx) -> i32 needs { Sys, std.os.Libc } {
+    let got: i32 = try { Sys.sys_fork()? } catch { std.os.Errno { code } => -code }
+    let _ = step(mut c, got.to_i64(), "fork failed", 1)
+    got
+}
+
+// unshare
+
+priv const UNSHARE_HELP: str = "Usage: unshare [OPTION]... [PROGRAM [WORD]...]\nRun PROGRAM, or a shell, in new namespaces. If a step fails, it doesn't start.\n\n  -m, --mount; -u, --uts; -i, --ipc; -n, --net; -p, --pid; -U, --user; -C, --cgroup; -T, --time  which ones are new; =FILE after a long name keeps it there\n  -f, --fork  run PROGRAM as a child; --kill-child[=SIGNAL]  which gets SIGNAL (KILL) if unshare dies\n  -r, --map-root-user  be root in there; -c, --map-current-user  be who you are; --map-user=USER; --map-group=GROUP\n      --map-users=INNER:OUTER:COUNT; --map-groups=INNER:OUTER:COUNT  more of them, or auto, subids or all\n      --map-auto; --map-subids  auto or subids for both\n      --setgroups=allow|deny; --keep-caps  keep the rights of the new user namespace\n      --propagation=private|shared|slave|unchanged  of mounts\n      --mount-proc[=DIR]; --mount-binfmt[=DIR]; -l, --load-interp=RULE\n  -R, --root=DIR; -w, --wd=DIR; -S, --setuid=UID; -G, --setgid=GID\n      --monotonic=SECONDS; --boottime=SECONDS  how far those clocks are ahead\n"
+
+/// `count` numbers from `inner` on in there, which are those from `outer` on out here.
+@derive(Copy)
+priv struct SpaceMap { inner: u64, outer: u64, count: u64 }
+
+priv struct Unshare {
+    flags: u64 = 0, files: Vec<std.bytes.Bytes> = [], kept: bool = false
+    user: Option<u64> = .None, group: Option<u64> = .None, users: Vec<SpaceMap> = [], groups: Vec<SpaceMap> = []
+    euid: u64 = 0, egid: u64 = 0
+}
+
+pub fn unshare(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "mount", takes: .Maybe, id: 'm' }, Long { name: "uts", takes: .Maybe, id: 'u' }, Long { name: "ipc", takes: .Maybe, id: 'i' },
+        Long { name: "net", takes: .Maybe, id: 'n' }, Long { name: "pid", takes: .Maybe, id: 'p' }, Long { name: "user", takes: .Maybe, id: 'U' },
+        Long { name: "cgroup", takes: .Maybe, id: 'C' }, Long { name: "time", takes: .Maybe, id: 'T' }, Long { name: "fork", takes: .Nothing, id: 'f' },
+        Long { name: "kill-child", takes: .Maybe, id: 'k' }, Long { name: "mount-proc", takes: .Maybe, id: 'P' }, Long { name: "mount-binfmt", takes: .Maybe, id: 'B' },
+        Long { name: "load-interp", takes: .Value, id: 'l' }, Long { name: "map-user", takes: .Value, id: '1' }, Long { name: "map-users", takes: .Value, id: '2' },
+        Long { name: "map-group", takes: .Value, id: '3' }, Long { name: "map-groups", takes: .Value, id: '4' }, Long { name: "map-root-user", takes: .Nothing, id: 'r' },
+        Long { name: "map-current-user", takes: .Nothing, id: 'c' }, Long { name: "map-auto", takes: .Nothing, id: '5' }, Long { name: "map-subids", takes: .Nothing, id: '6' },
+        Long { name: "propagation", takes: .Value, id: '7' }, Long { name: "setgroups", takes: .Value, id: '8' }, Long { name: "keep-caps", takes: .Nothing, id: '9' },
+        Long { name: "setuid", takes: .Value, id: 'S' }, Long { name: "setgid", takes: .Value, id: 'G' }, Long { name: "root", takes: .Value, id: 'R' },
+        Long { name: "wd", takes: .Value, id: 'w' }, Long { name: "monotonic", takes: .Value, id: 'M' }, Long { name: "boottime", takes: .Value, id: 'b' },
+        Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' },
+    ]
+    let shorts: [u8] = b"+muinpCTUfrcl:R:w:S:G:hV"
+    let p = demand_part(c, 1, shorts, longs)
+    let u = Unshare { euid: Sys.sys_identity(107, 0).to_u64(), egid: Sys.sys_identity(108, 0).to_u64() }
+    for _ in 0..8 { u.files.push(std.bytes.Bytes.new()) }
+    let fork = false
+    let kill: i32 = 0
+    let proc: Option<std.bytes.Bytes> = .None
+    let binfmt: Option<std.bytes.Bytes> = .None
+    let rule: Option<std.bytes.Bytes> = .None
+    let spread: u64 = 0x4_4000
+    let groups: Option<std.bytes.Bytes> = .None
+    let keep = false
+    let uid: Option<u64> = .None
+    let gid: Option<u64> = .None
+    let root: Option<std.bytes.Bytes> = .None
+    let wd: Option<std.bytes.Bytes> = .None
+    let clocks: [Option<std.bytes.Bytes>; 2] = [.None, .None]
+    for h in p.hits {
+        let v = h.value.clone() ?? std.bytes.Bytes.new()
+        if h.id >= '1' && h.id <= '6' || h.id == 'r' || h.id == 'c' { u.flags |= SPACE_BITS[SPACE_USER] }
+        match h.id {
+            'f' => { fork = true }
+            'k' => {
+                fork = true
+                kill = SIGKILL
+                if h.value.is_some() { let .Some(s) = step_signal(mut c, v) else { return true }; kill = s }
+            }
+            'P' => { u.flags |= SPACE_BITS[SPACE_MNT]; proc = .Some(if h.value.is_some() { move v } else { own(b"/proc") }) }
+            'B' => { u.flags |= SPACE_BITS[SPACE_MNT] | SPACE_BITS[SPACE_USER]; binfmt = .Some(if h.value.is_some() { move v } else { own(b"/proc/sys/fs/binfmt_misc") }) }
+            'l' => { u.flags |= SPACE_BITS[SPACE_MNT] | SPACE_BITS[SPACE_USER]; if binfmt is .None { binfmt = .Some(own(b"/proc/sys/fs/binfmt_misc")) }; rule = .Some(move v) }
+            '1' => { u.user = step_id(mut c, "uid", v, true); if u.user is .None { return true } }
+            '3' => { u.group = step_id(mut c, "gid", v, true); if u.group is .None { return true } }
+            '2' => { if !unshare_range(mut c, mut u.users, v, false, u.euid) { return true } }
+            '4' => { if !unshare_range(mut c, mut u.groups, v, true, u.euid) { return true } }
+            '5' => { if !unshare_range(mut c, mut u.users, b"auto", false, u.euid) || !unshare_range(mut c, mut u.groups, b"auto", true, u.euid) { return true } }
+            '6' => { if !unshare_range(mut c, mut u.users, b"subids", false, u.euid) || !unshare_range(mut c, mut u.groups, b"subids", true, u.euid) { return true } }
+            'r' => { u.user = .Some(0); u.group = .Some(0) }
+            'c' => { u.user = .Some(u.euid); u.group = .Some(u.egid) }
+            '7' => {
+                if std.bytes.eq(v, b"private") { spread = 0x4_4000 } else if std.bytes.eq(v, b"slave") { spread = 0x8_4000 } else if std.bytes.eq(v, b"shared") { spread = 0x10_4000 }
+                else if std.bytes.eq(v, b"unchanged") { spread = 0 } else { return step_no(mut c, "unsupported propagation mode: ", v, "") }
+            }
+            '8' => { if !std.bytes.eq(v, b"allow") && !std.bytes.eq(v, b"deny") { return step_no(mut c, "unsupported --setgroups argument '", v, "'") }; groups = .Some(move v) }
+            '9' => { keep = true }
+            'S' => { uid = step_id(mut c, "uid", v, false); if uid is .None { return true } }
+            'G' => { gid = step_id(mut c, "gid", v, false); if gid is .None { return true } }
+            'R' => { root = .Some(move v) }
+            'w' => { wd = .Some(move v) }
+            'M' | 'b' => {
+                let from: u64 = if v.len() > 1 && v.byte(0) == '-' { 1 } else { 0 }
+                if v.len() == from || v.len() > 18 || lines_digits(v, from) != v.len() { return step_no(mut c, if h.id == 'M' { "failed to parse monotonic offset: '" } else { "failed to parse boottime offset: '" }, v, "'") }
+                clocks[if h.id == 'M' { 0 } else { 1 }] = .Some(move v)
+            }
+            'h' => { c.put(UNSHARE_HELP); return true }
+            'V' => { c.put(b"unshare (bcore)\n"); return true }
+            _ => for k in 0..8 { if SPACE_IDS[k] == h.id { u.flags |= SPACE_BITS[k]; if h.value.is_some() { u.kept = true; u.files[k] = v.clone() } } }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, UNSHARE_HELP, 1) }
+    if clocks[0].is_some() || clocks[1].is_some() {
+        if u.flags & SPACE_BITS[SPACE_TIME] == 0 { c.complain("options --monotonic and --boottime require unsharing of a time namespace (-T)", 0); return true }
+    }
+    let allow = if groups is .Some(g) { std.bytes.eq(g, b"allow") } else { false }
+    if allow && u.group.is_some() && u.groups.len() == 0 { c.complain("options --setgroups=allow and --map-group are mutually exclusive", 0); return true }
+    let fresh = u.flags & SPACE_BITS[SPACE_USER] != 0
+    // A lost SIGCHLD would lose how the child ended.
+    let _ = Sys.sys_signal(SIGCHLD, 0)
+
+    // Ranges of users, and files that keep a namespace, take rights that are only there outside. A helper stays behind for them.
+    let go = Turn {}
+    let back = Turn {}
+    let helper: i32 = 0
+    if u.kept || u.users.len() > 0 || u.groups.len() > 0 {
+        if !Turn.new(mut c, mut go) || !Turn.new(mut c, mut back) { return true }
+        let parent = Sys.sys_identity(39, 0)
+        helper = step_fork(mut c)
+        if helper < 0 { return true }
+        if helper == 0 {
+            let _ = Sys.sys_close(go.give)
+            let _ = Sys.sys_close(back.take)
+            unshare_help(mut c, u, parent, go, back)
+            Sys.sys_exit(c.status.to_i32())
+        }
+        let _ = Sys.sys_close(go.take)
+        let _ = Sys.sys_close(back.give)
+    }
+    if u.flags != 0 && !step(mut c, ask(272, u.flags, 0, 0, 0, 0), "unshare failed", 1) { return true }
+    // Before any group is mapped: afterwards it is too late to deny.
+    let deny = groups is .Some(_) && !allow || u.group.is_some() && u.groups.len() == 0
+    if (deny || allow) && !step(mut c, step_write("/proc/self/setgroups", if allow { "allow" } else { "deny" }), "write failed /proc/self/setgroups", 1) { return true }
+    if helper > 0 {
+        if !go.pass(mut c) || !back.wait(mut c) { return unshare_unhelped(mut c, helper, go) }
+        if u.files[SPACE_PID].len() == 0 { let _ = Sys.sys_close(go.give); let status = step_wait(mut c, helper, false); if status != 0 { step_end(mut c, status); return true } }
+    }
+    if u.users.len() == 0 && u.user is .Some(n) && !unshare_own(mut c, "/proc/self/uid_map", n, u.euid) { return true }
+    if u.groups.len() == 0 && u.group is .Some(n) && !unshare_own(mut c, "/proc/self/gid_map", n, u.egid) { return true }
+    for k in 0..2 {
+        if clocks[k] is .Some(v) {
+            let t = own(if k == 0 { b"1 " } else { b"7 " })
+            t.push_bytes(v)
+            t.push_str(" 0")
+            if !step(mut c, step_write("/proc/self/timens_offsets", t), "failed to set the clock", 1) { return true }
+        }
+    }
+    if u.flags & SPACE_BITS[SPACE_MNT] != 0 && spread != 0 && !step(mut c, step_mount(b"none", b"/", b"", spread), "cannot change root filesystem propagation", 1) { return true }
+
+    if fork {
+        let start = Turn {}
+        if !Turn.new(mut c, mut start) { return true }
+        // It is the child's turn with these.
+        let old = sig_set(0)
+        let _ = Sys.sys_sigprocmask(0, sig_set(sig_bit(SIGINT) | sig_bit(SIGTERM)), mut old)
+        let pid = step_fork(mut c)
+        if pid < 0 { return true }
+        if pid > 0 {
+            let _ = Sys.sys_close(start.take)
+            if u.files[SPACE_PID].len() > 0 && (!go.pass(mut c) || !back.wait(mut c)) {
+                let _ = Sys.sys_close(start.give)
+                let _ = step_wait(mut c, pid, false)
+                return unshare_unhelped(mut c, helper, go)
+            }
+            // Without the sign it ends, and so does this.
+            let _ = start.pass(mut c)
+            let _ = Sys.sys_close(start.give)
+            step_end(mut c, step_wait(mut c, pid, false))
+            return true
+        }
+        let _ = Sys.sys_close(start.give)
+        let none = sig_set(0)
+        let _ = Sys.sys_sigprocmask(2, old, mut none)
+        if kill != 0 && !step(mut c, ask(157, 1, kill.to_u64(), 0, 0, 0), "prctl failed", 1) { return true }
+        // The sign comes once all is done out there, and never if unshare died before the signal was ordered.
+        if !start.wait(mut c) { c.status = 1; return true }
+    } else if u.files[SPACE_PID].len() > 0 && (!go.pass(mut c) || !back.wait(mut c)) { return unshare_unhelped(mut c, helper, go) }
+
+    if rule is .Some(r) { if root.is_some() && !unshare_binfmt(mut c, binfmt, .Some(r.clone())) { return true } }
+    if root is .Some(r) {
+        if !step(mut c, step_chroot(r), unshare_about("cannot change root directory to '", r), 1) { return true }
+        if !step(mut c, step_chdir(b"/"), "cannot chdir to '/'", 1) { return true }
+    }
+    if wd is .Some(w) { if !step(mut c, step_chdir(w), unshare_about("cannot chdir to '", w), 1) { return true } }
+    if proc is .Some(d) {
+        let m = own(b"mount ")
+        m.push_bytes(d)
+        m.push_str(" failed")
+        if !step(mut c, step_mount(b"proc", d, b"proc", 14), m, 1) { return true }
+    }
+    if binfmt.is_some() && !unshare_binfmt(mut c, binfmt, if root.is_some() { .None } else { rule.clone() }) { return true }
+    if !step_become(mut c, uid, gid, false, keep && fresh) { return true }
+    step_start(mut c, p.rest, .None)
+    true
+}
+
+priv fn unshare_about(before: str, name: [u8]) -> std.bytes.Bytes { let m = own(before); m.push_bytes(name); m.push_byte('\''); m }
+
+/// The helper has said what went wrong.
+priv fn unshare_unhelped(mut c: Ctx, helper: i32, go: Turn) -> bool needs { Sys, std.os.Libc } {
+    // It may still wait for its turn.
+    let _ = Sys.sys_close(go.give)
+    step_end(mut c, step_wait(mut c, helper, false))
+    if c.status == 0 { c.status = 1 }
+    true
+}
+
+/// A signal by its name.
+priv fn step_signal(mut c: Ctx, text: [u8]) -> Option<i32> needs { Sys, std.os.Libc } {
+    let found: Option<i32> = if text.len() > 0 && text[0] >= '0' && text[0] <= '9' { .None } else { sig_of(text) }
+    if found is .Some(s) && s > 0 { return .Some(s) }
+    let _ = step_no(mut c, "unknown signal: ", text, "")
+    .None
+}
+
+priv fn unshare_binfmt(mut c: Ctx, dir: Option<std.bytes.Bytes>, rule: Option<std.bytes.Bytes>) -> bool needs { Sys, std.os.Libc } {
+    let d = dir.clone() ?? own(b"/proc/sys/fs/binfmt_misc")
+    let m = own(b"mount ")
+    m.push_bytes(d)
+    m.push_str(" failed")
+    if !step(mut c, step_mount(b"binfmt_misc", d, b"binfmt_misc", 14), m, 1) { return false }
+    let .Some(r) = rule else { return true }
+    d.push_str("/register")
+    m = own(b"write failed ")
+    m.push_bytes(d)
+    step(mut c, step_write(d, r), m, 1)
+}
+
+priv fn unshare_own(mut c: Ctx, path: str, inner: u64, outer: u64) -> bool needs { Sys, std.os.Libc } {
+    let t = std.bytes.Bytes.new()
+    unshare_line(mut t, SpaceMap { inner, outer, count: 1 }, ' ')
+    let m = own(b"write failed ")
+    m.push_str(path)
+    step(mut c, step_write(path, t), m, 1)
+}
+
+priv fn unshare_line(mut t: std.bytes.Bytes, m: SpaceMap, gap: u8) {
+    t.push_u64(m.inner)
+    t.push_byte(gap)
+    t.push_u64(m.outer)
+    t.push_byte(gap)
+    t.push_u64(m.count)
+}
+
+/// One range, or all that a word stands for. False after a complaint.
+priv fn unshare_range(mut c: Ctx, mut list: Vec<SpaceMap>, text: [u8], group: bool, euid: u64) -> bool needs { Sys, std.os.Libc } {
+    if std.bytes.eq(text, b"all") {
+        // Everybody who is there keeps the number.
+        let path = if group { "/proc/self/gid_map" } else { "/proc/self/uid_map" }
+        let .Some(d) = step_read(HERE, path) else { c.complain(if group { "cannot read /proc/self/gid_map" } else { "cannot read /proc/self/uid_map" }, 0); return false }
+        let at: u64 = 0
+        while at < d.len() {
+            let w: [u64; 3] = [0, 0, 0]
+            for k in 0..3 {
+                while at < d.len() && d.byte(at) == ' ' { at += 1 }
+                let end = lines_digits(d, at)
+                w[k] = count_of(d.view_range(at, end)) ?? 0
+                at = end
+            }
+            at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+            if w[2] > 0 { list.push(SpaceMap { inner: w[0], outer: w[0], count: w[2] }) }
+        }
+        return true
+    }
+    let auto = std.bytes.eq(text, b"auto")
+    if auto || std.bytes.eq(text, b"subids") {
+        let path = if group { "/etc/subgid" } else { "/etc/subuid" }
+        let users: Vec<IdEntry> = []
+        if !accounts(mut c, mut users, false) { return false }
+        let name = std.bytes.Bytes.new()
+        let number = std.bytes.Bytes.new()
+        number.push_u64(euid)
+        for e in users { if name.len() == 0 && e.number == euid { name = e.name.clone() } }
+        let d = step_read(HERE, path) ?? std.bytes.Bytes.new()
+        let at: u64 = 0
+        while at < d.len() {
+            let end = std.bytes.find_byte(d, at, d.len(), '\n')
+            let one = std.bytes.find_byte(d, at, end, ':')
+            let two = if one < end { std.bytes.find_byte(d, one + 1, end, ':') } else { end }
+            if two < end {
+                let who = d.view_range(at, one)
+                let from = count_of(d.view_range(one + 1, two)) ?? 0
+                let count = count_of(d.view_range(two + 1, end)) ?? 0
+                if (name.len() > 0 && std.bytes.eq(who, name) || std.bytes.eq(who, number)) && count > 0 && from + count <= 1u64 << 32 {
+                    list.push(SpaceMap { inner: if auto { 0 } else { from }, outer: from, count })
+                    return true
+                }
+            }
+            at = end + 1
+        }
+        let m = own(b"no line matching user \"")
+        m.push_bytes(if name.len() > 0 { name.view_of() } else { number.view_of() })
+        m.push_str("\" in ")
+        m.push_str(path)
+        c.complain(m, 0)
+        return false
+    }
+    // The old way has commas, and the outer number first.
+    let old = std.bytes.find_byte(text, 0, text.len(), ',') < text.len()
+    let w: [u64; 3] = [0, 0, 0]
+    let at: u64 = 0
+    let good = true
+    for k in 0..3 {
+        let end = if at <= text.len() { std.bytes.find_byte(text, at, text.len(), if old { ',' } else { ':' }) } else { at }
+        if at >= text.len() || end == at || lines_digits(text, at) != end || (k == 2) != (end == text.len()) { good = false; break }
+        w[k] = count_of(text[at..end]) ?? std.u64.MAX
+        if w[k] > 0xffff_ffff { good = false; break }
+        at = end + 1
+    }
+    if !good || w[0] + w[2] > 1u64 << 32 || w[1] + w[2] > 1u64 << 32 { let _ = step_no(mut c, "invalid mapping '", text, "'"); return false }
+    if w[2] > 0 { list.push(if old { SpaceMap { inner: w[1], outer: w[0], count: w[2] } } else { SpaceMap { inner: w[0], outer: w[1], count: w[2] } }) }
+    true
+}
+
+/// The ranges without the one number in there and the one out here that `--map-user` or its like has taken. That comes first.
+priv fn unshare_maps(list: Vec<SpaceMap>, single: Option<u64>, outer: u64) -> Vec<SpaceMap> {
+    let .Some(inner) = single else { return list.clone() }
+    let all: Vec<SpaceMap> = [SpaceMap { inner, outer, count: 1 }]
+    for m in list {
+        let i = m.inner
+        let o = m.outer
+        loop {
+            if i == inner { i += 1 }
+            if o == outer { o += 1 }
+            let left = m.inner + m.count
+            let n = if left > i { left - i } else { 0 }
+            left = m.outer + m.count
+            if left <= o { n = 0 } else if left - o < n { n = left - o }
+            if inner > i && inner - i < n { n = inner - i }
+            if outer > o && outer - o < n { n = outer - o }
+            if n == 0 { break }
+            all.push(SpaceMap { inner: i, outer: o, count: n })
+            i += n
+            o += n
+            continue()
+        }
+    }
+    all
+}
+
+/// What the helper does, in two parts: the namespace of processes is only there once one runs in it.
+priv fn unshare_help(mut c: Ctx, u: Unshare, parent: i64, go: Turn, back: Turn) needs { Sys, std.os.Libc } {
+    c.status = 1
+    if !go.wait(mut c) { return }
+    if u.users.len() > 0 && !unshare_ranges(mut c, parent, "uid_map", "newuidmap", unshare_maps(u.users, u.user, u.euid), u.euid) { return }
+    if u.groups.len() > 0 && !unshare_ranges(mut c, parent, "gid_map", "newgidmap", unshare_maps(u.groups, u.group, u.egid), u.euid) { return }
+    for k in 0..8 { if k != SPACE_PID && u.files[k].len() > 0 && !unshare_keep(mut c, space_path(parent, k), u.files[k]) { return } }
+    if !back.pass(mut c) { return }
+    if u.files[SPACE_PID].len() > 0 {
+        if !go.wait(mut c) { return }
+        if !unshare_keep(mut c, proc_path(parent, "ns/pid_for_children"), u.files[SPACE_PID]) || !back.pass(mut c) { return }
+    }
+    c.status = 0
+}
+
+priv fn unshare_keep(mut c: Ctx, from: [u8], to: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let m = own(b"mount ")
+    m.push_bytes(from)
+    m.push_str(" on ")
+    m.push_bytes(to)
+    m.push_str(" failed")
+    step(mut c, step_mount(from, to, b"", 4096), m, 1)
+}
+
+/// Root writes the map. Others need a program that looks up which numbers are theirs.
+priv fn unshare_ranges(mut c: Ctx, parent: i64, file: str, program: str, maps: Vec<SpaceMap>, euid: u64) -> bool needs { Sys, std.os.Libc } {
+    if euid == 0 {
+        let t = std.bytes.Bytes.new()
+        for m in maps { unshare_line(mut t, m, ' '); t.push_byte('\n') }
+        let path = proc_path(parent, file)
+        let m = own(b"write failed ")
+        m.push_bytes(path)
+        return step(mut c, step_write(path, t), m, 1)
+    }
+    let words: Vec<std.bytes.Bytes> = [own(program), std.bytes.Bytes.new()]
+    words[1].push_i64(parent)
+    for m in maps { for n in [m.inner, m.outer, m.count] { let w = std.bytes.Bytes.new(); w.push_u64(n); words.push(move w) } }
+    let pid = step_fork(mut c)
+    if pid < 0 { return false }
+    if pid == 0 {
+        let code = launch_become(words[0], words, 0, .None, env_get("PATH\0"))
+        launch_failed(mut c, "failed to execute ", words[0], code)
+        Sys.sys_exit(c.status.to_i32())
+    }
+    let status = step_wait(mut c, pid, false)
+    if status == 0 { return true }
+    c.status = if status & 0x7f == 0 { ((status >> 8) & 0xff).to_u8() } else { 1 }
+    false
+}
+
+// nsenter
+
+priv const NSENTER_HELP: str = "Usage: nsenter [OPTION]... [PROGRAM [WORD]...]\nRun PROGRAM, or a shell, in the namespaces of another process. If a step fails, it doesn't start.\n\n  -t, --target=PID  whose; -a, --all  all that differ from ours\n  -m, --mount; -u, --uts; -i, --ipc; -n, --net; -p, --pid; -U, --user; -C, --cgroup; -T, --time  which ones; =FILE gives another\n  -N, --net-socket=FD  the network of a socket PID has open; --user-parent  the user namespace around it\n  -S, --setuid=UID; -G, --setgid=GID  who to be, or follow: in a user namespace root unless told\n      --preserve-credentials  don't change that; --keep-caps  keep the rights of the user namespace\n  -r, --root[=DIR]; -w, --wd[=DIR]  those of PID, or DIR as it is out here; -W, --wdns=DIR  DIR as it is in there\n  -e, --env  PID's environment; -c, --join-cgroup; -F, --no-fork  don't make a child for -p; -Z, --follow-context\n"
+
+pub fn nsenter(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "all", takes: .Nothing, id: 'a' }, Long { name: "target", takes: .Value, id: 't' },
+        Long { name: "mount", takes: .Maybe, id: 'm' }, Long { name: "uts", takes: .Maybe, id: 'u' }, Long { name: "ipc", takes: .Maybe, id: 'i' },
+        Long { name: "net", takes: .Maybe, id: 'n' }, Long { name: "net-socket", takes: .Value, id: 'N' }, Long { name: "pid", takes: .Maybe, id: 'p' },
+        Long { name: "user", takes: .Maybe, id: 'U' }, Long { name: "user-parent", takes: .Nothing, id: '1' }, Long { name: "cgroup", takes: .Maybe, id: 'C' },
+        Long { name: "time", takes: .Maybe, id: 'T' }, Long { name: "setuid", takes: .Value, id: 'S' }, Long { name: "setgid", takes: .Value, id: 'G' },
+        Long { name: "root", takes: .Maybe, id: 'r' }, Long { name: "wd", takes: .Maybe, id: 'w' }, Long { name: "wdns", takes: .Maybe, id: 'W' },
+        Long { name: "env", takes: .Nothing, id: 'e' }, Long { name: "no-fork", takes: .Nothing, id: 'F' }, Long { name: "join-cgroup", takes: .Nothing, id: 'c' },
+        Long { name: "preserve-credentials", takes: .Nothing, id: '2' }, Long { name: "keep-caps", takes: .Nothing, id: '3' },
+        Long { name: "follow-context", takes: .Nothing, id: 'Z' }, Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' },
+    ]
+    let shorts: [u8] = b"+am::u::i::n::N:p::C::U::T::S:G:r::w::W::t:eFcZhV"
+    let p = demand_part(c, 1, shorts, longs)
+    let target: i64 = 0
+    let all = false
+    let want: [bool; 8] = [false; 8]
+    let files: Vec<std.bytes.Bytes> = []
+    for _ in 0..8 { files.push(std.bytes.Bytes.new()) }
+    let socket: Option<u64> = .None
+    let around = false
+    let uid: Option<u64> = .None
+    let gid: Option<u64> = .None
+    let follow: [bool; 2] = [false, false]
+    let places: [Option<std.bytes.Bytes>; 3] = [.None, .None, .None]
+    let vars = false
+    let single = false
+    let join = false
+    let preserve = false
+    let keep = false
+    let context = false
+    for h in p.hits {
+        let v = h.value.clone() ?? std.bytes.Bytes.new()
+        // `-u=FILE` is often meant like `--uts=FILE`.
+        if h.value.is_some() && v.len() > 0 && v.byte(0) == '=' && h.id != 't' && h.id != 'S' && h.id != 'G' && h.id != 'N' { v.consume(1) }
+        match h.id {
+            'a' => { all = true }
+            't' | 'N' => {
+                let code: i32 = 0
+                let .Some(n) = plain_number(v, 0x7fff_ffff, mut code) else {
+                    c.complain(unshare_about(if h.id == 't' { "failed to parse pid: '" } else { "failed to parse file descriptor: '" }, v), code)
+                    return true
+                }
+                if h.id == 't' { target = n.to_i64() } else { socket = .Some(n); want[4] = true }
+            }
+            '1' => { around = true }
+            'S' => { follow[0] = std.bytes.eq(v, b"follow"); if !follow[0] { uid = step_id(mut c, "uid", v, false); if uid is .None { return true } } }
+            'G' => { follow[1] = std.bytes.eq(v, b"follow"); if !follow[1] { gid = step_id(mut c, "gid", v, false); if gid is .None { return true } } }
+            'r' => { places[0] = .Some(move v) }
+            'w' => { places[1] = .Some(move v) }
+            'W' => { places[2] = .Some(move v) }
+            'e' => { vars = true }
+            'F' => { single = true }
+            'c' => { join = true }
+            '2' => { preserve = true }
+            '3' => { keep = true }
+            'Z' => { context = true }
+            'h' => { c.put(NSENTER_HELP); return true }
+            'V' => { c.put(b"nsenter (bcore)\n"); return true }
+            _ => for k in 0..8 { if SPACE_IDS[k] == h.id { want[k] = true; if v.len() > 0 { files[k] = v.clone() } } }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, NSENTER_HELP, 1) }
+    if places[1].is_some() && places[2].is_some() { c.complain("mutually exclusive arguments: --wdns --wd", 0); return true }
+
+    // Everything is opened out here, before anything changes.
+    let lost = all || socket.is_some() || follow[0] || follow[1] || join || context
+    for k in 0..8 { if want[k] && files[k].len() == 0 { lost = true } }
+    for k in 0..2 { if places[k] is .Some(d) && d.len() == 0 { lost = true } }
+    if target == 0 && lost { c.complain("no target PID specified", 0); return true }
+    if vars && target == 0 { c.complain("neither filename nor target pid supplied for environ", 0); return true }
+    let home: i32 = -1
+    if target > 0 {
+        // All of the target's files are looked up from here, so that they stay its own if it ends and another takes its number.
+        home = files_open(HERE, proc_path(target, ""), O_RDONLY | O_DIRECTORY, 0)
+    }
+    let spaces: [i32; 8] = [-1; 8]
+    let any = false
+    for k in 0..8 {
+        if files[k].len() > 0 {
+            spaces[k] = files_open(HERE, files[k], O_RDONLY, 0)
+            if !step(mut c, spaces[k].to_i64(), named_plain("cannot open ", files[k]), 1) { return true }
+        } else if k == 4 && socket is .Some(n) {
+            spaces[k] = nsenter_socket(mut c, target, n)
+            if spaces[k] < 0 { return true }
+        } else if want[k] || all {
+            let name = own(b"ns/")
+            name.push_str(SPACE_NAMES[k])
+            let fd = if home < 0 { home } else { files_open(home, name, O_RDONLY, 0) }
+            let path = space_path(target, k)
+            // A kernel without this kind has nothing to enter. Without even one for users, nobody knows what is missing.
+            if !want[k] && k != SPACE_USER && fd == -ENOENT && path_info(space_path(Sys.sys_identity(39, 0), k)) is .None { continue() }
+            if !step(mut c, fd.to_i64(), named_plain("cannot open ", path), 1) { return true }
+            if !want[k] && k == SPACE_USER {
+                // Where we are already, we can't go.
+                if file_info(fd) is .Some(a) && path_info(space_path(Sys.sys_identity(39, 0), k)) is .Some(b) && a.dev == b.dev && a.ino == b.ino { let _ = Sys.sys_close(fd); any = true; continue() }
+            }
+            spaces[k] = fd
+        }
+        if spaces[k] >= 0 { any = true }
+    }
+    if around {
+        let from = spaces[SPACE_USER]
+        if from < 0 && home >= 0 { from = files_open(home, "ns/user", O_RDONLY, 0); if !step(mut c, from.to_i64(), named_plain("cannot open ", space_path(target, SPACE_USER)), 1) { return true } }
+        for k in 0..8 { if from < 0 { from = spaces[k] } }
+        if from < 0 { c.complain("no target PID specified", 0); return true }
+        let fd = ask(16, from.to_u64(), 0xb701, 0, 0, 0)
+        if !step(mut c, fd, "failed to open parent ns of user ns", 1) { return true }
+        spaces[SPACE_USER] = fd.to_i32()
+        any = true
+    }
+    let roots: [i32; 2] = [-1, -1]
+    for k in 0..2 {
+        if places[k] is .Some(d) {
+            let name = if k == 0 { "root" } else { "cwd" }
+            roots[k] = if d.len() > 0 { files_open(HERE, d, O_RDONLY, 0) } else if home < 0 { home } else { files_open(home, name, O_RDONLY, 0) }
+            if !step(mut c, roots[k].to_i64(), named_plain("cannot open ", if d.len() > 0 { d.clone() } else { proc_path(target, name) }), 1) { return true }
+        }
+    }
+    if !any { c.complain("no namespace specified", 0); return true }
+    let list: Option<Vec<std.bytes.Bytes>> = .None
+    if vars {
+        let .Some(text) = step_read(home, "environ") else { c.complain(named_plain("cannot read ", proc_path(target, "environ")), 0); return true }
+        let all_vars: Vec<std.bytes.Bytes> = []
+        let at: u64 = 0
+        while at < text.len() {
+            let end = std.bytes.find_byte(text, at, text.len(), 0)
+            if end > at { all_vars.push(own(text.view_range(at, end))) }
+            at = end + 1
+        }
+        list = .Some(move all_vars)
+    }
+    let procs: i32 = -1
+    if join {
+        let text = step_read(home, "cgroup") ?? std.bytes.Bytes.new()
+        let at = std.bytes.find(text, 0, text.len(), b"0::")
+        if at >= text.len() { c.complain("failed to get cgroup path", 0); return true }
+        let path = own(b"/sys/fs/cgroup")
+        path.push_bytes(text.view_range(at + 3, std.bytes.find_byte(text, at, text.len(), '\n')))
+        path.push_str("/cgroup.procs")
+        procs = files_open(HERE, path, O_WRONLY | O_APPEND, 0)
+        if !step(mut c, procs.to_i64(), named_plain("cannot open ", path), 1) { return true }
+    }
+    if context && !nsenter_context(mut c, home) { return true }
+
+    let inside = spaces[SPACE_USER] >= 0
+    if inside && !preserve {
+        if uid is .None && !follow[0] { uid = .Some(0) }
+        if gid is .None && !follow[1] { gid = .Some(0) }
+    }
+    // The other groups go while we may still do that: in there it can be forbidden.
+    let dropped = inside && !preserve && (gid.is_some() || follow[1]) && ask(116, 0, 0, 0, 0, 0) == 0
+    // What belongs to us out here is entered with the rights from out here, the rest with those from in there.
+    for round in 0..2 {
+        for k in 1..8 {
+            if spaces[k] < 0 { continue }
+            let got = ask(308, spaces[k].to_u64(), SPACE_BITS[k], 0, 0, 0)
+            if got == -1 && round == 0 && inside { continue }
+            if !step(mut c, got, nsenter_about(k), 1) { return true }
+            let _ = Sys.sys_close(spaces[k])
+            spaces[k] = -1
+        }
+        if round == 0 && inside && !step(mut c, ask(308, spaces[SPACE_USER].to_u64(), SPACE_BITS[SPACE_USER], 0, 0, 0), nsenter_about(SPACE_USER), 1) { return true }
+    }
+    if roots[0] >= 0 {
+        if !step(mut c, ask(81, roots[0].to_u64(), 0, 0, 0, 0), "change directory by root file descriptor failed", 1) { return true }
+        if !step(mut c, step_chroot(b"."), "chroot failed", 1) { return true }
+        if !step(mut c, step_chdir(b"/"), "cannot change directory to /", 1) { return true }
+    }
+    if places[2] is .Some(d) && d.len() > 0 && !step(mut c, step_chdir(d), named_plain("cannot open ", d), 1) { return true }
+    if roots[1] >= 0 && !step(mut c, ask(81, roots[1].to_u64(), 0, 0, 0, 0), "change directory by working directory file descriptor failed", 1) { return true }
+    if procs >= 0 {
+        let t = std.bytes.Bytes.new()
+        t.push_i64(Sys.sys_identity(39, 0))
+        let code: i32 = try { write_all(procs, t)?; 0 } catch { std.os.Errno { code } => code }
+        if !step(mut c, 0 - code.to_i64(), "write cgroup.procs failed", 1) { return true }
+    }
+    if follow[0] || follow[1] {
+        // Who the target is, as it is called in there.
+        let who = cp_look_fd(home)
+        if !step(mut c, 0 - who.code.to_i64(), "cannot read the target's owner", 1) { return true }
+        if follow[0] { uid = .Some(who.uid) }
+        if follow[1] { gid = .Some(who.gid) }
+    }
+    if (want[SPACE_PID] || all && target > 0) && !single && nsenter_moved() {
+        let _ = Sys.sys_signal(SIGCHLD, 0)
+        let pid = step_fork(mut c)
+        if pid < 0 { return true }
+        if pid > 0 { step_end(mut c, step_wait(mut c, pid, true)); return true }
+    }
+    if !step_become(mut c, uid, gid, dropped, keep && inside) { return true }
+    step_start(mut c, p.rest, list)
+    true
+}
+
+/// Whether our children are to live in another namespace than we do.
+priv fn nsenter_moved() -> bool needs { Sys, std.os.Libc } {
+    let a = path_info("/proc/self/ns/pid")
+    let b = path_info("/proc/self/ns/pid_for_children")
+    if a is .Some(x) && b is .Some(y) { return x.ino != y.ino || x.dev != y.dev }
+    true
+}
+
+priv fn nsenter_about(k: u64) -> std.bytes.Bytes {
+    let m = own(b"reassociate to namespace 'ns/")
+    m.push_str(SPACE_NAMES[k])
+    m.push_str("' failed")
+    m
+}
+
+priv fn named_plain(before: str, name: [u8]) -> std.bytes.Bytes { let m = own(before); m.push_bytes(name); m }
+
+/// The network of a socket that the target has open.
+priv fn nsenter_socket(mut c: Ctx, target: i64, fd: u64) -> i32 needs { Sys, std.os.Libc } {
+    let who = ask(434, target.to_u64(), 0, 0, 0, 0)
+    if !step(mut c, who, "pidfd_open failed", 1) { return -1 }
+    let copy = ask(438, who.to_u64(), fd, 0, 0, 0)
+    let m = own(b"pidfd_getfd of ")
+    m.push_u64(fd)
+    if !step(mut c, copy, m, 1) { return -1 }
+    let got = ask(16, copy.to_u64(), 0x894c, 0, 0, 0)
+    let _ = Sys.sys_close(copy.to_i32())
+    let _ = Sys.sys_close(who.to_i32())
+    if step(mut c, got, "ioctl(SIOCGSKNS) failed", 1) { got.to_i32() } else { -1 }
+}
+
+/// The program is to run in the security context of the target. Without SELinux there is none.
+priv fn nsenter_context(mut c: Ctx, home: i32) -> bool needs { Sys, std.os.Libc } {
+    if path_info("/sys/fs/selinux/enforce") is .None { return true }
+    let text = step_read(home, "attr/current")
+    let .Some(t) = text else { c.complain("failed to get the target's SELinux context", 0); return false }
+    step(mut c, step_write("/proc/self/attr/exec", t), "failed to set the SELinux context", 1)
+}

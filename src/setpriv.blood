@@ -1,0 +1,513 @@
+/// `setpriv`: runs a program with other rights. As in `unshare`, a step that fails ends the tool before the program starts.
+namespace bcore
+
+priv const CAP_NAMES: [str; 41] = ["chown", "dac_override", "dac_read_search", "fowner", "fsetid", "kill", "setgid", "setuid", "setpcap", "linux_immutable", "net_bind_service", "net_broadcast", "net_admin", "net_raw", "ipc_lock", "ipc_owner", "sys_module", "sys_rawio", "sys_chroot", "sys_ptrace", "sys_pacct", "sys_admin", "sys_boot", "sys_nice", "sys_resource", "sys_time", "sys_tty_config", "mknod", "lease", "audit_write", "audit_control", "setfcap", "mac_override", "mac_admin", "syslog", "wake_alarm", "block_suspend", "audit_read", "perfmon", "bpf", "checkpoint_restore"]
+/// The bits that say what root and a change of users are worth, from the lowest on. The fifth, `keep_caps`, ends with the start of a program.
+priv const SECURE_NAMES: [str; 6] = ["noroot", "noroot_locked", "no_setuid_fixup", "no_setuid_fixup_locked", "keep_caps", "keep_caps_locked"]
+/// What Landlock can forbid, from the lowest bit on.
+priv const LAND_NAMES: [str; 15] = ["execute", "write-file", "read-file", "read-dir", "remove-dir", "remove-file", "make-char", "make-dir", "make-reg", "make-sock", "make-fifo", "make-block", "make-sym", "refer", "truncate"]
+priv const LAND_ALL: u64 = 0x7fff
+
+priv const SETPRIV_HELP: str = "Usage: setpriv [OPTION]... PROGRAM [WORD]...\n       setpriv --dump | --list-caps\nRun PROGRAM with other rights. If a step fails, it doesn't start and the status is 127.\n\n  -d, --dump  show the rights there are; twice shows more\n      --reuid=USER, --ruid=USER, --euid=USER; --regid=GROUP, --rgid=GROUP, --egid=GROUP\n      --clear-groups, --keep-groups, --init-groups, --groups=GROUP,...  one of them has to go with a new group\n      --nnp, --no-new-privs  nothing it starts gains rights\n      --inh-caps=LIST; --ambient-caps=LIST; --bounding-set=LIST  +NAME or -NAME, with commas between; all is every one\n      --securebits=LIST  +NAME or -NAME: noroot, noroot_locked, no_setuid_fixup, no_setuid_fixup_locked, keep_caps_locked\n      --pdeathsig=keep|clear|SIGNAL; --ptracer=PID|any|none; --selinux-label=LABEL; --apparmor-profile=NAME\n      --landlock-access=fs[:RIGHT,...]  forbid these; --landlock-rule=path-beneath:RIGHT,...:PATH  but not under PATH\n        execute write-file read-file read-dir remove-dir remove-file make-char make-dir make-reg make-sock make-fifo make-block make-sym refer truncate\n      --seccomp-filter=FILE  a filter for system calls; --reset-env  only TERM stays, and what the new user's login needs\n"
+
+/// The capabilities of this process.
+pub struct Caps { effective: u64 = 0, permitted: u64 = 0, inheritable: u64 = 0 }
+
+pub fn Caps.load(mut k: Caps) -> i64 needs { Sys, std.os.Libc } {
+    let head: [u32; 2] = [0x2008_0522, 0]
+    let w: [u32; 6] = [0; 6]
+    let got = try { Sys.sys_any_words(125, mut head, mut w)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+    k.effective = w[0].to_u64() | w[3].to_u64() << 32
+    k.permitted = w[1].to_u64() | w[4].to_u64() << 32
+    k.inheritable = w[2].to_u64() | w[5].to_u64() << 32
+    got
+}
+
+pub fn Caps.store(k: Caps) -> i64 needs { Sys, std.os.Libc } {
+    let head: [u32; 2] = [0x2008_0522, 0]
+    let low: u64 = 0xffff_ffff
+    let w: [u32; 6] = [(k.effective & low).to_u32(), (k.permitted & low).to_u32(), (k.inheritable & low).to_u32(), (k.effective >> 32).to_u32(), (k.permitted >> 32).to_u32(), (k.inheritable >> 32).to_u32()]
+    try { Sys.sys_any_words(126, mut head, mut w)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+}
+
+/// The capabilities that the kernel knows, which are those it can answer for, and the ones that `op` finds set. `known` is 0 if
+/// it doesn't answer: it mustn't look as if there were fewer.
+priv fn caps_asked(op: u64, what: u64, mut known: u64) -> u64 needs { Sys, std.os.Libc } {
+    let set: u64 = 0
+    known = 0
+    for k in 0..64 {
+        let got = if what == 0 { ask(157, op, k, 0, 0, 0) } else { ask(157, op, what, k, 0, 0) }
+        if got < 0 { if got != -22 { known = 0; return 0 }; break }
+        known |= 1u64 << k
+        if got > 0 { set |= 1u64 << k }
+    }
+    set
+}
+
+priv fn cap_name(k: u64) -> std.bytes.Bytes {
+    if k < 41 { return own(CAP_NAMES[k]) }
+    let b = own(b"cap_")
+    b.push_u64(k)
+    b
+}
+
+priv fn bits_shown(mut c: Ctx, title: str, set: u64, kind: u8) needs { Sys, std.os.Libc } {
+    c.put(title)
+    let first = true
+    for k in 0..64 {
+        if set >> k & 1 == 0 { continue }
+        if !first { c.put(b",") }
+        first = false
+        if kind == 'c' { c.put(cap_name(k)) } else if k < 6 { c.put(SECURE_NAMES[k]) } else { let b = own(b"0x"); hex_push(mut b, 1u64 << k); c.put(b) }
+    }
+    c.put(if first { "[none]\n" } else { "\n" })
+}
+
+priv fn hex_push(mut b: std.bytes.Bytes, n: u64) {
+    let at: u64 = 60
+    while at > 0 && n >> at == 0 { at -= 4 }
+    loop {
+        b.push_byte(HEX_LOW.byte(n >> at & 15))
+        if at == 0 { break }
+        at -= 4
+        continue()
+    }
+}
+priv const HEX_LOW: str = "0123456789abcdef"
+
+priv fn setpriv_dump(mut c: Ctx, more: bool) needs { Sys, std.os.Libc } {
+    let t = std.bytes.Bytes.new()
+    for x in [("uid: ", 102i64), ("euid: ", 107i64), ("gid: ", 104i64), ("egid: ", 108i64)] { t.push_str(x.0); t.push_i64(Sys.sys_identity(x.1, 0)); t.push_byte('\n') }
+    t.push_str("Supplementary groups: ")
+    let none: [u32; 1] = [0]
+    let count = Sys.sys_groups(115, 0, mut none)
+    let ids: [u32; 1024] = [0; 1024]
+    let n = if count > 1024 { 0 } else { Sys.sys_groups(115, 1024, mut ids) }
+    for k in 0..(if n > 0 { n.to_u64() } else { 0 }) { if k > 0 { t.push_byte(',') }; t.push_u64(ids[k].to_u64()) }
+    if count == 0 { t.push_str("[none]") } else if n <= 0 { t.push_str("[error]") }
+    t.push_str("\nno_new_privs: ")
+    let nnp = ask(157, 39, 0, 0, 0, 0)
+    if nnp < 0 { t.push_str("[error]") } else { t.push_i64(nnp) }
+    t.push_byte('\n')
+    c.put(t)
+    let caps = Caps {}
+    let code = caps.load()
+    if code < 0 { c.complain("getting the capabilities failed", (0 - code).to_i32()) }
+    if more {
+        bits_shown(mut c, "Effective capabilities: ", caps.effective, 'c')
+        bits_shown(mut c, "Permitted capabilities: ", caps.permitted, 'c')
+    }
+    bits_shown(mut c, "Inheritable capabilities: ", caps.inheritable, 'c')
+    let known: u64 = 0
+    let set = caps_asked(47, 1, mut known)
+    if known == 0 { c.put(b"Ambient capabilities: [unsupported]\n") } else { bits_shown(mut c, "Ambient capabilities: ", set, 'c') }
+    bits_shown(mut c, "Capability bounding set: ", caps_asked(23, 0, mut known), 'c')
+    let bits = ask(157, 27, 0, 0, 0, 0)
+    if bits < 0 { c.put(b"Securebits: [unknown]\n") } else { bits_shown(mut c, "Securebits: ", bits.to_u64(), 's') }
+    let sig: [i32; 1] = [0]
+    c.put(b"Parent death signal: ")
+    if Sys.sys_prctl_get(2, mut sig) != 0 { c.put(b"[unknown]\n") } else if sig[0] == 0 { c.put(b"[none]\n") } else { let m = sig_name(sig[0]); m.push_byte('\n'); c.put(m) }
+}
+
+/// A list with a plus or a minus before each name. Answers which bits come and which go.
+priv fn setpriv_bits(mut c: Ctx, text: [u8], kind: u8, mut plus: u64, mut minus: u64) -> bool needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    loop {
+        let end = if at <= text.len() { std.bytes.find_byte(text, at, text.len(), ',') } else { at }
+        if at >= text.len() || end == at || text[at] != '+' && text[at] != '-' { c.complain(if kind == 'c' { "bad capability string" } else { "bad securebits string" }, 0); return false }
+        let word = text[at + 1..end]
+        let bits: u64 = 0
+        if std.bytes.eq(word, b"all") {
+            bits = std.u64.MAX
+            if kind != 'c' {
+                // All of them would turn on some that don't go together.
+                if text[at] == '+' { c.complain("+all securebits is not allowed", 0); return false }
+                bits = 0x2f
+            }
+        } else if kind == 'c' {
+            let low = std.bytes.Bytes.new()
+            for b in word { low.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+            for k in 0..41 { if std.bytes.eq(low, CAP_NAMES[k]) { bits = 1u64 << k } }
+            if bits == 0 && std.bytes.starts_with(low, b"cap_") && low.len() > 4 && low.len() < 7 && lines_digits(low, 4) == low.len() {
+                let n = count_of(low.view_range(4, low.len())) ?? 64
+                if n < 64 && ask(157, 23, n, 0, 0, 0) >= 0 { bits = 1u64 << n }
+            }
+        } else {
+            for k in 0..6 { if std.bytes.eq(word, SECURE_NAMES[k]) { bits = 1u64 << k } }
+            if bits == 16 { c.complain("adjusting keep_caps does not make sense", 0); return false }
+        }
+        if bits == 0 { return !if kind == 'c' { step_no(mut c, "unknown capability \"", word, "\"") } else { c.complain("unrecognized securebit", 0); true } }
+        if text[at] == '+' { plus |= bits; minus &= bits ^ std.u64.MAX } else { minus |= bits; plus &= bits ^ std.u64.MAX }
+        if end == text.len() { return true }
+        at = end + 1
+        continue()
+    }
+}
+
+/// Names of what Landlock can forbid. None of them stand for all.
+priv fn setpriv_land(mut c: Ctx, text: [u8]) -> u64 needs { Sys, std.os.Libc } {
+    if text.len() == 0 { return LAND_ALL }
+    let set: u64 = 0
+    let at: u64 = 0
+    while at <= text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), ',')
+        let bit: u64 = 0
+        for k in 0..15 { if std.bytes.eq(text[at..end], LAND_NAMES[k]) { bit = 1u64 << k } }
+        if bit == 0 { let _ = step_no(mut c, "could not parse landlock fs access: ", text[at..end], ""); return 0 }
+        set |= bit
+        at = end + 1
+    }
+    set
+}
+
+priv struct LandRule { allowed: u64, fd: i32 }
+
+/// What to do with a set of capabilities, if anything.
+priv struct CapChange { given: bool = false, plus: u64 = 0, minus: u64 = 0 }
+
+priv fn CapChange.on(x: CapChange, had: u64, known: u64) -> u64 { (had & (x.minus ^ std.u64.MAX) | x.plus) & known }
+
+pub fn setpriv(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "dump", takes: .Nothing, id: 'd' }, Long { name: "nnp", takes: .Nothing, id: 'n' }, Long { name: "no-new-privs", takes: .Nothing, id: 'n' },
+        Long { name: "inh-caps", takes: .Value, id: '0' }, Long { name: "ambient-caps", takes: .Value, id: '1' }, Long { name: "bounding-set", takes: .Value, id: '2' },
+        Long { name: "ruid", takes: .Value, id: '3' }, Long { name: "euid", takes: .Value, id: '4' }, Long { name: "reuid", takes: .Value, id: '5' },
+        Long { name: "rgid", takes: .Value, id: '6' }, Long { name: "egid", takes: .Value, id: '7' }, Long { name: "regid", takes: .Value, id: '8' },
+        Long { name: "clear-groups", takes: .Nothing, id: 'c' }, Long { name: "keep-groups", takes: .Nothing, id: 'k' }, Long { name: "init-groups", takes: .Nothing, id: 'i' },
+        Long { name: "groups", takes: .Value, id: 'g' }, Long { name: "list-caps", takes: .Nothing, id: 'l' }, Long { name: "securebits", takes: .Value, id: 's' },
+        Long { name: "pdeathsig", takes: .Value, id: 'p' }, Long { name: "ptracer", takes: .Value, id: 't' }, Long { name: "selinux-label", takes: .Value, id: 'S' },
+        Long { name: "apparmor-profile", takes: .Value, id: 'A' }, Long { name: "landlock-access", takes: .Value, id: 'L' }, Long { name: "landlock-rule", takes: .Value, id: 'R' },
+        Long { name: "seccomp-filter", takes: .Value, id: 'f' }, Long { name: "reset-env", takes: .Nothing, id: 'e' },
+        Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' },
+    ]
+    let p = demand_part(c, 1, b"+dhV", longs)
+    let dumps: u64 = 0
+    let lists = false
+    let others: u64 = 0
+    let seen: u64 = 0
+    let nnp = false
+    let caps: [CapChange; 3] = [CapChange {}, CapChange {}, CapChange {}]
+    let ids: [Option<u64>; 4] = [.None, .None, .None, .None]
+    let way: u8 = 0
+    let ways: u64 = 0
+    let gids: Vec<u32> = []
+    let secure = CapChange {}
+    let death: Option<i32> = .None
+    let tracer: Option<u64> = .None
+    let label: Option<std.bytes.Bytes> = .None
+    let profile: Option<std.bytes.Bytes> = .None
+    let forbid: u64 = 0
+    let rules: Vec<LandRule> = []
+    let filter: Option<std.bytes.Bytes> = .None
+    let reset = false
+    for h in p.hits {
+        let v = h.value.clone() ?? std.bytes.Bytes.new()
+        if h.id != 'd' && h.id != 'l' { others += 1 }
+        // Twice would mean that one of them is lost.
+        let single: str = match h.id {
+            'n' => "no-new-privs", '0' => "inh-caps", '1' => "ambient-caps", '2' => "bounding-set", 'c' => "clear-groups", 'k' => "keep-groups", 'i' => "init-groups", 'g' => "groups",
+            's' => "securebits", 'p' => "keep-pdeathsig", 't' => "ptracer", 'S' => "selinux-label", 'A' => "apparmor-profile", 'f' => "secccomp-filter", 'e' => "reset-env", _ => "",
+        }
+        if single.len() > 0 {
+            let bit = 1u64 << std.bytes.find_byte(b"n012ckigsptSAfe", 0, 15, h.id)
+            if seen & bit != 0 { return step_no(mut c, "duplicate --", if h.id == 'f' { "seccomp-filter" } else { single }, " option") }
+            seen |= bit
+        }
+        match h.id {
+            'd' => { dumps += 1 }
+            'l' => { lists = true }
+            'n' => { nnp = true }
+            'h' => { c.put(SETPRIV_HELP); return true }
+            'V' => { c.put(b"setpriv (bcore)\n"); return true }
+            '0' | '1' | '2' => {
+                let k = (h.id - '0').to_u64()
+                caps[k].given = true
+                let plus: u64 = 0
+                let minus: u64 = 0
+                if !setpriv_bits(mut c, v, 'c', mut plus, mut minus) { return true }
+                caps[k].plus = plus
+                caps[k].minus = minus
+            }
+            's' => {
+                let plus: u64 = 0
+                let minus: u64 = 0
+                if !setpriv_bits(mut c, v, 's', mut plus, mut minus) { return true }
+                secure = CapChange { given: true, plus, minus }
+            }
+            '3' | '4' | '5' | '6' | '7' | '8' => {
+                let k = (h.id - '3').to_u64()
+                let what = ["ruid", "euid", "reuid", "rgid", "egid", "regid"][k]
+                let from: u64 = if k > 2 { 2 } else { 0 }
+                let real = k % 3 != 1
+                let acts = k % 3 != 0
+                if real && ids[from].is_some() || acts && ids[from + 1].is_some() {
+                    return step_no(mut c, "duplicate ", if real && acts { if from == 0 { "ruid or euid" } else { "rgid or egid" } } else { what }, "")
+                }
+                let id = step_id(mut c, what, v, true)
+                if id is .None { return true }
+                if real { ids[from] = id }
+                if acts { ids[from + 1] = id }
+            }
+            'c' | 'k' | 'i' => { way = h.id; ways += 1 }
+            'g' => {
+                way = 'g'
+                ways += 1
+                let names: Vec<IdEntry> = []
+                if !accounts(mut c, mut names, true) { return true }
+                let at: u64 = 0
+                while at <= v.len() {
+                    let end = std.bytes.find_byte(v, at, v.len(), ',')
+                    let w = v.view_range(at, end)
+                    let code: i32 = 0
+                    let found = plain_number(w, 0xffff_fffe, mut code)
+                    for e in names { if found is .None && std.bytes.eq(e.name, w) { found = .Some(e.number) } }
+                    let .Some(n) = found else { return step_no(mut c, "Invalid supplementary group id: '", w, "'") }
+                    gids.push(n.to_u32())
+                    at = end + 1
+                }
+            }
+            'p' => {
+                if std.bytes.eq(v, b"keep") {
+                    // It gets lost with a change of users, so it is ordered again.
+                    let had: [i32; 1] = [0]
+                    if Sys.sys_prctl_get(2, mut had) != 0 { c.complain("get pdeathsig failed", date_errno()); return true }
+                    death = .Some(had[0])
+                } else if std.bytes.eq(v, b"clear") { death = .Some(0) } else { let .Some(s) = step_signal(mut c, v) else { return true }; death = .Some(s) }
+            }
+            't' => {
+                if std.bytes.eq(v, b"any") { tracer = .Some(std.u64.MAX) } else if std.bytes.eq(v, b"none") { tracer = .Some(0) } else {
+                    let code: i32 = 0
+                    let n = plain_number(v, 0x7fff_ffff, mut code)
+                    if n is .Some(x) && x == 0 { n = .None; code = ERANGE_ID }
+                    if n is .None { c.complain(unshare_about("failed to parse ptracer pid: '", v), code); return true }
+                    tracer = n
+                }
+            }
+            'S' => { label = .Some(move v) }
+            'A' => { profile = .Some(move v) }
+            'L' => {
+                // The original takes other kinds than `fs`, and then forbids nothing.
+                let fs = std.bytes.starts_with(v, b"fs:")
+                if !fs && !std.bytes.eq(v, b"fs") { return step_no(mut c, "unknown landlock access: ", v, "") }
+                let set = setpriv_land(mut c, v.view_range(if fs { 3 } else { v.len() }, v.len()))
+                if set == 0 { return true }
+                forbid |= set
+            }
+            'R' => {
+                let kind: [u8] = b"path-beneath:"
+                let end = if std.bytes.starts_with(v, kind) { std.bytes.find_byte(v, kind.len(), v.len(), ':') } else { v.len() }
+                if end >= v.len() { return step_no(mut c, "invalid landlock rule: ", v, "") }
+                let allowed = setpriv_land(mut c, v.view_range(kind.len(), end))
+                if allowed == 0 { return true }
+                let path = own(v.view_range(end + 1, v.len()))
+                let fd = files_open(HERE, path, O_PATH, 0)
+                if !step(mut c, fd.to_i64(), named_plain("could not open file for landlock: ", path), 1) { return true }
+                rules.push(LandRule { allowed, fd })
+            }
+            'f' => { filter = .Some(move v) }
+            _ => { reset = true }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, b"+dhV", longs, SETPRIV_HELP, 1) }
+    if dumps > 0 {
+        if others > 0 || lists || p.rest.len() > 0 { c.complain("--dump is incompatible with all other options", 0); return true }
+        setpriv_dump(mut c, dumps > 1)
+        return true
+    }
+    if lists {
+        if others > 0 || p.rest.len() > 0 { c.complain("--list-caps must be specified alone", 0); return true }
+        let known: u64 = 0
+        let _ = caps_asked(23, 0, mut known)
+        for k in 0..64 { if known >> k & 1 == 1 { let m = cap_name(k); m.push_byte('\n'); c.put(m) } }
+        return true
+    }
+    if p.rest.len() == 0 { c.complain("No program specified", 0); return true }
+    if ways > 1 { c.complain("mutually exclusive arguments: --clear-groups --keep-groups --init-groups --groups", 0); return true }
+    let new_group = ids[2].is_some() || ids[3].is_some()
+    let new_user = ids[0].is_some() || ids[1].is_some()
+    if new_group && way == 0 { c.complain("--[re]gid requires --keep-groups, --clear-groups, --init-groups, or --groups", 0); return true }
+    if way == 'i' && !new_user { c.complain("--init-groups requires --ruid or --reuid", 0); return true }
+    if rules.len() > 0 && forbid == 0 { c.complain("--landlock-rule requires --landlock-access", 0); return true }
+
+    let person: Option<IdEntry> = .None
+    let shell = std.bytes.Bytes.new()
+    let home = std.bytes.Bytes.new()
+    if way == 'i' || reset {
+        let uid = ids[0] ?? ids[1] ?? Sys.sys_identity(102, 0).to_u64()
+        let users: Vec<IdEntry> = []
+        if !accounts(mut c, mut users, false) { return true }
+        for u in users { if person is .None && u.number == uid { person = .Some(u.clone()) } }
+        if person is .None && way == 'i' {
+            let m = own(b"uid ")
+            m.push_u64(uid)
+            m.push_str(" not found, --init-groups requires an user that can be found on the system")
+            c.complain(m, 0)
+            return true
+        }
+        if way == 'i' && person is .Some(u) {
+            let groups: Vec<IdEntry> = []
+            if !accounts(mut c, mut groups, true) { return true }
+            gids.push(u.primary.to_u32())
+            for g in groups { if g.number != u.primary && id_member(g.members, u.name) { gids.push(g.number.to_u32()) } }
+        }
+        if reset {
+            if !setpriv_login(mut c, uid, mut home, mut shell) { return true }
+            if home.len() == 0 { home.push_byte('/') }
+            if shell.len() == 0 { shell.push_str("/bin/sh") }
+        }
+    }
+
+    // First what needs the rights there still are, the filter for system calls at the very end: it could hide that a step failed.
+    if nnp && !step(mut c, ask(157, 38, 1, 0, 0, 0), "disallow granting new privileges failed", 127) { return true }
+    if label is .Some(l) {
+        if path_info("/sys/fs/selinux/enforce") is .None { c.complain("SELinux is not running", 0); c.status = 127; return true }
+        if !step(mut c, step_write("/proc/self/attr/exec", l), "setting the SELinux label failed", 127) { return true }
+    }
+    if profile is .Some(a) {
+        let on = step_read(HERE, "/sys/module/apparmor/parameters/enabled") ?? std.bytes.Bytes.new()
+        if !std.bytes.starts_with(on, b"Y") { c.complain("AppArmor is not running", 0); c.status = 127; return true }
+        let t = own(b"exec ")
+        t.push_bytes(a)
+        let to = if path_info("/proc/self/attr/apparmor/exec").is_some() { "/proc/self/attr/apparmor/exec" } else { "/proc/self/attr/exec" }
+        if !step(mut c, step_write(to, t), "setting the AppArmor profile failed", 127) { return true }
+    }
+    let code: Option<std.bytes.Bytes> = .None
+    if filter is .Some(f) {
+        let fd = files_open(HERE, f, O_RDONLY, 0)
+        if !step(mut c, fd.to_i64(), named_plain("cannot open ", f), 127) { return true }
+        let _ = Sys.sys_close(fd)
+        let text = step_read(HERE, f) ?? own(b"?")
+        if text.len() % 8 != 0 || text.len() / 8 > 65535 { c.complain("invalid filter", 0); c.status = 127; return true }
+        code = .Some(move text)
+    }
+    if new_group {
+        let none: u64 = std.u64.MAX
+        if !step(mut c, ask(119, ids[2] ?? none, ids[3] ?? none, ids[3] ?? none, 0, 0), "setresgid failed", 127) { return true }
+    }
+    if way != 0 && way != 'k' {
+        let got = try { Sys.sys_groups_set(116, gids.len(), gids.view_of())? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+        if !step(mut c, got, if way == 'i' { "initgroups failed" } else { "setgroups failed" }, 127) { return true }
+    }
+    // Before the bit that says so can be locked.
+    let ambient = caps[1].given && caps[1].plus != 0
+    if new_user && ambient && !step(mut c, ask(157, 8, 1, 0, 0, 0), "keep process capabilities failed", 127) { return true }
+    if secure.given {
+        let had = ask(157, 27, 0, 0, 0, 0)
+        if !step(mut c, had, "get process securebits failed", 127) { return true }
+        if !step(mut c, ask(157, 28, secure.on(had.to_u64(), std.u64.MAX), 0, 0, 0), "set process securebits failed", 127) { return true }
+    }
+    let known: u64 = 0
+    let bound: u64 = 0
+    if caps[0].given || caps[1].given || caps[2].given {
+        bound = caps_asked(23, 0, mut known)
+        if known == 0 { c.complain("getting the capabilities failed", 0); c.status = 127; return true }
+    }
+    if caps[2].given {
+        let wanted = caps[2].on(bound, known)
+        for k in 0..64 {
+            let bit = 1u64 << k
+            if bound & bit != 0 && wanted & bit == 0 && !step(mut c, ask(157, 24, k, 0, 0, 0), "apply bounding set", 127) { return true }
+        }
+        // What is gone never comes back, and the kernel says nothing about the wish.
+        if caps_asked(23, 0, mut known) != wanted { c.complain("apply bounding set", EPERM_CAP); c.status = 127; return true }
+    }
+    if caps[0].given {
+        let now = Caps {}
+        if !step(mut c, now.load(), "getting the capabilities failed", 127) { return true }
+        now.inheritable = caps[0].on(now.inheritable, known)
+        if !step(mut c, now.store(), "apply capabilities", 127) { return true }
+        // bernel says yes and keeps none.
+        let kept = Caps {}
+        if !step(mut c, kept.load(), "getting the capabilities failed", 127) { return true }
+        if kept.inheritable != now.inheritable { c.complain("apply capabilities: the kernel didn't keep them", 0); c.status = 127; return true }
+    }
+    if new_user {
+        let none: u64 = std.u64.MAX
+        if !step(mut c, ask(117, ids[0] ?? none, ids[1] ?? none, ids[1] ?? none, 0, 0), "setresuid failed", 127) { return true }
+    }
+    if caps[1].given {
+        let had = caps_asked(47, 1, mut known)
+        // A kernel without any has none to take away.
+        if known == 0 && caps[1].plus != 0 { c.complain("apply ambient capabilities", EINVAL); c.status = 127; return true }
+        let wanted = caps[1].on(had, known)
+        for k in 0..64 {
+            let bit = 1u64 << k
+            if (had ^ wanted) & bit == 0 { continue }
+            if !step(mut c, ask(157, 47, if wanted & bit != 0 { 2 } else { 3 }, k, 0, 0), "apply ambient capabilities", 127) { return true }
+        }
+        if caps_asked(47, 1, mut known) != wanted { c.complain("apply ambient capabilities: the kernel didn't keep them", 0); c.status = 127; return true }
+        // Names that the kernel doesn't know would get lost here.
+        if caps[1].plus != std.u64.MAX && caps[1].plus & (known ^ std.u64.MAX) != 0 { c.complain("apply ambient capabilities", EINVAL); c.status = 127; return true }
+    }
+    if death is .Some(s) && !step(mut c, ask(157, 1, s.to_u64(), 0, 0, 0), "set parent death signal failed", 127) { return true }
+    if death is .Some(s) { let now: [i32; 1] = [0]; if Sys.sys_prctl_get(2, mut now) != 0 || now[0] != s { c.complain("the kernel didn't keep the parent death signal", 0); c.status = 127; return true } }
+    if tracer is .Some(t) && !step(mut c, ask(157, 0x5961_6d61, t, 0, 0, 0), "set ptracer", 127) { return true }
+    if forbid != 0 {
+        // As in C: what is forbidden in files, then nothing for the network and for signals.
+        let what: [u64; 3] = [forbid, 0, 0]
+        let set = try { Sys.sys_landlock_new(444, what, 8, 0)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+        if !step(mut c, set, "landlock_create_ruleset failed", 127) { return true }
+        for r in rules {
+            let rule: [u64; 2] = [r.allowed & forbid, r.fd.to_u64()]
+            if rule[0] == 0 { continue }
+            let got = try { Sys.sys_landlock_add(445, set, 1, rule, 0)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+            if !step(mut c, got, "adding landlock rule failed", 127) { return true }
+        }
+        if !step(mut c, ask(157, 38, 1, 0, 0, 0), "disallow granting new privileges failed", 127) { return true }
+        if !step(mut c, ask(446, set.to_u64(), 0, 0, 0, 0), "landlock_restrict_self failed", 127) { return true }
+    }
+    let vars: Option<Vec<std.bytes.Bytes>> = .None
+    if reset {
+        let list: Vec<std.bytes.Bytes> = []
+        for e in env_entries() ?? [] { if env_sets(e, b"TERM=") { list.push(e.clone()) } }
+        let uid = ids[0] ?? ids[1] ?? Sys.sys_identity(102, 0).to_u64()
+        let name = std.bytes.Bytes.new()
+        if person is .Some(u) { name.push_bytes(u.name) } else { name.push_u64(uid) }
+        for x in [("SHELL=", 0u64), ("HOME=", 1u64), ("USER=", 2u64), ("LOGNAME=", 2u64)] {
+            let e = own(x.0)
+            e.push_bytes(if x.1 == 0 { shell } else if x.1 == 1 { home } else { name })
+            list.push(move e)
+        }
+        // Where the folders are one and the same, each is named once.
+        let one = path_info("/bin") is .Some(a) && path_info("/usr/bin") is .Some(b) && a.ino == b.ino && a.dev == b.dev
+        list.push(own(if uid == 0 { if one { "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin" } else { "PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin" } } else if one { "PATH=/usr/local/bin:/usr/bin" } else { "PATH=/usr/local/bin:/bin:/usr/bin" }))
+        vars = .Some(move list)
+    }
+    if code is .Some(text) {
+        if !step(mut c, ask(157, 38, 1, 0, 0, 0), "disallow granting new privileges failed", 127) { return true }
+        // C's structure: how many steps, and where they are.
+        let keep = CWords.new([text.clone()], 0)
+        let form = std.bytes.Bytes.new()
+        for n in [text.len() / 8, keep.at[0]] { for k in 0..8 { form.push_byte((n >> (k * 8) & 255).to_u8()) } }
+        let held = CWords.new([move form], 0)
+        let got = ask(157, 22, 2, held.at[0], 0, 0)
+        let _ = held.alive()
+        let _ = keep.alive()
+        if !step(mut c, got, "Could not load seccomp filter", 127) { return true }
+    }
+    step_start(mut c, p.rest, vars)
+    true
+}
+priv const EPERM_CAP: i32 = 1
+
+/// Where a user is at home and what shell is theirs.
+priv fn setpriv_login(mut c: Ctx, uid: u64, mut home: std.bytes.Bytes, mut shell: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    let text = step_read(HERE, "/etc/passwd")
+    if text is .None && path_info("/etc/passwd").is_some() { c.complain("cannot read /etc/passwd", 0); return false }
+    let d = text ?? std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let cuts: [u64; 7] = [end; 7]
+        let from = at
+        for k in 0..7 { cuts[k] = from; if from < end { from = std.bytes.find_byte(d, from, end, ':') + 1 }; if from > end { from = end } }
+        // name:password:uid:gid:comment:home:shell
+        if cuts[6] > cuts[5] && cuts[3] > cuts[2] && count_of(d.view_range(cuts[2], cuts[3] - 1)) is .Some(n) && n == uid && lines_digits(d, cuts[2]) == cuts[3] - 1 {
+            home.push_bytes(d.view_range(cuts[5], cuts[6] - (if d.byte(cuts[6] - 1) == ':' { 1 } else { 0 })))
+            shell.push_bytes(d.view_range(cuts[6], end))
+            return true
+        }
+        at = end + 1
+    }
+    true
+}

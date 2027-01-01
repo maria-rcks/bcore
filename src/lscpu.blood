@@ -1,0 +1,728 @@
+/// `lscpu`: what the processors are, from `/proc/cpuinfo` and, where there is one, `/sys`.
+namespace bcore
+
+priv const LSCPU_HELP: str = "Usage: lscpu [OPTION]...\nShow what the processors are.\n\n  -e, --extended[=LIST]  a table with a line for each; -p, --parse[=LIST]  the same for scripts; -C, --caches[=LIST]  the caches\n  -a, --all; -b, --online; -c, --offline  which processors, with -e or -p\n  -J, --json; -r, --raw; -B, --bytes  sizes in bytes; -x, --hex  masks instead of lists\n  -y, --physical  the numbers that the hardware gives; --output-all  every column\n  -s, --sysroot=DIR  read what was saved there; --hierarchic[=auto|never|always]  groups in the overview\n\nLIST has commas between, and a + in front adds to the usual ones.\n-e, -p: BOGOMIPS CPU CORE SOCKET CLUSTER NODE BOOK DRAWER CACHE POLARIZATION ADDRESS CONFIGURED ONLINE MHZ SCALMHZ% MAXMHZ MINMHZ MODELNAME\n-C: ALL-SIZE LEVEL NAME ONE-SIZE TYPE WAYS ALLOC-POLICY WRITE-POLICY PHY-LINE SETS COHERENCY-SIZE\n"
+
+priv const LSCPU_COLUMNS: [str; 18] = ["BOGOMIPS", "CPU", "CORE", "SOCKET", "CLUSTER", "NODE", "BOOK", "DRAWER", "CACHE", "POLARIZATION", "ADDRESS", "CONFIGURED", "ONLINE", "MHZ", "SCALMHZ%", "MAXMHZ", "MINMHZ", "MODELNAME"]
+priv const LSCPU_PARSED: [str; 18] = ["BOGOMIPS", "CPU", "Core", "Socket", "Cluster", "Node", "Book", "DRAWER", "Cache", "Polarization", "Address", "Configured", "Online", "Mhz", "SCALMHZ%", "Maxmhz", "Minmhz", "Modelname"]
+priv const LSCPU_CACHES: [str; 11] = ["ALL-SIZE", "LEVEL", "NAME", "ONE-SIZE", "TYPE", "WAYS", "ALLOC-POLICY", "WRITE-POLICY", "PHY-LINE", "SETS", "COHERENCY-SIZE"]
+/// Files that describe a cache, in the order of `CpuCache.facts`.
+priv const LSCPU_FACTS: [str; 6] = ["ways_of_associativity", "allocation_policy", "write_policy", "physical_line_partition", "number_of_sets", "coherency_line_size"]
+
+/// A cache of one processor. `index` counts those of one name, `id` is what the system calls it.
+priv struct CpuCache { name: std.bytes.Bytes, kind: std.bytes.Bytes, level: std.bytes.Bytes, size: u64, shared: std.bytes.Bytes, id: Option<std.bytes.Bytes>, index: u64 = 0, facts: Vec<std.bytes.Bytes> = [] }
+
+priv struct Cpu {
+    number: u64, online: bool = false, listed: bool = false
+    core: Option<u64> = .None, socket: Option<u64> = .None, node: Option<u64> = .None
+    core_id: std.bytes.Bytes = std.bytes.Bytes.new(), socket_id: std.bytes.Bytes = std.bytes.Bytes.new(), threads: u64 = 0
+    caches: Vec<CpuCache> = []
+    /// Thousands of a megahertz, 0 if unknown.
+    now: u64 = 0, most: u64 = 0, least: u64 = 0, told: u64 = 0
+    bogo: std.bytes.Bytes = std.bytes.Bytes.new(), model: u64 = 0
+}
+
+/// Processors that are alike. `facts` has what `cpuinfo` says about them, in the order of `MODEL_KEYS`.
+priv struct CpuModel { facts: Vec<std.bytes.Bytes>, bogo: std.bytes.Bytes }
+priv const MODEL_KEYS: [str; 7] = ["vendor_id", "model name", "cpu family", "model", "stepping", "flags", "address sizes"]
+
+priv struct Lscpu {
+    root: std.bytes.Bytes = std.bytes.Bytes.new()
+    cpus: Vec<Cpu> = [], models: Vec<CpuModel> = [], nodes: Vec<(u64, Vec<u64>)> = [], caches: Vec<CpuCache> = []
+    json: bool = false, hex: bool = false, physical: bool = false, bytes: bool = false, room: u64 = 0
+}
+
+@inline(never)
+priv fn Lscpu.read(l: Lscpu, path: [u8]) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let p = l.root.clone()
+    p.push_bytes(path)
+    let d = step_read(HERE, p)?
+    let end = d.len()
+    while end > 0 && std.bytes.is_space(d.byte(end - 1)) { end -= 1 }
+    d.truncate(end)
+    .Some(d)
+}
+
+/// Thousands of a megahertz. What no processor can do counts as unknown.
+@inline(never)
+priv fn clock_of(text: [u8]) -> u64 { let n = count_of(text) ?? 0; if n > 1_000_000_000 { 0 } else { n } }
+
+@inline(never)
+priv fn cpu_path(n: u64, rest: str) -> std.bytes.Bytes { let p = own(b"/sys/devices/system/cpu/cpu"); p.push_u64(n); p.push_byte('/'); p.push_str(rest); p }
+
+/// `0-3,8` as numbers.
+priv fn cpu_list(text: [u8]) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = lines_digits(text, at)
+        if end == at { break }
+        let a = count_of(text[at..end]) ?? 0
+        let b = a
+        if end < text.len() && text[end] == '-' { at = end + 1; end = lines_digits(text, at); b = count_of(text[at..end]) ?? a }
+        // No kernel has that many, whatever the file says.
+        for n in a..(if b < 65536 { b + 1 } else { a }) { all.push(n) }
+        at = end + 1
+    }
+    all
+}
+
+/// The same from words of 32 bits in hexadecimal, the highest first.
+priv fn cpu_mask(text: [u8]) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let at = text.len()
+    let bit: u64 = 0
+    while at > 0 && bit < 65536 {
+        at -= 1
+        let b = text[at]
+        if b == ',' { bit = (bit + 31) / 32 * 32; continue }
+        let v: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else { 0 }
+        for k in 0..4 { if v >> k & 1 == 1 { all.push(bit + k) } }
+        bit += 4
+    }
+    all
+}
+
+/// Numbers in order as the user wants them.
+priv fn Lscpu.set(l: Lscpu, all: Vec<u64>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    if l.hex {
+        let digits: Vec<u8> = [0]
+        for n in all { while digits.len() <= n / 4 { digits.push(0) }; digits[n / 4] |= 1u8 << (n % 4).to_u8() }
+        let k = digits.len()
+        while k > 0 { k -= 1; b.push_byte(HEX_LOW.byte(digits[k].to_u64())) }
+        return b
+    }
+    let i: u64 = 0
+    while i < all.len() {
+        let j = i
+        while j + 1 < all.len() && all[j + 1] == all[j] + 1 { j += 1 }
+        if b.len() > 0 { b.push_byte(',') }
+        b.push_u64(all[i])
+        if j > i { b.push_byte(if j == i + 1 { ',' } else { '-' }); b.push_u64(all[j]) }
+        i = j + 1
+    }
+    b
+}
+
+/// Thousands of a megahertz with four places, as a number of 32 bits has them: the originals keep it in one.
+priv fn mhz_text(khz: u64) -> std.bytes.Bytes {
+    let shift: u64 = 0
+    while shift < 23 && khz << (shift + 1) < 16_777_216_000 { shift += 1 }
+    let m = half_even(khz << shift, 1000)
+    let n = half_even(m * 10000, 1u64 << shift)
+    let b = std.bytes.Bytes.new()
+    b.push_u64(n / 10000)
+    b.push_byte('.')
+    let rest = n % 10000
+    for d in [1000u64, 100, 10, 1] { b.push_byte('0' + (rest / d % 10).to_u8()) }
+    b
+}
+
+priv fn half_even(a: u64, b: u64) -> u64 {
+    let q = a / b
+    let r = a % b
+    if r * 2 > b || r * 2 == b && q % 2 == 1 { q + 1 } else { q }
+}
+
+/// A size such as `48K`, with one place behind the point where there is something, or `48 KiB`.
+priv fn cpu_size(n: u64, bytes: bool, long: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    if bytes { b.push_u64(n); return b }
+    let unit: u64 = 0
+    while unit < 4 && n >> (10 * (unit + 1)) > 0 { unit += 1 }
+    let whole = n >> (10 * unit)
+    let rest = n & (1u64 << (10 * unit)) - 1
+    let tenth: u64 = if unit == 0 { 0 } else { (rest * 100 + (1u64 << (10 * unit - 1)) >> (10 * unit)) }
+    // First to hundredths, then to tenths.
+    tenth = (tenth + 5) / 10
+    if tenth == 10 { whole += 1; tenth = 0 }
+    b.push_u64(whole)
+    if tenth > 0 { b.push_byte('.'); b.push_u64(tenth) }
+    if long { b.push_byte(' ') }
+    b.push_byte("BKMGT".byte(unit))
+    if long && unit > 0 { b.push_str("iB") }
+    b
+}
+
+/// The place of a text among those seen so far.
+@inline(never)
+priv fn seen_place(mut seen: Vec<std.bytes.Bytes>, text: [u8]) -> u64 {
+    for k in 0..seen.len() { if std.bytes.eq(seen[k], text) { return k } }
+    seen.push(own(text))
+    seen.len() - 1
+}
+
+/// Reads `cpuinfo`. Processors that `/sys` doesn't tell of are taken from there.
+priv fn Lscpu.info(mut l: Lscpu, mut c: Ctx, alone: bool) -> bool needs { Sys, std.os.Libc } {
+    let p = l.root.clone()
+    p.push_str("/proc/cpuinfo")
+    let fd = files_open(HERE, p, O_RDONLY, 0)
+    if !step(mut c, fd.to_i64(), "cannot open /proc/cpuinfo", 1) { return false }
+    let _ = Sys.sys_close(fd)
+    let d = step_read(HERE, p) ?? std.bytes.Bytes.new()
+    let at: u64 = 0
+    let here: Option<u64> = .None
+    let facts: Vec<std.bytes.Bytes> = []
+    for _ in 0..7 { facts.push(std.bytes.Bytes.new()) }
+    let bogo = std.bytes.Bytes.new()
+    let mhz: u64 = 0
+    let socket: Option<u64> = .None
+    let core: Option<u64> = .None
+    while at <= d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let colon = std.bytes.find_byte(d, at, end, ':')
+        if colon == end {
+            // The end of one processor.
+            if here is .Some(n) {
+                let same: Option<u64> = .None
+                for k in 0..l.models.len() {
+                    let alike = same is .None
+                    for j in 0..5 { if !std.bytes.eq(l.models[k].facts[j], facts[j]) { alike = false } }
+                    if alike { same = .Some(k) }
+                }
+                if same is .None { l.models.push(CpuModel { facts: facts.clone(), bogo: bogo.clone() }); same = .Some(l.models.len() - 1) }
+                if alone { l.cpus.push(Cpu { number: n, online: true, core, socket }) }
+                for k in 0..l.cpus.len() {
+                    if l.cpus[k].number != n { continue }
+                    l.cpus[k].listed = true
+                    l.cpus[k].model = same ?? 0
+                    l.cpus[k].told = if mhz > 1_000_000_000 { 0 } else { mhz }
+                    l.cpus[k].bogo = bogo.clone()
+                }
+            }
+            here = .None
+            if end == d.len() { break }
+            at = end + 1
+            continue
+        }
+        let to = colon
+        while to > at && std.bytes.is_space(d.byte(to - 1)) { to -= 1 }
+        let from = colon + 1
+        while from < end && std.bytes.is_space(d.byte(from)) { from += 1 }
+        let key = d.view_range(at, to)
+        let value = d.view_range(from, end)
+        if std.bytes.eq(key, b"processor") { here = count_of(value); mhz = 0; socket = .None; core = .None }
+        else if std.bytes.eq(key, b"bogomips") { bogo = own(value) }
+        else if std.bytes.eq(key, b"physical id") { socket = count_of(value) }
+        else if std.bytes.eq(key, b"core id") { core = count_of(value) }
+        else if std.bytes.eq(key, b"cpu MHz") {
+            // `3300.002` is 3300002 thousandths.
+            let places: u64 = 9
+            mhz = 0
+            for b in value { if b == '.' { places = 0 } else if b >= '0' && b <= '9' && places != 3 && mhz < 1_000_000_000_000 { mhz = mhz * 10 + (b - '0').to_u64(); if places < 3 { places += 1 } } }
+            while places < 3 || places == 9 && mhz > 0 { mhz *= 10; places = if places == 9 { 1 } else { places + 1 } }
+        }
+        else { for k in 0..7 { if std.bytes.eq(key, MODEL_KEYS[k]) { facts[k] = own(value) } } }
+        at = end + 1
+    }
+    true
+}
+
+priv fn Lscpu.load(mut l: Lscpu, mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let possible = l.read("/sys/devices/system/cpu/possible")
+    let alone = possible is .None
+    if alone && l.read("/proc/cpuinfo") is .None && l.root.len() > 0 {
+        let m = own(b"failed to determine number of CPUs: /sys/devices/system/cpu/possible")
+        c.complain(m, ENOENT)
+        return false
+    }
+    if possible is .Some(all) {
+        let present = cpu_list(l.read("/sys/devices/system/cpu/present") ?? all.clone())
+        let online = l.read("/sys/devices/system/cpu/online")
+        let on = cpu_list(online.clone() ?? std.bytes.Bytes.new())
+        for n in present { l.cpus.push(Cpu { number: n, online: online is .None }) }
+        for n in on { for k in 0..l.cpus.len() { if l.cpus[k].number == n { l.cpus[k].online = true } } }
+    }
+    if !l.info(mut c, alone) { return false }
+    if alone {
+        // The numbers in `cpuinfo` needn't follow each other, and cores are counted anew in each socket.
+        let sockets: Vec<std.bytes.Bytes> = []
+        let cores: Vec<std.bytes.Bytes> = []
+        for k in 0..l.cpus.len() {
+            let .Some(s) = l.cpus[k].socket else { continue }
+            let t = std.bytes.Bytes.new()
+            t.push_u64(s)
+            l.cpus[k].socket = .Some(seen_place(mut sockets, t))
+            l.cpus[k].socket_id = t.clone()
+            let n = l.cpus[k].core ?? l.cpus[k].number
+            l.cpus[k].core_id.push_u64(n)
+            t.push_byte(' ')
+            t.push_u64(n)
+            l.cpus[k].core = .Some(seen_place(mut cores, t))
+        }
+        for k in 0..l.cpus.len() { let n: u64 = 0; for o in l.cpus { if o.core.is_some() && o.core == l.cpus[k].core { n += 1 } }; l.cpus[k].threads = n }
+        return true
+    }
+    let sockets: Vec<std.bytes.Bytes> = []
+    let cores: Vec<std.bytes.Bytes> = []
+    for k in 0..l.cpus.len() {
+        if !l.cpus[k].online { continue }
+        let x = l.cpus[k].clone()
+        let n = x.number
+        let t = l.about(n, "topology/thread_siblings")
+        if t.len() > 0 { x.core = .Some(seen_place(mut cores, t)); x.threads = cpu_mask(t).len() }
+        t = l.about(n, "topology/core_siblings")
+        if t.len() > 0 { x.socket = .Some(seen_place(mut sockets, t)) }
+        x.core_id = l.about(n, "topology/core_id")
+        x.socket_id = l.about(n, "topology/physical_package_id")
+        x.most = clock_of(l.about(n, "cpufreq/cpuinfo_max_freq"))
+        x.least = clock_of(l.about(n, "cpufreq/cpuinfo_min_freq"))
+        x.now = clock_of(l.about(n, "cpufreq/scaling_cur_freq"))
+        for i in 0..64 { let .Some(y) = l.cache(n, i) else { break }; x.caches.push(move y) }
+        l.cpus[k] = move x
+    }
+    l.caches.sort_by { (a: CpuCache, b: CpuCache) -> Ordering => { let x = std.bytes.cmp(a.name, b.name); if x == .Equal { a.index.cmp(b.index) } else { x } } }
+    for n in l.names("/sys/devices/system/node", "node") {
+        let .Some(number) = count_of(n.view_range(4, n.len())) else { continue }
+        let path = own(b"/sys/devices/system/node/")
+        path.push_bytes(n)
+        path.push_str("/cpumap")
+        let in_it = cpu_mask(l.read(path) ?? std.bytes.Bytes.new())
+        for m in in_it { for k in 0..l.cpus.len() { if l.cpus[k].number == m { l.cpus[k].node = .Some(number) } } }
+        l.nodes.push((number, in_it))
+    }
+    l.nodes.sort_by { (a: (u64, Vec<u64>), b: (u64, Vec<u64>)) -> Ordering => a.0.cmp(b.0) }
+    true
+}
+
+/// What a file about a processor says, or nothing.
+@inline(never)
+priv fn Lscpu.about(l: Lscpu, n: u64, rest: str) -> std.bytes.Bytes needs { Sys, std.os.Libc } { l.read(cpu_path(n, rest)) ?? std.bytes.Bytes.new() }
+
+/// The cache number `i` of a processor, which is also added to those of the machine if it is new.
+priv fn Lscpu.cache(mut l: Lscpu, n: u64, i: u64) -> Option<CpuCache> needs { Sys, std.os.Libc } {
+    let base = cpu_path(n, "cache/index")
+    base.push_u64(i)
+    base.push_byte('/')
+    let kind = l.fact(base, "type")
+    if kind.len() == 0 { return .None }
+    let x = CpuCache { name: own(b"L"), kind: kind.clone(), level: l.fact(base, "level"), size: 0, shared: l.fact(base, "shared_cpu_map"), id: .None }
+    x.name.push_bytes(x.level)
+    if std.bytes.eq(kind, b"Data") { x.name.push_byte('d') } else if std.bytes.eq(kind, b"Instruction") { x.name.push_byte('i') }
+    let id = l.fact(base, "id")
+    if id.len() > 0 { x.id = .Some(move id) }
+    let size = l.fact(base, "size")
+    let end = lines_digits(size, 0)
+    x.size = count_of(size.view_range(0, end)) ?? 0
+    if x.size > 1 << 30 { x.size = 0 }
+    if end < size.len() { x.size = x.size << (if size.byte(end) == 'K' { 10u64 } else if size.byte(end) == 'M' { 20 } else if size.byte(end) == 'G' { 30 } else { 0 }) }
+    for f in LSCPU_FACTS { x.facts.push(l.fact(base, f)) }
+    let count: u64 = 0
+    let known = false
+    for o in l.caches {
+        if !std.bytes.eq(o.name, x.name) { continue }
+        if std.bytes.eq(o.shared, x.shared) { x.index = o.index; known = true }
+        count += 1
+    }
+    if !known { x.index = count; l.caches.push(x.clone()) }
+    .Some(x)
+}
+
+@inline(never)
+priv fn Lscpu.fact(l: Lscpu, base: std.bytes.Bytes, name: str) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let p = base.clone()
+    p.push_str(name)
+    l.read(p) ?? std.bytes.Bytes.new()
+}
+
+/// The names in a folder that begin with `start`, sorted.
+priv fn Lscpu.names(l: Lscpu, path: str, start: str) -> Vec<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let all: Vec<std.bytes.Bytes> = []
+    let p = l.root.clone()
+    p.push_str(path)
+    let fd = files_open(HERE, p, O_RDONLY | O_DIRECTORY, 0)
+    if fd < 0 { return all }
+    defer { let _ = Sys.sys_close(fd) }
+    let room = std.bytes.Bytes.new()
+    let n = files_names(fd, mut room)
+    for f in n.all {
+        let name = n.text.view_range(f.at, f.end - 1)
+        if !std.bytes.starts_with(name, start) || start.len() > 0 && (name.len() == start.len() || lines_digits(name, start.len()) != name.len()) { continue }
+        all.push(own(name))
+    }
+    all.sort_by { (a: std.bytes.Bytes, b: std.bytes.Bytes) -> Ordering => std.bytes.cmp(a, b) }
+    all
+}
+
+pub fn lscpu(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "all", takes: .Nothing, id: 'a' }, Long { name: "online", takes: .Nothing, id: 'b' }, Long { name: "bytes", takes: .Nothing, id: 'B' },
+        Long { name: "caches", takes: .Maybe, id: 'C' }, Long { name: "offline", takes: .Nothing, id: 'c' }, Long { name: "json", takes: .Nothing, id: 'J' },
+        Long { name: "extended", takes: .Maybe, id: 'e' }, Long { name: "parse", takes: .Maybe, id: 'p' }, Long { name: "raw", takes: .Nothing, id: 'r' },
+        Long { name: "sysroot", takes: .Value, id: 's' }, Long { name: "hex", takes: .Nothing, id: 'x' }, Long { name: "physical", takes: .Nothing, id: 'y' },
+        Long { name: "hierarchic", takes: .Maybe, id: '1' }, Long { name: "output-all", takes: .Nothing, id: '2' },
+        Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' },
+    ]
+    let shorts: [u8] = b"abBC::cJe::p::rs:xyhV"
+    let p = demand_part(c, 1, shorts, longs)
+    let l = Lscpu {}
+    let which: u8 = 0
+    let form: u8 = 0
+    let list: Option<std.bytes.Bytes> = .None
+    let raw = false
+    let every = false
+    let groups: Option<bool> = .None
+    for h in p.hits {
+        let v = h.value.clone() ?? std.bytes.Bytes.new()
+        match h.id {
+            'a' | 'b' | 'c' => {
+                if which != 0 && which != h.id { c.complain("mutually exclusive arguments: --all --online --offline", 0); return true }
+                which = h.id
+            }
+            'B' => { l.bytes = true }
+            'J' => { l.json = true }
+            'r' => { raw = true }
+            's' => { l.root = move v }
+            'x' => { l.hex = true }
+            'y' => { l.physical = true }
+            '1' => {
+                if h.value is .None || std.bytes.eq(v, b"always") { groups = .Some(true) } else if std.bytes.eq(v, b"never") { groups = .Some(false) } else if std.bytes.eq(v, b"auto") { groups = .None }
+                else { c.complain("unsupported --hierarchic argument", 0); return true }
+            }
+            '2' => { every = true }
+            'h' => { c.put(LSCPU_HELP); return true }
+            'V' => { c.put(b"lscpu (bcore)\n"); return true }
+            _ => {
+                if form != 0 && form != h.id { c.complain("mutually exclusive arguments: --caches --extended --parse", 0); return true }
+                form = h.id
+                if h.value.is_some() { if v.len() > 0 && v.byte(0) == '=' { v.consume(1) }; list = .Some(move v) }
+            }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, LSCPU_HELP, 1) }
+    if which != 0 && form == 0 { c.complain("options --all, --online and --offline may only be used with options --extended or --parse.", 0); return true }
+    if p.rest.len() > 0 { return usage(mut c, "bad usage", 1) }
+    if !l.load(mut c) { return true }
+    if form == 'C' { lscpu_caches(mut c, l, list, every, raw); return true }
+    if form != 0 { lscpu_table(mut c, l, form == 'p', if which == 0 { if form == 'e' { 'a' } else { 'b' } } else { which }, list, every, raw); return true }
+    let size: [u16; 4] = [0; 4]
+    let tty = Sys.sys_isatty(1) == 1
+    if tty && Sys.sys_winsize(1, 0x5413, mut size) == 0 { l.room = size[1].to_u64() }
+    lscpu_overview(mut c, l, groups ?? (tty && !l.json))
+    true
+}
+
+/// What each processor is. Cells that nobody knows have a `-`, or nothing for scripts.
+priv fn lscpu_table(mut c: Ctx, l: Lscpu, parse: bool, which: u8, list: Option<std.bytes.Bytes>, every: bool, raw: bool) needs { Sys, std.os.Libc } {
+    let columns: Vec<u64> = []
+    if every { for k in 0..18 { columns.push(k) } } else if parse { columns = [1, 2, 3, 5]; if l.caches.len() > 0 || list.is_some() { columns.push(8) } } else {
+        columns = [1]
+        let has: [bool; 6] = [l.nodes.len() > 0, false, false, false, false, false]
+        for x in l.cpus { if x.socket.is_some() { has[1] = true }; if x.core.is_some() { has[2] = true }; if x.most > 0 { has[3] = true }; if x.least > 0 { has[4] = true }; if x.now > 0 { has[5] = true } }
+        if has[0] { columns.push(5) }
+        if has[1] { columns.push(3) }
+        if has[2] { columns.push(2) }
+        if l.caches.len() > 0 { columns.push(8) }
+        columns.push(12)
+        if has[3] { columns.push(15) }
+        if has[4] { columns.push(16) }
+        if has[5] { columns.push(13) }
+    }
+    if list is .Some(v) { if !table_columns(mut c, mut columns, v, LSCPU_COLUMNS, true) { return } }
+    // Without a list, scripts get a column for each cache after an empty one.
+    let split = parse && list is .None
+    let names: Vec<std.bytes.Bytes> = []
+    for x in l.caches { if names.len() == 0 || !std.bytes.eq(names[names.len() - 1], x.name) { names.push(x.name.clone()) } }
+    let caches = std.bytes.Bytes.new()
+    for n in names { if caches.len() > 0 { caches.push_byte(if split { ',' } else { ':' }) }; caches.push_bytes(n) }
+    if split && names.len() == 0 { let some: Vec<u64> = []; for k in columns { if k != 8 { some.push(k) } }; columns = move some }
+    let t = Table { raw }
+    for k in columns {
+        t.head.push(if k == 8 && names.len() > 0 { let b = own(if split { "," } else { "" }); b.push_bytes(caches); b } else { own(if parse && k != 8 { LSCPU_PARSED[k] } else { LSCPU_COLUMNS[k] }) })
+        t.right.push(!(k >= 8 && k <= 11 || k == 17))
+    }
+    for x in l.cpus {
+        if which == 'b' && !x.online || which == 'c' && x.online { continue }
+        let row: Vec<std.bytes.Bytes> = []
+        let none = own(if parse { "" } else { "-" })
+        for k in columns {
+            let b = std.bytes.Bytes.new()
+            match k {
+                0 => { if x.listed { b.push_bytes(x.bogo) } else if l.models.len() > 0 { b.push_bytes(l.models[0].bogo) } }
+                1 => { b.push_u64(x.number) }
+                2 => { if l.physical { b.push_bytes(x.core_id) } else if x.core is .Some(n) { b.push_u64(n) } }
+                3 => { if l.physical { b.push_bytes(x.socket_id) } else if x.socket is .Some(n) { b.push_u64(n) } }
+                5 => { if x.node is .Some(n) { b.push_u64(n) } }
+                8 => {
+                    if split { b.push_byte(',') }
+                    for n in names {
+                        let cell = std.bytes.Bytes.new()
+                        for y in x.caches { if std.bytes.eq(y.name, n) { if y.id is .Some(id) { cell.push_bytes(id) } else { cell.push_u64(y.index) } } }
+                        if cell.len() == 0 { continue }
+                        if b.len() > (if split { 1 } else { 0 }) { b.push_byte(if split { ',' } else { ':' }) }
+                        b.push_bytes(cell)
+                    }
+                }
+                9 => { if parse { b.push_byte('U') } }
+                12 => { b.push_str(if parse { if x.online { "Y" } else { "N" } } else if l.json && raw { if x.online { "Y" } else { "N" } } else if l.json { if x.online { "true" } else { "false" } } else if x.online { "yes" } else { "no" }) }
+                13 => { let n = if x.now > 0 { x.now } else { x.told }; if x.online && n > 0 { b.push_bytes(mhz_text(n)) } }
+                14 => { if x.now > 0 && x.most > 0 { b.push_u64((x.now * 200 + x.most) / (x.most * 2)); b.push_byte('%') } }
+                15 => { if x.most > 0 { b.push_bytes(mhz_text(x.most)) } }
+                16 => { if x.least > 0 { b.push_bytes(mhz_text(x.least)) } }
+                17 => { if l.models.len() > 0 { b.push_bytes(l.models[x.model].facts[1]) } }
+                _ => {}
+            }
+            row.push(if b.len() == 0 && l.physical && k >= 2 && k <= 7 && k != 5 && k != 4 { own(b"-") } else if b.len() == 0 { none.clone() } else { move b })
+        }
+        t.rows.push(move row)
+    }
+    if !parse {
+        if t.rows.len() == 0 && (!l.json || raw) { return }
+        if l.json && !raw { lscpu_json(mut c, "cpus", t) } else { t.show(mut c) }
+        return
+    }
+    c.put(b"# The following is the parsable format, which can be fed to other\n# programs. Each different item in every column has an unique ID\n# starting usually from zero.\n# ")
+    lscpu_row(mut c, t.head)
+    for r in t.rows { lscpu_row(mut c, r) }
+}
+
+@inline(never)
+priv fn lscpu_row(mut c: Ctx, cells: Vec<std.bytes.Bytes>) needs { Sys, std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    for k in 0..cells.len() { if k > 0 { b.push_byte(',') }; b.push_bytes(cells[k]) }
+    b.push_byte('\n')
+    c.put(b)
+}
+
+priv fn lscpu_caches(mut c: Ctx, l: Lscpu, list: Option<std.bytes.Bytes>, every: bool, raw: bool) needs { Sys, std.os.Libc } {
+    let columns: Vec<u64> = [2, 3, 0, 5, 4, 1, 9, 8, 10]
+    if every { columns.clear(); for k in 0..11 { columns.push(k) } }
+    if list is .Some(v) { if !table_columns(mut c, mut columns, v, LSCPU_CACHES, true) { return } }
+    let t = Table { raw }
+    for k in columns { t.head.push(own(LSCPU_CACHES[k])); t.right.push(!(k == 2 || k == 4 || k == 6 || k == 7)) }
+    let i: u64 = 0
+    while i < l.caches.len() {
+        let x = l.caches[i].clone()
+        let sum: u64 = 0
+        while i < l.caches.len() && std.bytes.eq(l.caches[i].name, x.name) { sum = sum.wrapping_add(l.caches[i].size); i += 1 }
+        let row: Vec<std.bytes.Bytes> = []
+        for k in columns {
+            row.push(match k {
+                0 => cpu_size(sum, l.bytes, false), 1 => x.level.clone(), 2 => x.name.clone(), 3 => cpu_size(x.size, l.bytes, false), 4 => x.kind.clone(),
+                5 => x.facts[0].clone(), 6 => x.facts[1].clone(), 7 => x.facts[2].clone(), 8 => x.facts[3].clone(), 9 => x.facts[4].clone(), _ => x.facts[5].clone(),
+            })
+        }
+        t.rows.push(move row)
+    }
+    if t.rows.len() == 0 && (!l.json || raw) { return }
+    if l.json && !raw { lscpu_json(mut c, "caches", t) } else { t.show(mut c) }
+}
+
+priv fn json_text(mut b: std.bytes.Bytes, text: [u8]) {
+    b.push_byte('"')
+    for x in text {
+        if x == '"' || x == '\\' { b.push_byte('\\'); b.push_byte(x) } else if x < 32 { b.push_str("\\u00"); b.push_byte(HEX_LOW.byte((x >> 4).to_u64())); b.push_byte(HEX_LOW.byte((x & 15).to_u64())) } else { b.push_byte(x) }
+    }
+    b.push_byte('"')
+}
+
+priv fn pads(mut b: std.bytes.Bytes, n: u64) { for _ in 0..n { b.push_byte(' ') } }
+
+/// A table as a list of objects. Sizes stay text, other columns on the right are numbers where they have one.
+priv fn lscpu_json(mut c: Ctx, name: str, t: Table) needs { Sys, std.os.Libc } {
+    let b = own(b"{\n   \"")
+    b.push_str(name)
+    b.push_str("\": [")
+    if t.rows.len() == 0 { b.push_byte('\n') }
+    // One cell without a number makes the whole column text.
+    let plain: Vec<bool> = []
+    for k in 0..t.head.len() {
+        let all = t.right[k]
+        for r in t.rows {
+            let v: [u8] = r[k].view_of()
+            let end = lines_digits(v, 0)
+            if end > 0 && end < v.len() && v[end] == '.' { end = lines_digits(v, end + 1) }
+            if end != v.len() { all = false }
+        }
+        plain.push(all)
+    }
+    for i in 0..t.rows.len() {
+        b.push_str(if i == 0 { "\n      {" } else { ",{" })
+        for k in 0..t.head.len() {
+            b.push_str(if k == 0 { "\n         " } else { ",\n         " })
+            let low = std.bytes.Bytes.new()
+            for x in t.head[k].view_of() { low.push_byte(if x >= 'A' && x <= 'Z' { x + 32 } else { x }) }
+            json_text(mut b, low)
+            b.push_str(": ")
+            let v: [u8] = t.rows[i][k].view_of()
+            if v.len() == 0 { b.push_str("null") } else if plain[k] && !std.bytes.ends_with(low, b"-size") || std.bytes.eq(low, b"coherency-size") || std.bytes.eq(low, b"online") { b.push_bytes(v) } else { json_text(mut b, v) }
+        }
+        b.push_str("\n      }")
+    }
+    b.push_str("\n   ]\n}\n")
+    c.put(b)
+}
+
+/// A line of the overview. `flat` is its name where there are no groups, and a line without one only heads a group.
+priv struct CpuLine { depth: u64, name: std.bytes.Bytes, flat: std.bytes.Bytes, value: std.bytes.Bytes }
+
+@inline(never)
+priv fn line_add(mut all: Vec<CpuLine>, depth: u64, name: [u8], value: [u8]) { all.push(CpuLine { depth, name: own(name), flat: own(name), value: own(value) }) }
+
+@inline(never)
+priv fn number_text(n: u64) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_u64(n); b }
+
+priv fn cpu_has(flags: [u8], word: [u8]) -> bool { std.bytes.find(flags, 0, flags.len(), word) < flags.len() }
+
+priv fn lscpu_overview(mut c: Ctx, l: Lscpu, groups: bool) needs { Sys, std.os.Libc } {
+    let all: Vec<CpuLine> = []
+    let fields: [u8; 390] = [0; 390]
+    let _ = try { Sys.sys_uname(63, mut fields)? } catch { std.os.Errno { .. } => 0i64 }
+    line_add(mut all, 0, "Architecture", fields[260..std.bytes.find_byte(fields, 260, 325, 0)])
+    let first: Vec<std.bytes.Bytes> = if l.models.len() > 0 { l.models[0].facts.clone() } else { [] }
+    let flags = own(b" ")
+    if first.len() > 0 { flags.push_bytes(first[5]) }
+    flags.push_byte(' ')
+    if cpu_has(flags, b" lm ") { line_add(mut all, 1, "CPU op-mode(s)", "32-bit, 64-bit") }
+    if first.len() > 0 && first[6].len() > 0 { line_add(mut all, 1, "Address sizes", first[6]) }
+    line_add(mut all, 1, "Byte Order", "Little Endian")
+    let on: Vec<u64> = []
+    let off: Vec<u64> = []
+    for x in l.cpus { if x.online { on.push(x.number) } else { off.push(x.number) } }
+    line_add(mut all, 0, "CPU(s)", number_text(l.cpus.len()))
+    if on.len() > 0 { line_add(mut all, 1, if l.hex { "On-line CPU(s) mask" } else { "On-line CPU(s) list" }, l.set(on)) }
+    if off.len() > 0 { line_add(mut all, 1, if l.hex { "Off-line CPU(s) mask" } else { "Off-line CPU(s) list" }, l.set(off)) }
+    if first.len() > 0 && first[0].len() > 0 { line_add(mut all, 0, "Vendor ID", first[0]) }
+    for m in 0..l.models.len() {
+        let f = l.models[m].facts.clone()
+        line_add(mut all, 1, "Model name", if f[1].len() > 0 { f[1].clone() } else { own(b"-") })
+        if f[2].len() > 0 { line_add(mut all, 2, "CPU family", f[2]) }
+        if f[3].len() > 0 { line_add(mut all, 2, "Model", f[3]) }
+        let threads: u64 = 0
+        let cores: Vec<u64> = []
+        let sockets: Vec<u64> = []
+        let sums: [u64; 4] = [0, 0, 0, std.u64.MAX]
+        for x in l.cpus {
+            if x.model != m || !x.online || !x.listed { continue }
+            if x.threads > threads { threads = x.threads }
+            if x.core is .Some(n) && !cores.contains(n) { cores.push(n) }
+            if x.socket is .Some(n) && !sockets.contains(n) { sockets.push(n) }
+            if x.now > 0 && x.most > 0 { sums[0] += x.now; sums[1] += x.most }
+            if x.most > sums[2] { sums[2] = x.most }
+            if x.least > 0 && x.least < sums[3] { sums[3] = x.least }
+        }
+        // Without `/sys`, and without these numbers in `cpuinfo`, nobody knows.
+        let knows = l.caches.len() > 0 || cores.len() > 0 || l.nodes.len() > 0
+        if knows {
+            line_add(mut all, 2, "Thread(s) per core", number_text(threads))
+            line_add(mut all, 2, "Core(s) per socket", number_text(if sockets.len() > 0 { cores.len() / sockets.len() } else { 0 }))
+            line_add(mut all, 2, "Socket(s)", number_text(sockets.len()))
+        }
+        if f[4].len() > 0 { line_add(mut all, 2, "Stepping", f[4]) }
+        if m == 0 { if l.read("/sys/devices/system/cpu/cpufreq/boost") is .Some(b) { line_add(mut all, 2, "Frequency boost", if std.bytes.eq(b, b"1") { "enabled" } else { "disabled" }) } }
+        if sums[1] > 0 { let b = number_text((sums[0] * 200 + sums[1]) / (sums[1] * 2)); b.push_byte('%'); line_add(mut all, 2, "CPU(s) scaling MHz", b) }
+        if sums[2] > 0 { line_add(mut all, 2, "CPU max MHz", mhz_text(sums[2])) }
+        if sums[3] < std.u64.MAX { line_add(mut all, 2, "CPU min MHz", mhz_text(sums[3])) }
+        if l.models[m].bogo.len() > 0 { line_add(mut all, 2, "BogoMIPS", l.models[m].bogo) }
+        if f[5].len() > 0 { line_add(mut all, 2, "Flags", f[5]) }
+    }
+    let heads: u64 = all.len()
+    if cpu_has(flags, b" svm ") { line_add(mut all, 1, "Virtualization", "AMD-V") } else if cpu_has(flags, b" vmx ") { line_add(mut all, 1, "Virtualization", "VT-x") }
+    if l.root.len() == 0 && cpu_has(flags, b" hypervisor ") {
+        // The processor itself answers with a name of 12 letters.
+        let w: [u32; 4] = [0; 4]
+        Sys.sys_cpu_leaf(0x4000_0000, mut w)
+        let name = std.bytes.Bytes.new()
+        for k in 1..4 { for j in 0..4 { name.push_byte((w[k] >> (j * 8).to_u32() & 255).to_u8()) } }
+        let vendor = std.bytes.Bytes.new()
+        for x in [("KVMKVMKVM", "KVM"), ("Microsoft Hv", "Microsoft"), ("VMwareVMware", "VMware"), ("XenVMMXenVMM", "Xen"), ("TCGTCGTCGTCG", "QEMU"), ("bhyve bhyve ", "bhyve"), ("VBoxVBoxVBox", "Oracle"), ("prl hyperv", "Parallels"), ("ACRNACRNACRN", "ACRN")] { if std.bytes.starts_with(name, x.0) { vendor = own(x.1) } }
+        if vendor.len() > 0 { line_add(mut all, 1, "Hypervisor vendor", vendor); line_add(mut all, 1, "Virtualization type", "full") }
+    }
+    lscpu_head(mut all, heads, "Virtualization features", "", "")
+    heads = all.len()
+    let i: u64 = 0
+    while i < l.caches.len() {
+        let x = l.caches[i].clone()
+        let from = i
+        let sum: u64 = 0
+        while i < l.caches.len() && std.bytes.eq(l.caches[i].name, x.name) { sum = sum.wrapping_add(l.caches[i].size); i += 1 }
+        let b = cpu_size(sum, l.bytes, true)
+        b.push_str(" (")
+        b.push_u64(i - from)
+        b.push_str(if i - from == 1 { " instance)" } else { " instances)" })
+        line_add(mut all, 1, x.name, b)
+    }
+    lscpu_head(mut all, heads, "Caches (sum of all)", "", " cache")
+    heads = all.len()
+    if l.nodes.len() > 0 { line_add(mut all, 1, "NUMA node(s)", number_text(l.nodes.len())) }
+    for n in l.nodes { let m = own(b"NUMA node"); m.push_u64(n.0); m.push_str(" CPU(s)"); line_add(mut all, 1, m, l.set(n.1)) }
+    lscpu_head(mut all, heads, "NUMA", "", "")
+    heads = all.len()
+    for n in l.names("/sys/devices/system/cpu/vulnerabilities", "") {
+        let path = own(b"/sys/devices/system/cpu/vulnerabilities/")
+        path.push_bytes(n)
+        let .Some(v) = l.read(path) else { continue }
+        let name = std.bytes.Bytes.new()
+        for b in n.view_of() { name.push_byte(if b == '_' { ' ' } else if name.len() == 0 && b >= 'a' && b <= 'z' { b - 32 } else { b }) }
+        line_add(mut all, 1, name, v)
+    }
+    lscpu_head(mut all, heads, "Vulnerabilities", "Vulnerability ", "")
+    if l.json { lscpu_tree(mut c, all, groups); return }
+    let wide: u64 = 0
+    for x in all { let w = if groups { x.depth * 2 + x.name.len() + 2 } else if x.flat.len() == 0 { 0 } else { x.flat.len() + 2 }; if w > wide { wide = w } }
+    let out = std.bytes.Bytes.new()
+    for x in all {
+        if !groups && x.flat.len() == 0 { continue }
+        let from = out.len()
+        if groups { pads(mut out, x.depth * 2); out.push_bytes(x.name) } else { out.push_bytes(x.flat) }
+        out.push_byte(':')
+        pads(mut out, wide - (out.len() - from))
+        let at: u64 = 0
+        // On a terminal a long line goes on below where its text began.
+        if l.room > wide { while x.value.len() - at > l.room - wide { out.push_bytes(x.value.view_range(at, at + l.room - wide)); out.push_byte('\n'); pads(mut out, wide); at += l.room - wide } }
+        out.push_bytes(x.value.view_range(at, x.value.len()))
+        out.push_byte('\n')
+    }
+    c.put(out)
+}
+
+/// Puts a line above the group that began at `from`, and gives its lines the names they have without one.
+priv fn lscpu_head(mut all: Vec<CpuLine>, from: u64, name: str, before: str, after: str) {
+    if all.len() == from { return }
+    let rest: Vec<CpuLine> = []
+    for k in from..all.len() {
+        let x = all[k].clone()
+        let b = own(before)
+        b.push_bytes(x.flat)
+        b.push_str(after)
+        rest.push(CpuLine { depth: x.depth, name: x.name.clone(), flat: move b, value: x.value.clone() })
+    }
+    all.truncate(from)
+    all.push(CpuLine { depth: 0, name: own(name), flat: std.bytes.Bytes.new(), value: std.bytes.Bytes.new() })
+    for x in rest { all.push(x.clone()) }
+}
+
+priv fn lscpu_tree(mut c: Ctx, all: Vec<CpuLine>, groups: bool) needs { Sys, std.os.Libc } {
+    let b = own(b"{\n   \"lscpu\": [")
+    let depth: u64 = 0
+    let fresh = true
+    for k in 0..all.len() {
+        let x = all[k].clone()
+        if !groups && x.flat.len() == 0 { continue }
+        let at = if groups { x.depth } else { 0 }
+        while depth > at { b.push_byte('\n'); pads(mut b, depth * 6 + 3); b.push_byte(']'); b.push_byte('\n'); pads(mut b, depth * 6); b.push_byte('}'); depth -= 1 }
+        if fresh { b.push_byte('\n'); pads(mut b, at * 6 + 6); b.push_byte('{') } else { b.push_str(",{") }
+        fresh = false
+        b.push_byte('\n')
+        pads(mut b, at * 6 + 9)
+        b.push_str("\"field\": ")
+        let name = if groups { x.name.clone() } else { x.flat.clone() }
+        name.push_byte(':')
+        json_text(mut b, name)
+        b.push_str(",\n")
+        pads(mut b, at * 6 + 9)
+        b.push_str("\"data\": ")
+        if x.value.len() == 0 { b.push_str("null") } else { json_text(mut b, x.value) }
+        if groups && k + 1 < all.len() && all[k + 1].depth > x.depth {
+            b.push_str(",\n")
+            pads(mut b, at * 6 + 9)
+            b.push_str("\"children\": [")
+            depth = at + 1
+            fresh = true
+        } else { b.push_byte('\n'); pads(mut b, at * 6 + 6); b.push_byte('}') }
+    }
+    while depth > 0 { b.push_byte('\n'); pads(mut b, depth * 6 + 3); b.push_byte(']'); b.push_byte('\n'); pads(mut b, depth * 6); b.push_byte('}'); depth -= 1 }
+    b.push_str("\n   ]\n}\n")
+    c.put(b)
+}

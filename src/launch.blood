@@ -968,7 +968,7 @@ pub fn chroot(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     let j = RightsJob { own: true, walk: 'P', user: std.bytes.Bytes.new(), group: std.bytes.Bytes.new(), batch: std.bytes.Bytes.new() }
     // Names are looked up out here first, and again inside: there they may have other numbers, or be there at all.
-    if !old && (who.is_some() || list.is_some()) { local_entries(mut c, mut j.users, false); local_entries(mut c, mut j.groups, true) }
+    if !old && (who.is_some() || list.is_some()) { let _ = local_entries(mut c, mut j.users, false); let _ = local_entries(mut c, mut j.groups, true) }
     let uid = CHOWN_KEEP
     let gid = CHOWN_KEEP
     let gids: Vec<u32> = []
@@ -982,7 +982,7 @@ pub fn chroot(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     j.users.clear()
     j.groups.clear()
-    if who.is_some() || list.is_some() { local_entries(mut c, mut j.users, false); local_entries(mut c, mut j.groups, true) }
+    if (who.is_some() || list.is_some()) && (!accounts(mut c, mut j.users, false) || !accounts(mut c, mut j.groups, true)) { c.status = 125; return true }
     if who is .Some(w) {
         let u = uid
         let g = gid

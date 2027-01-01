@@ -74,8 +74,8 @@ pub fn stat_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if !stat_parse(mut c, mut plan, text, escapes, disk) { return true }
     for f in plan.fields {
         match f.key {
-            'U' => if !disk && plan.users.len() == 0 { local_entries(mut c, mut plan.users, false) }
-            'G' => if !disk && plan.groups.len() == 0 { local_entries(mut c, mut plan.groups, true) }
+            'U' => if !disk && plan.users.len() == 0 { let _ = local_entries(mut c, mut plan.users, false) }
+            'G' => if !disk && plan.groups.len() == 0 { let _ = local_entries(mut c, mut plan.groups, true) }
             'x' | 'y' | 'z' | 'w' => if !disk && plan.zone is .None { plan.zone = .Some(zone_load(env_get("TZ\0"))) }
             'N' => if env_get("QUOTING_STYLE\0") is .Some(v) {
                 let k: Option<u64> = .None

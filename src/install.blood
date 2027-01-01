@@ -128,7 +128,7 @@ pub fn install(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
 /// The number of a user or group. False after a complaint.
 priv fn install_who(mut c: Ctx, name: [u8], group: bool, mut id: u64) -> bool needs { Sys, std.os.Libc } {
     let all: Vec<IdEntry> = []
-    local_entries(mut c, mut all, group)
+    let _ = local_entries(mut c, mut all, group)
     for e in all { if std.bytes.eq(e.name, name) { id = e.number; return true } }
     if chown_number(name) is .Some(n) { id = n; return true }
     c.complain(named(if group { "invalid group " } else { "invalid user " }, name), 0)

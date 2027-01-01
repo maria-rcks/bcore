@@ -1,0 +1,196 @@
+/// `prlimit`: shows and changes how much a process may use.
+namespace bcore
+
+priv const LIMIT_NAMES: [str; 16] = ["AS", "CORE", "CPU", "DATA", "FSIZE", "LOCKS", "MEMLOCK", "MSGQUEUE", "NICE", "NOFILE", "NPROC", "RSS", "RTPRIO", "RTTIME", "SIGPENDING", "STACK"]
+priv const LIMIT_TEXTS: [str; 16] = ["address space limit", "max core file size", "CPU time", "max data size", "max file size", "max number of file locks held", "max locked-in-memory address space", "max bytes in POSIX mqueues", "max nice prio allowed to raise", "max number of open files", "max number of processes", "max resident set size", "max real-time priority", "timeout for real-time tasks", "max number of pending signals", "max stack size"]
+priv const LIMIT_UNITS: [str; 16] = ["bytes", "bytes", "seconds", "bytes", "bytes", "locks", "bytes", "bytes", "", "files", "processes", "bytes", "", "microsecs", "signals", "bytes"]
+priv const LIMIT_NUMBERS: [u8; 16] = [9, 4, 0, 2, 1, 10, 8, 12, 13, 7, 6, 5, 14, 15, 11, 3]
+priv const LIMIT_IDS: [u8; 16] = ['v', 'c', 't', 'd', 'f', 'x', 'l', 'q', 'e', 'n', 'u', 'm', 'r', 'y', 'i', 's']
+
+priv const PRLIMIT_HELP: str = "Usage: prlimit [OPTION]... [--LIMIT[=SOFT:HARD]]... [-p PID | PROGRAM [WORD]...]\nShow or change the limits of a process, or run PROGRAM with others.\nSOFT:HARD is one number for both, SOFT: or :HARD for one of them, or unlimited.\n\n  -v, --as; -c, --core; -t, --cpu; -d, --data; -f, --fsize; -x, --locks; -l, --memlock; -q, --msgqueue\n  -e, --nice; -n, --nofile; -u, --nproc; -m, --rss; -r, --rtprio; -y, --rttime; -i, --sigpending; -s, --stack\n  -p, --pid=PID  whose; -o, --output=LIST  RESOURCE, DESCRIPTION, SOFT, HARD and UNITS, with commas between\n      --noheadings; --raw  one blank between columns; --verbose  tell what was changed\n"
+
+/// One limit that was named, and how it is to change.
+priv struct LimitWish { which: u64, soft: Option<u64> = .None, hard: Option<u64> = .None }
+
+pub fn prlimit(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "pid", takes: .Value, id: 'p' }, Long { name: "output", takes: .Value, id: 'o' }, Long { name: "as", takes: .Maybe, id: 'v' },
+        Long { name: "core", takes: .Maybe, id: 'c' }, Long { name: "cpu", takes: .Maybe, id: 't' }, Long { name: "data", takes: .Maybe, id: 'd' },
+        Long { name: "fsize", takes: .Maybe, id: 'f' }, Long { name: "locks", takes: .Maybe, id: 'x' }, Long { name: "memlock", takes: .Maybe, id: 'l' },
+        Long { name: "msgqueue", takes: .Maybe, id: 'q' }, Long { name: "nice", takes: .Maybe, id: 'e' }, Long { name: "nofile", takes: .Maybe, id: 'n' },
+        Long { name: "nproc", takes: .Maybe, id: 'u' }, Long { name: "rss", takes: .Maybe, id: 'm' }, Long { name: "rtprio", takes: .Maybe, id: 'r' },
+        Long { name: "rttime", takes: .Maybe, id: 'y' }, Long { name: "sigpending", takes: .Maybe, id: 'i' }, Long { name: "stack", takes: .Maybe, id: 's' },
+        Long { name: "noheadings", takes: .Nothing, id: '1' }, Long { name: "raw", takes: .Nothing, id: '2' }, Long { name: "verbose", takes: .Nothing, id: '3' },
+        Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' },
+    ]
+    let shorts: [u8] = b"+p:o:v::c::t::d::f::x::l::q::e::n::u::m::r::y::i::s::hV"
+    let p = demand_part(c, 1, shorts, longs)
+    let pid: Option<i64> = .None
+    let wishes: Vec<LimitWish> = []
+    let columns: Vec<u64> = [0, 1, 2, 3, 4]
+    let t = Table {}
+    let loud = false
+    for h in p.hits {
+        let v = h.value.clone() ?? std.bytes.Bytes.new()
+        match h.id {
+            'p' => {
+                if pid.is_some() { c.complain("option --pid may be specified only once", 0); return true }
+                let from: u64 = if v.len() > 1 && v.byte(0) == '-' { 1 } else { 0 }
+                let n: Option<u64> = if v.len() > from && lines_digits(v, from) == v.len() { count_of(v.view_range(from, v.len())) } else { .None }
+                let .Some(x) = n else { return step_no(mut c, "invalid PID argument: '", v, "'") }
+                if x > 0x7fff_ffff { c.complain(unshare_about("invalid PID argument: '", v), ERANGE_ID); return true }
+                pid = .Some(if from == 1 { 0 - x.to_i64() } else { x.to_i64() })
+            }
+            'o' => { if !table_columns(mut c, mut columns, v, ["RESOURCE", "DESCRIPTION", "SOFT", "HARD", "UNITS"], false) { return true } }
+            '1' => { t.bare = true }
+            '2' => { t.raw = true }
+            '3' => { loud = true }
+            'h' => { c.put(PRLIMIT_HELP); return true }
+            'V' => { c.put(b"prlimit (bcore)\n"); return true }
+            _ => {
+                let w = LimitWish { which: 0 }
+                for k in 0..16 { if LIMIT_IDS[k] == h.id { w.which = k } }
+                // `-n=10:20` is how the manual writes it.
+                if v.len() > 0 && v.byte(0) == '=' { v.consume(1) }
+                if h.value.is_some() && !limit_read(v, mut w) {
+                    return step_no(mut c, "failed to parse ", LIMIT_NAMES[w.which], " limit")
+                }
+                wishes.push(move w)
+            }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, PRLIMIT_HELP, 1) }
+    if (pid ?? 0) != 0 && p.rest.len() > 0 { c.complain("options --pid and COMMAND are mutually exclusive", 0); return true }
+    if wishes.len() == 0 { for k in 0..16 { wishes.push(LimitWish { which: k }) } }
+    let who = pid ?? 0
+    for k in columns { t.head.push(own(["RESOURCE", "DESCRIPTION", "SOFT", "HARD", "UNITS"][k])); t.right.push(k == 2 || k == 3) }
+    for w in wishes {
+        let name = LIMIT_NAMES[w.which]
+        let number = LIMIT_NUMBERS[w.which].to_i64()
+        let now: [u64; 2] = [0, 0]
+        let changes = w.soft.is_some() || w.hard.is_some()
+        if !changes || w.soft is .None || w.hard is .None {
+            let got = try { Sys.sys_limit_get(302, who, number, 0, mut now)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+            if !step(mut c, got, limit_about(if changes { "failed to get old " } else { "failed to get the " }, name, if changes { " limit" } else { " resource limit" }), 1) { return true }
+        }
+        if changes {
+            let next: [u64; 2] = [w.soft ?? now[0], w.hard ?? now[1]]
+            if next[0] > next[1] { c.complain(limit_about("the soft limit ", name, " cannot exceed the hard limit"), 0); return true }
+            let got = try { Sys.sys_limit_set(302, who, number, next, 0)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+            if !step(mut c, got, limit_about("failed to set the ", name, " resource limit"), 1) { return true }
+            if loud && p.rest.len() == 0 {
+                let m = limit_about("New ", name, " limit for pid ")
+                m.push_i64(if who == 0 { Sys.sys_identity(39, 0) } else { who })
+                m.push_str(": <")
+                m.push_bytes(limit_text(next[0]))
+                m.push_byte(':')
+                m.push_bytes(limit_text(next[1]))
+                m.push_str(">\n")
+                c.put(m)
+            }
+            continue
+        }
+        let row: Vec<std.bytes.Bytes> = []
+        for k in columns {
+            row.push(if k == 0 { own(name) } else if k == 1 { own(LIMIT_TEXTS[w.which]) } else if k == 2 { limit_text(now[0]) } else if k == 3 { limit_text(now[1]) } else { own(LIMIT_UNITS[w.which]) })
+        }
+        t.rows.push(move row)
+    }
+    // With a program the limits are for that one, and nothing is shown.
+    if p.rest.len() > 0 { step_start(mut c, p.rest, .None); return true }
+    if t.rows.len() > 0 { t.show(mut c) }
+    true
+}
+
+priv fn limit_about(before: str, name: str, after: str) -> std.bytes.Bytes { let m = own(before); m.push_str(name); m.push_str(after); m }
+
+priv fn limit_text(n: u64) -> std.bytes.Bytes {
+    if n == std.u64.MAX { return own(b"unlimited") }
+    let b = std.bytes.Bytes.new()
+    b.push_u64(n)
+    b
+}
+
+priv fn limit_read(text: [u8], mut w: LimitWish) -> bool {
+    let colon = std.bytes.find_byte(text, 0, text.len(), ':')
+    let had = false
+    if colon > 0 { w.soft = limit_number(text[..colon]); if w.soft is .None { return false }; had = true }
+    if colon == text.len() { w.hard = w.soft; return had }
+    if colon + 1 < text.len() { w.hard = limit_number(text[colon + 1..]); if w.hard is .None { return false }; had = true }
+    had
+}
+
+/// A number, and a minus counts down from no limit.
+priv fn limit_number(text: [u8]) -> Option<u64> {
+    if std.bytes.eq(text, b"unlimited") { return .Some(std.u64.MAX) }
+    let at: u64 = 0
+    while at < text.len() && std.bytes.is_space(text[at]) { at += 1 }
+    let minus = at < text.len() && text[at] == '-'
+    if at < text.len() && (minus || text[at] == '+') { at += 1 }
+    if at == text.len() || lines_digits(text, at) != text.len() { return .None }
+    let n = count_of(text[at..])?
+    if n == std.u64.MAX && !std.bytes.eq(text[at..], b"18446744073709551615") { return .None }
+    .Some(if minus && n > 0 { std.u64.MAX - (n - 1) } else { n })
+}
+
+// Tables, as `prlimit` and `lscpu` show them.
+
+pub struct Table { head: Vec<std.bytes.Bytes> = [], right: Vec<bool> = [], rows: Vec<Vec<std.bytes.Bytes>> = [], bare: bool = false, raw: bool = false }
+
+pub fn Table.show(t: Table, mut c: Ctx) needs { Sys, std.os.Libc } {
+    let wide: Vec<u64> = []
+    for k in 0..t.head.len() {
+        let w = if t.bare { 0 } else { t.head[k].len() }
+        for r in t.rows { if r[k].len() > w { w = r[k].len() } }
+        wide.push(w)
+    }
+    for i in 0..t.rows.len() + 1 {
+        if i == 0 && t.bare { continue }
+        let line = std.bytes.Bytes.new()
+        for k in 0..t.head.len() {
+            let cell: [u8] = if i == 0 { t.head[k].view_of() } else { t.rows[i - 1][k].view_of() }
+            if k > 0 { line.push_byte(' ') }
+            if t.raw {
+                // A blank in a cell would look like the next one.
+                for b in cell { if b == ' ' || b == '\\' { line.push_str("\\x"); line.push_str(if b == ' ' { "20" } else { "5c" }) } else { line.push_byte(b) } }
+                continue
+            }
+            let pad = wide[k] - cell.len()
+            if t.right[k] { for _ in 0..pad { line.push_byte(' ') } }
+            line.push_bytes(cell)
+            if !t.right[k] && k + 1 < t.head.len() { for _ in 0..pad { line.push_byte(' ') } }
+        }
+        line.push_byte('\n')
+        c.put(line)
+    }
+}
+
+/// Whether two words only differ in capitals.
+priv fn same_word(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for k in 0..a.len() {
+        let x = if a[k] >= 'a' && a[k] <= 'z' { a[k] - 32 } else { a[k] }
+        let y = if b[k] >= 'a' && b[k] <= 'z' { b[k] - 32 } else { b[k] }
+        if x != y { return false }
+    }
+    true
+}
+
+/// Columns by name in any case. With `more`, a plus in front adds to those there are. False after a complaint.
+priv fn table_columns(mut c: Ctx, mut columns: Vec<u64>, text: [u8], names: [str], more: bool) -> bool needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    if more && text.len() > 0 && text[0] == '+' { at = 1 } else { columns.clear() }
+    if at == text.len() { c.status = 1; return false }
+    while at <= text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), ',')
+        let w = text[at..end]
+        // The originals say nothing here, and neither does this.
+        if w.len() == 0 { c.status = 1; return false }
+        let found: Option<u64> = .None
+        for k in 0..names.len() { if same_word(w, names[k]) { found = .Some(k) } }
+        let .Some(k) = found else { let _ = step_no(mut c, "unknown column: ", text[at..], ""); return false }
+        columns.push(k)
+        at = end + 1
+    }
+    true
+}

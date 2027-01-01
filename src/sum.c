@@ -577,3 +577,8 @@ void small_finish(struct small *m, int kind, byte *sum, word n, word last, word 
     small_more(m, kind, pad, fill);
     for (word i = 0; i < n; i++) sum[i] = kind > 3 ? (byte)(m->h[i / 8] >> (56 - 8 * (i % 8))) : (byte)(m->h[i / 4] >> (24 - 8 * (i % 4)));
 }
+
+/* What the processor answers to one question of CPUID. */
+void cpu_leaf(unsigned leaf, unsigned *out) {
+    __asm__ volatile("cpuid" : "=a"(out[0]), "=b"(out[1]), "=c"(out[2]), "=d"(out[3]) : "a"(leaf), "c"(0));
+}

@@ -279,7 +279,7 @@ pub fn logname(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let uid = count_of(text.view_range(0, lines_digits(text, 0))) ?? CHOWN_KEEP
     if uid != CHOWN_KEEP {
         let all: Vec<IdEntry> = []
-        local_entries(mut c, mut all, false)
+        let _ = local_entries(mut c, mut all, false)
         for u in all { if u.number == uid { c.out.push_bytes(u.name); c.out.push_byte('\n'); return true } }
     } else if Sys.sys_isatty(0) == 1 && tty_name(0) is .Some(name) {
         for l in login_file("/var/run/utmp") {
