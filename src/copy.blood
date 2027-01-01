@@ -629,6 +629,8 @@ priv fn cp_item(mut c: Ctx, mut j: CpJob, s: CpSpot, mut from: std.bytes.Bytes, 
         // Two names of one link, and links are copied as such: that is what it is to be.
         if early && !h.move_ && !h.install && h.backup == .Off && a.link() && a.id == b.id && !h.hard && !cp_same_name(s) { return true }
         if early && h.update == .Older && h.backup != .Off && !h.move_ && !a.link() && b.link() && cp_newer(a, b) { return true }
+        // A hard link to the link itself, in the place of the file it leads to: that would only take something away, so nothing is done.
+        if early && h.hard && a.link() && !b.link() && h.backup == .Off && cp_look(s.from_dir, s.from, 0).id == b.id { return true }
         if early && cp_same(h, s, a, b) {
             c.complain(ending(named_two("", from, " and ", to), " are the same file"), 0)
             return false

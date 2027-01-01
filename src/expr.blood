@@ -18,6 +18,7 @@ pub fn expr(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     // `--help` and `--version`, also shortened, count only alone.
     if c.words.len() == 2 {
         let w: [u8] = c.words[1]
+        c.werr_status = 3
         if w.len() > 2 && std.bytes.starts_with(b"--help", w) { c.put(EXPR_HELP); return true }
         if w.len() > 2 && std.bytes.starts_with(b"--version", w) { c.put(b"expr (bcore)\n"); return true }
     }

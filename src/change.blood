@@ -179,6 +179,28 @@ pub fn touch(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if p.broken { return refuse(mut c, 1, b"acd:fhmr:t:", longs, TOUCH_HELP, 1) }
     if !some[0] && !some[1] { some = [true, true] }
     if stamp is .Some(_) && (text is .Some(_) || like is .Some(_)) { return usage(mut c, "cannot specify times from more than one source", 1) }
+    // Before POSIX of 2001 the first of several names could be the time, as MMDDhhmm with the two digits of a year from 69 on behind it.
+    if stamp is .None && like is .None && p.rest.len() > 1 && env_get("_POSIX2_VERSION\0") is .Some(v) && lines_digits(v, 0) == v.len() && v.len() > 0 && (count_of(v) ?? std.u64.MAX) < 200112 && env_get("POSIXLY_CORRECT\0") is .None {
+        let d = p.rest[0].clone()
+        if lines_digits(d, 0) == d.len() && (d.len() == 8 || d.len() == 10 && d.byte(8) >= '6' && (d.byte(8) > '6' || d.byte(9) == '9')) {
+            let t = std.bytes.Bytes.new()
+            if d.len() == 10 { t.push_str("19"); t.push_bytes(d.view_range(8, 10)) }
+            t.push_bytes(d.view_range(0, 8))
+            let z = zone_load(env_get("TZ\0"))
+            if touch_stamp(t, z) is .Some(at) {
+                stamp = .Some(at)
+                let m = own(b"warning: 'touch ")
+                m.push_bytes(d)
+                m.push_str("' is obsolete; use 'touch -t ")
+                if d.len() == 8 { let now = std.os.Timespec { sec: 0, nsec: 0 }; let _ = clock_now(0, mut now); if zone_parts(z, now.sec, 0) is .Some(w) { let _ = date_format(mut m, b"%Y", w) } }
+                m.push_bytes(t)
+                m.push_str(".00'")
+                c.warn(m)
+                p.rest.drop_front(1)
+                text = .None
+            }
+        }
+    }
     // Seconds and nanoseconds of both. These ones stand for now and for leaving it.
     let now: i64 = (1 << 30) - 1
     let keep: i64 = (1 << 30) - 2

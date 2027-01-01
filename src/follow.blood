@@ -22,6 +22,13 @@ priv fn tail_added(mut c: Ctx, mut files: Vec<TailFile>, w: Follow, name: [u8], 
         return
     }
     let info = file_info(fd)
+    // What came through a pipe as standard input is over.
+    if fd == 0 && std.bytes.eq(name, b"-") && info is .Some(i) && i.pipe() {
+        f.gone = true
+        f.fd = -1
+        files.push(move f)
+        return
+    }
     if info is .Some(i) {
         f.dev = i.dev
         f.ino = i.ino

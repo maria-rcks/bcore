@@ -177,6 +177,11 @@ priv fn tail_file(mut c: Ctx, fd: i32, want: TailWant, name: [u8]) -> Option<u64
         return seek(fd, 0, std.os.SEEK_CUR)
     }
     let extent = try { lines_span(fd, false)? } catch { std.os.Errno { .. } => .None }
+    // A device such as /dev/zero has no end to wait for. Where going back from it works, what comes then is the end.
+    if want.bytes && want.count <= std.i64.MAX.to_u64() && extent is .None && file_info(fd) is .Some(i) && (i.mode >> 12 == 2 || i.mode >> 12 == 6) && seek(fd, 0 - want.count.to_i64(), std.os.SEEK_END) is .Some(_) {
+        let _ = c.copy_rest(fd, want.count, mut buf)?
+        return seek(fd, 0, std.os.SEEK_CUR)
+    }
     let .Some(span) = extent else { tail_keep(mut c, fd, want, mut buf)?; return seek(fd, 0, std.os.SEEK_CUR) }
     if span.at >= span.end { return .Some(span.at) }
     let start = span.at

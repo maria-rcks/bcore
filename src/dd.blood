@@ -31,6 +31,8 @@ priv fn dd_number(given: [u8], mut far: bool, mut bytes: bool) -> Option<u64> {
     for k in 0..given.len() { if !(given[k] == 'x' && k > 0 && k + 1 < given.len() && given[k + 1] == 'M') { text.push_byte(given[k]) } }
     let v: u64 = 1
     let at: u64 = 0
+    // Times nothing is nothing, however large the other numbers are.
+    let nothing = false
     loop {
         // The x of 0x10 multiplies as well.
         let end = std.bytes.find_byte(text, at, text.len(), 'x')
@@ -48,8 +50,9 @@ priv fn dd_number(given: [u8], mut far: bool, mut bytes: bool) -> Option<u64> {
         }
         if !a.good || a.minus { return .None }
         if a.far || a.n > 0 && v > std.i64.MAX.to_u64() / a.n { far = true }
+        if a.n == 0 && !a.far { nothing = true }
         v = v.wrapping_mul(a.n)
-        if end == text.len() { return .Some(v) }
+        if end == text.len() { if nothing { far = false; v = 0 }; return .Some(v) }
         at = end + 1
         continue()
     }

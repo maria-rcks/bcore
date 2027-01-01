@@ -245,7 +245,8 @@ priv fn od_run(mut c: Ctx, mut o: Od, names: Vec<std.bytes.Bytes>, skip: u64, li
         let .Open(fd) = c.open(name, .Bare) else { continue }
         opened = true
         let over = false
-        if skip_left > 0 && file_info(fd) is .Some(i) && i.regular() && i.size > 0 {
+        // Small files in /sys say that they are larger than they are, so those are read.
+        if skip_left > 0 && file_info(fd) is .Some(i) && i.regular() && i.size > i.block {
             if seek(fd, 0, std.os.SEEK_CUR) is .Some(at) && at < i.size {
                 let rest = i.size - at
                 if skip_left > rest { o.offset += rest; skip_left -= rest; over = true; let _ = seek(fd, 0, std.os.SEEK_END) }

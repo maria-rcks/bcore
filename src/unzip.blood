@@ -1051,6 +1051,7 @@ priv fn funzip_end(mut c: Ctx, text: str, status: u8) -> bool needs { Sys, std.o
 }
 
 pub fn funzip(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    c.werr_status = 3
     let u = Unzip { zone: zone_load(.None) }
     let at: u64 = 1
     if c.words.len() > 1 && (std.bytes.eq(c.words[1], b"--help") || std.bytes.eq(c.words[1], b"--version")) { c.put(if c.words[1].len() == 6 { FUNZIP_HELP } else { "funzip (bcore)\n" }); return true }

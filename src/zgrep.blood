@@ -75,6 +75,7 @@ priv fn packed_end(pid: i32) -> i32 needs { Sys, std.os.Libc } {
 priv const ZGREP_HELP: str = "Usage: zgrep [OPTION]... PATTERN [FILE]...\nSearch files that may be packed by gzip, with the grep in PATH and its options.\nNo FILE, or -, is standard input. -r and -Z aren't there.\n"
 
 pub fn zgrep(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    c.werr_status = 2
     let opts: Vec<std.bytes.Bytes> = [own(b"grep")]
     if std.bytes.eq(c.tool, b"zegrep") { opts.push(own(b"-E")) } else if std.bytes.eq(c.tool, b"zfgrep") { opts.push(own(b"-F")) }
     let files: Vec<std.bytes.Bytes> = []
@@ -166,6 +167,7 @@ pub fn zgrep(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
 // zcmp and zdiff
 
 pub fn zcmp(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    c.werr_status = 2
     let inside = std.bytes.eq(c.tool, b"zcmp")
     let opts: Vec<std.bytes.Bytes> = []
     let files: Vec<std.bytes.Bytes> = []

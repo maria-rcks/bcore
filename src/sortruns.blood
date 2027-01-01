@@ -5,7 +5,8 @@
 namespace bcore
 
 /// Lines that are in order: a named input that isn't open yet, or a temporary file. `level` says how often its lines have been merged.
-priv struct SortRun { name: std.bytes.Bytes = std.bytes.Bytes.new(), fd: i32 = -1, level: u64 = 0 }
+/// One input or temporary file. `plain` is an input that is open already, which no program has packed.
+priv struct SortRun { name: std.bytes.Bytes = std.bytes.Bytes.new(), fd: i32 = -1, level: u64 = 0, plain: bool = false }
 
 /// Where lines go: to standard output, or to a temporary file, maybe through a program that makes them smaller.
 priv struct SortSink { fd: i32 = -1, file: i32 = -1, pid: i32 = 0, buf: std.bytes.Bytes = std.bytes.Bytes.new() }
@@ -142,6 +143,16 @@ priv fn sort_finish(mut c: Ctx, p: SortPlan, w: SortWork, mut runs: Vec<SortRun>
         let from = runs.len() - n
         sort_fold(mut c, p, w, mut runs, from, 0)
     }
+    // All that is read is open before anything is taken from the output.
+    if output >= 0 {
+        for i in 0..runs.len() {
+            if runs[i].fd >= 0 || std.bytes.eq(runs[i].name, b"-") { continue }
+            let fd = files_open(HERE, runs[i].name, O_RDONLY, 0)
+            if fd < 0 { let m = own(b"open failed: "); m.push_bytes(quoted(runs[i].name, false)); sort_die(mut c, m, -fd) }
+            runs[i].fd = fd
+            runs[i].plain = true
+        }
+    }
     sort_output(mut c, output)
     let part: Vec<SortRun> = []
     std.mem.swap(mut part, mut runs)
@@ -158,7 +169,7 @@ priv fn sort_join(mut c: Ctx, p: SortPlan, w: SortWork, runs: Vec<SortRun>, mut 
         let pid: i32 = 0
         if fd < 0 && !std.bytes.eq(run.name, b"-") {
             fd = try { open_read(run.name)? } catch { std.os.Errno { code } => { let m = own(b"open failed: "); m.push_bytes(quoted(run.name, false)); sort_die(mut c, m, code); -1 } }
-        } else if fd < 0 { fd = 0 } else if w.program is .Some(_) {
+        } else if fd < 0 { fd = 0 } else if w.program is .Some(_) && !run.plain {
             let (from, back) = sort_pipe(mut c)
             pid = sort_program(mut c, w, true, fd, back, from)
             let _ = Sys.sys_close(back)
@@ -261,16 +272,27 @@ priv fn sort_output(mut c: Ctx, fd: i32) needs { Sys, std.os.Libc } {
         let _ = Sys.sys_dup2(fd, 1)?
         0
     } catch { std.os.Errno { code } => code }
-    let _ = Sys.sys_close(fd)
+    if fd != 1 { let _ = Sys.sys_close(fd) }
     if failed != 0 { sort_die(mut c, b"cannot use the output file", failed) }
 }
 
 /// `-m`.
-priv fn sort_merge(mut c: Ctx, p: SortPlan, w: SortWork, output: i32) needs { Sys, std.os.Libc } {
+priv fn sort_merge(mut c: Ctx, p: SortPlan, w: SortWork, given: i32) needs { Sys, std.os.Libc } {
+    let output = given
     let target = file_info(output)
     let runs: Vec<SortRun> = []
     let left: Vec<SortRun> = []
     let seen = false
+    // With few files that may be open, copies can't wait beside each other. Then all goes into one before the output is touched, and that has
+    // the place of standard output until then.
+    let own_ = false
+    let tight = 2 * w.names.len() + 2 > sort_files_most()
+    if tight && output > 1 {
+        let failed: i32 = try { let _ = Sys.sys_dup2(output, 1)?; 0 } catch { std.os.Errno { code } => code }
+        if failed != 0 { sort_die(mut c, b"cannot use the output file", failed) }
+        let _ = Sys.sys_close(output)
+        output = 1
+    }
     for i in 0..w.names.len() {
         let name = w.names[i].clone()
         let bare = std.bytes.eq(name, b"-")
@@ -283,18 +305,25 @@ priv fn sort_merge(mut c: Ctx, p: SortPlan, w: SortWork, output: i32) needs { Sy
             same = info is .Some(x) && x.dev == t.dev && x.ino == t.ino
         }
         // An input that is the output as well has to be somewhere else before that is emptied.
-        if same { left.push(SortRun { fd: sort_copy(mut c, w, name, i) }) } else { left.push(SortRun { name: move name }) }
+        if same && !tight { left.push(SortRun { fd: sort_copy(mut c, w, name, i) }) } else {
+            if same { own_ = true }
+             left.push(SortRun { name: move name })
+        }
     }
     // Fewer files may be open than there are: all that was merged so far and as many more as fit, until the rest fits.
-    let most = sort_files_most() - (if output >= 0 { 1 } else { 0 })
-    while left.len() > most && most > 2 {
+    let most = sort_files_most() - (if output > 1 { 1 } else { 0 })
+    while (left.len() > most || own_ && !(left.len() == 1 && left[0].fd >= 0)) && most > 2 {
         let part: Vec<SortRun> = []
-        for k in 0..most - 1 { part.push(SortRun { name: left[k].name.clone(), fd: left[k].fd }) }
-        left.drop_front(most - 1)
+        let many = if most - 1 < left.len() { most - 1 } else { left.len() }
+        if many > w.batch { many = w.batch }
+        for k in 0..many { part.push(SortRun { name: left[k].name.clone(), fd: left[k].fd }) }
+        left.drop_front(many)
         let s = SortSink.new(mut c, w, 0)
         sort_join(mut c, p, w, part, mut s)
         let _ = left.insert(0, SortRun { fd: s.done(mut c, w), level: 1 }) ?? ()
     }
+    // Emptying the output is only safe once nothing has to be read from it any more.
+    if own_ && !(left.len() == 1 && left[0].fd >= 0) { sort_die(mut c, b"cannot create temporary file", 24) }
     if left.len() <= w.batch {
         sort_finish(mut c, p, w, mut left, output)
         return

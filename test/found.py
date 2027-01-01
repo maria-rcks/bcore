@@ -6,7 +6,7 @@ found.py OURS ORIGINALS [--only WORDS] [-v]      Needs strace, bash and room in 
 import argparse, fcntl, os, resource, shutil, signal, subprocess, sys, tempfile, time
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument("ours"); ap.add_argument("originals"); ap.add_argument("--only"); ap.add_argument("-v", action="store_true"); a = ap.parse_args()
 top = tempfile.mkdtemp(prefix="bt-found-", dir="/dev/shm"); os.chdir(top); WHO = {"gnu": os.path.abspath(a.originals), "ours": top + "/bin"}; os.mkdir("bin")
-for t in "cat cp mv ln du df ls shred split rmdir file sysctl head tail seq sort uniq expr md5sum sha1sum sha256sum sha384sum sha512sum b2sum true".split(): os.symlink(os.path.abspath(a.ours), "bin/" + t)
+for t in "cat cp mv ln du df ls shred split rmdir file sysctl od shuf dd touch env cmp head tail seq sort uniq expr md5sum sha1sum sha256sum sha384sum sha512sum b2sum true".split(): os.symlink(os.path.abspath(a.ours), "bin/" + t)
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}; EXAMPLES = []; LOCALES = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.lower().replace("-", "").split()
 def example(name): return lambda f: EXAMPLES.append((name, f))
 def limits(**k):
@@ -103,6 +103,26 @@ def _(w):
         p = subprocess.run([WHO[w] + "/sysctl", "-p", "-"], input=line, capture_output=True, env=ENV, timeout=10)
         if p.returncode == 0 or open("outside", "rb").read() != b"SECRET\n": bad.append((line, p.returncode, p.stderr))
     return [tried, bad[:5]]
+
+@example("what never ends, what isn't there, and sort onto its own input with few open files")
+def _(w):
+    got = scenes(w, r"""
+        for n in 1 4096 100000; do timeout 9 tail -c $n /dev/zero | wc -c; done; timeout 9 tail -c 3 < /dev/zero | od -c
+        echo bar | timeout 9 tail -f - MISSING; echo $?; echo bar | timeout 9 tail -q -f MISSING - M2; echo $?; echo bar | timeout 9 tail -f -
+        seq 3 > out; ulimit -n 10; sort -m --batch-size=7 -o out out out out out out out out out out out; echo $?
+        echo 1 > out; echo 2 > b; ulimit -n 6; sort -m -o out b out b out b out; echo $?
+        echo 1 > out; echo 2 > b; ulimit -n 7; sort -m --batch-size=2 -o out b out b out b out; echo $?
+        echo a > F; ln F G; ln -s F l; cp -dl l F; echo $?; cp -dlf l G; echo $?
+        od -j 4096 /sys/kernel/profiling; echo $?; od -An -c -j 1 /sys/kernel/profiling
+        shuf -n0 nope; echo $?; shuf -n0 -o out nope; echo $?
+        dd count=00x99999999999999999999 if=/dev/zero of=/dev/null status=none; echo $?; dd skip=99999999999999999999x0 if=/dev/null status=none; echo $?
+        export TZ=UTC _POSIX2_VERSION=199209; touch 0102030499 f; stat -c %Y f; touch 0102030468 g; touch 1302030499 h
+        for t in ls expr env cmp sort cp; do command $t --help > /dev/full; echo $?; done 2> /dev/null
+    """)
+    # With too few even for that, the file that is read and written stays as it was.
+    with tempfile.TemporaryDirectory(dir=top) as d:
+        write(d + "/out", b"1\n2\n"); p = subprocess.run(["bash", "-c", "ulimit -n 5; sort -m -o out out out"], cwd=d, env={**ENV, "PATH": WHO[w] + ":/usr/bin:/bin"}, capture_output=True); got.append(open(d + "/out", "rb").read() in (b"1\n2\n", b"1\n1\n2\n2\n") and (p.returncode == 0) == (len(open(d + "/out").read()) == 8))
+    return got
 
 @example("file says what it can't read, and knows keys")
 def _(w):

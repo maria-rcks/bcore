@@ -325,6 +325,8 @@ priv fn opts_refused(mut c: Ctx, skip: u64, shorts: [u8], longs: [Long], help: s
                 }
                 i += 1
             } else if k >= n {
+                // What a full disk makes of it depends on the tool.
+                if main_named(" cmp dir ls vdir ", c.tool) { c.werr_status = 2 } else if main_named(" env timeout ", c.tool) { c.werr_status = 125 }
                 if k == n { c.put(help) } else { c.put(c.tool.clone()); c.put(b" (bcore)\n") }
                 return
             }
