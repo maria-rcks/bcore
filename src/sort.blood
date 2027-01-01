@@ -281,7 +281,15 @@ priv fn sort_memory_left(all: bool) -> u64 needs { Sys, std.os.Libc } {
     for what in [2i64, 9i64] {
         // RLIMIT_DATA, RLIMIT_AS
         let limits: [u64; 2] = [0, 0]
-        if Sys.sys_getrlimit(97, what, mut limits) == 0 && limits[0] < least { least = limits[0] }
+        if Sys.sys_getrlimit(97, what, mut limits) != 0 || limits[0] >= least { continue }
+        least = limits[0]
+        // The program itself has taken some of its addresses already, in pages.
+        if what == 9 && least < 256 << 20 {
+            let text = std.bytes.Bytes.zeroed(64)
+            let got = sort_left_read(b"/proc/self/statm\0", mut text, 64)
+            let used = sort_left_number(text.view_range(0, got), 0)
+            if used < 1 << 20 { least = if used * 4096 < least { least - used * 4096 } else { 0 } }
+        }
     }
     if !all { return least }
     let text = std.bytes.Bytes.zeroed(4096)
