@@ -6,7 +6,7 @@ found.py OURS ORIGINALS [--only WORDS] [-v]      Needs strace, bash and room in 
 import argparse, fcntl, os, resource, shutil, signal, subprocess, sys, tempfile, time
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument("ours"); ap.add_argument("originals"); ap.add_argument("--only"); ap.add_argument("-v", action="store_true"); a = ap.parse_args()
 top = tempfile.mkdtemp(prefix="bt-found-", dir="/dev/shm"); os.chdir(top); WHO = {"gnu": os.path.abspath(a.originals), "ours": top + "/bin"}; os.mkdir("bin")
-for t in "cat cp mv ln du df ls shred split rmdir file head tail seq sort uniq expr md5sum sha1sum sha256sum sha384sum sha512sum b2sum true".split(): os.symlink(os.path.abspath(a.ours), "bin/" + t)
+for t in "cat cp mv ln du df ls shred split rmdir file sysctl head tail seq sort uniq expr md5sum sha1sum sha256sum sha384sum sha512sum b2sum true".split(): os.symlink(os.path.abspath(a.ours), "bin/" + t)
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}; EXAMPLES = []; LOCALES = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.lower().replace("-", "").split()
 def example(name): return lambda f: EXAMPLES.append((name, f))
 def limits(**k):
@@ -82,6 +82,27 @@ def _(w):
     """)
     if os.geteuid() == 0: got += scenes(w, "mkdir -p a/b/c; mount --bind a a/b/c || exit 9; du a > /dev/null; echo $?; umount a/b/c")
     return got
+
+@example("sysctl never leaves /proc/sys")
+def _(w):
+    if w == "gnu": return [500, []]
+    tried = 0; up = "../" * 12; out = top[1:] + "/outside"; dotted = lambda n: n.translate(str.maketrans("./", "/.")); bad = []
+    names = ["kernel/" + up + out, "-kernel/" + up + out, up + out, "kernel/./" + up + out, "kernel//" + up.replace("/", "//") + out, "/proc/sys/kernel/" + up + out, "kernel/random/" + up + out, "kernel/" + up + top[1:] + "/out*", "*/" + up + out, "kernel/..", "..", "kernel/" + up + "proc/self/environ"]
+    names += [dotted(n) for n in names] + ["kernel." + dotted(up + out)]
+    for name in names:
+        for how in (["-n"], ["-e"], ["-N"], ["-b"], ["-r", "."], ["-w"], ["-q"], ["-p"], ["-p", "-"], ["--load"]):
+            for strange in ([], ["strace", "-qq", "-o", "/dev/null", "-e", "trace=openat2", "-e", "inject=openat2:error=ENOSYS"]):
+                write("outside", b"SECRET\n"); line = name + "=7"; inp = b""; args = how + ["--", name]
+                if how[0] in ("-w", "-q"): args = how + ["--", line]
+                if how[0] in ("-p", "--load"): write("conf", line.encode() + b"\n"); inp = line.encode() + b"\n"; args = how if how[1:] else ["--load=conf"]
+                p = subprocess.run(strange + [WHO[w] + "/sysctl", *args], input=inp, capture_output=True, env={**ENV, "MARK": "SECRET"}, timeout=10)
+                tried += 1
+                if open("outside", "rb").read() != b"SECRET\n" or b"SECRET" in p.stdout or b"/.." in name.encode() and p.returncode == 0 and how != ["-e"]: bad.append((how, name, p.returncode, p.stdout[:80], p.stderr[:80]))
+    # A NUL ends a name for the kernel, but not for who looks for parts of it.
+    for line in (b"kernel/..\0x/../../" + out.encode() + b"=7\n", b"kernel/../../../" + out.encode() + b"\0=7\n"):
+        p = subprocess.run([WHO[w] + "/sysctl", "-p", "-"], input=line, capture_output=True, env=ENV, timeout=10)
+        if p.returncode == 0 or open("outside", "rb").read() != b"SECRET\n": bad.append((line, p.returncode, p.stderr))
+    return [tried, bad[:5]]
 
 @example("file says what it can't read, and knows keys")
 def _(w):

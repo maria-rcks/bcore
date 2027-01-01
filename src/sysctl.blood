@@ -14,6 +14,83 @@ priv fn sysctl_path(name: [u8]) -> std.bytes.Bytes {
     p
 }
 
+/// Whether a path has a part `..`, or ends early at a NUL. Such a name can lead anywhere.
+pub fn path_strays(path: [u8]) -> bool {
+    let at: u64 = 0
+    if std.bytes.find_byte(path, 0, path.len(), 0) < path.len() { return true }
+    while at <= path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        if end - at == 2 && path[at] == '.' && path[at + 1] == '.' { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// Opens what has this path below `/proc/sys`, and nothing that is anywhere else. All of `sysctl` gets to its files this way.
+/// Answers the descriptor or minus the error, and EXDEV for what isn't below.
+priv fn sysctl_open(path: [u8], flags: i32) -> i32 needs { Sys, std.os.Libc } {
+    if path.len() < 9 || !std.bytes.eq(path[..9], b"/proc/sys") || path_strays(path) { return -18 }
+    let rel = std.bytes.Bytes.new()
+    for b in path[9..] { if rel.len() > 0 || b != '/' { rel.push_byte(b) } }
+    if rel.len() == 0 { rel.push_byte('.') }
+    let base = files_open(HERE, b"/proc/sys", O_PATH | O_DIRECTORY | O_NOFOLLOW, 0)
+    if base < 0 { return base }
+    defer { let _ = Sys.sys_close(base) }
+    // openat2, with RESOLVE_BENEATH, RESOLVE_NO_SYMLINKS and RESOLVE_NO_MAGICLINKS: the kernel makes sure of it itself.
+    let how = std.bytes.Bytes.zeroed(24)
+    let bits = (flags | O_CLOEXEC).to_u64()
+    for k in 0..4 { how.set(k, (bits >> (8 * k) & 255).to_u8()) }
+    how.set(16, 8 | 4 | 2)
+    let w = CWords.new([rel.clone(), move how], 0)
+    let got = ask(437, base.to_u64(), w.at[0], w.at[1], 24, 0)
+    let _ = w.alive()
+    if got >= 0 || got != -38 && got != -1 { return got.to_i32() }
+    // A kernel without it, or a sandbox that doesn't know it: part by part, and never through a link.
+    let here = base
+    let at: u64 = 0
+    while at < rel.len() {
+        let end = std.bytes.find_byte(rel, at, rel.len(), '/')
+        let part = own(rel.view_range(at, end))
+        at = end + 1
+        while at < rel.len() && rel.byte(at) == '/' { at += 1 }
+        let last = at >= rel.len()
+        let next = files_open(here, part, O_NOFOLLOW | (if last { flags } else { O_PATH | O_DIRECTORY }), 0)
+        if here != base { let _ = Sys.sys_close(here) }
+        if next < 0 || last { return next }
+        here = next
+    }
+    -ENOENT
+}
+
+/// What is there, without opening it for reading.
+priv fn sysctl_look(path: [u8]) -> CpLook needs { Sys, std.os.Libc } {
+    let fd = sysctl_open(path, O_PATH)
+    if fd < 0 { return CpLook { code: -fd, ..cp_look_fd(-1) } }
+    let look = cp_look_fd(fd)
+    let _ = Sys.sys_close(fd)
+    look
+}
+
+priv fn sysctl_names(path: [u8]) -> FileNames needs { Sys, std.os.Libc } {
+    let fd = sysctl_open(path, O_RDONLY | O_DIRECTORY)
+    if fd < 0 { return FileNames { text: std.bytes.Bytes.new(), all: [] } }
+    defer { let _ = Sys.sys_close(fd) }
+    let room = std.bytes.Bytes.new()
+    files_names(fd, mut room)
+}
+
+/// Refuses a name that leads out of `/proc/sys`. True if it did.
+priv fn sysctl_strays(mut c: Ctx, path: [u8]) -> bool needs { Sys, std.os.Libc } {
+    // A name of nothing but dots and slashes is none.
+    let some = false
+    for b in path[10..] { if b != '/' && b != '.' { some = true } }
+    if some && !path_strays(path) { return false }
+    let m = own(b"Path is not under /proc/sys/: ")
+    for b in path { if b >= 32 && b != 127 { m.push_byte(b) } else { m.push_byte('?') } }
+    c.complain(m, 0)
+    true
+}
+
 /// The name of a path, always with dots between the parts.
 priv fn sysctl_name(path: [u8]) -> std.bytes.Bytes {
     let n = std.bytes.Bytes.new()
@@ -24,7 +101,7 @@ priv fn sysctl_name(path: [u8]) -> std.bytes.Bytes {
 priv fn Sysctl.wants(s: Sysctl, name: [u8]) -> bool { if s.pattern is .Some(r) { r.match_(name, true).found } else { true } }
 
 priv fn Sysctl.show(s: Sysctl, mut c: Ctx, path: [u8], all: bool) needs { Sys, std.os.Libc } {
-    let look = cp_look(HERE, cpath(path), 0)
+    let look = sysctl_look(path)
     if look.code != 0 {
         if s.ignore || all { return }
         let m = own(b"cannot stat ")
@@ -33,7 +110,7 @@ priv fn Sysctl.show(s: Sysctl, mut c: Ctx, path: [u8], all: bool) needs { Sys, s
         return
     }
     if look.mode & 0xf000 == 0x4000 {
-        let n = where_names(path)
+        let n = sysctl_names(path)
         let list: Vec<std.bytes.Bytes> = []
         for f in n.all { list.push(own(n.text.view_range(f.at, f.end - 1))) }
         list.sort_by { (a: std.bytes.Bytes, b: std.bytes.Bytes) -> Ordering => std.bytes.cmp(a, b) }
@@ -43,7 +120,7 @@ priv fn Sysctl.show(s: Sysctl, mut c: Ctx, path: [u8], all: bool) needs { Sys, s
     let name = sysctl_name(path)
     if !s.wants(name) || look.mode & 0x124 == 0 { return }
     if s.names { name.push_byte('\n'); c.put(name); return }
-    let fd = files_open(HERE, path, O_RDONLY, 0)
+    let fd = sysctl_open(path, O_RDONLY)
     let d = std.bytes.Bytes.new()
     let code: i32 = if fd < 0 { -fd } else { try { while fill_more(mut d, fd, 65536)? > 0 { continue() }; 0 } catch { std.os.Errno { code } => code } }
     if fd >= 0 { let _ = Sys.sys_close(fd) }
@@ -71,9 +148,10 @@ priv fn Sysctl.show(s: Sysctl, mut c: Ctx, path: [u8], all: bool) needs { Sys, s
 
 /// Changes one setting. With `mild` nothing is said if that can't be.
 priv fn Sysctl.set(s: Sysctl, mut c: Ctx, path: [u8], value: [u8], mild: bool) needs { Sys, std.os.Libc } {
+    if sysctl_strays(mut c, path) { return }
     let name = sysctl_name(path)
     if !s.wants(name) { return }
-    let look = cp_look(HERE, cpath(path), 0)
+    let look = sysctl_look(path)
     if look.code != 0 {
         if s.ignore || mild { return }
         let m = own(b"cannot stat ")
@@ -84,7 +162,12 @@ priv fn Sysctl.set(s: Sysctl, mut c: Ctx, path: [u8], value: [u8], mild: bool) n
     let code: i32 = if look.mode & 0xf000 == 0x4000 { 21 } else if s.dry { 0 } else {
         let v = own(value)
         v.push_byte('\n')
-        (0 - step_write(path, v)).to_i32()
+        let fd = sysctl_open(path, O_WRONLY)
+        if fd < 0 { -fd } else {
+            let code: i32 = try { write_all(fd, v)?; 0 } catch { std.os.Errno { code } => code }
+            let _ = Sys.sys_close(fd)
+            code
+        }
     }
     if code != 0 {
         if mild { return }
@@ -105,14 +188,15 @@ priv fn Sysctl.set(s: Sysctl, mut c: Ctx, path: [u8], value: [u8], mild: bool) n
 priv fn sysctl_all(path: [u8]) -> Vec<std.bytes.Bytes> needs { Sys, std.os.Libc } {
     let star = false
     for b in path { if b == '*' || b == '?' || b == '[' { star = true } }
-    if !star { return [own(path)] }
+    // One that leads elsewhere is refused by whoever uses it.
+    if !star || path_strays(path) { return [own(path)] }
     let all: Vec<std.bytes.Bytes> = [own(b"/proc/sys")]
     let at: u64 = 10
     while at < path.len() {
         let end = std.bytes.find_byte(path, at, path.len(), '/')
         let next: Vec<std.bytes.Bytes> = []
         for base in all {
-            let n = where_names(base)
+            let n = sysctl_names(base)
             for f in n.all { let name = n.text.view_range(f.at, f.end - 1); if zip_fits(path[at..end], name, false, false) { let p = base.clone(); p.push_byte('/'); p.push_bytes(name); next.push(move p) } }
         }
         all = move next
@@ -229,7 +313,7 @@ pub fn sysctl(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         let eq = std.bytes.find_byte(w, 0, w.len(), '=')
         if eq < w.len() { s.set(mut c, sysctl_path(sysctl_trim(w.view_range(0, eq))), sysctl_trim(w.view_range(eq + 1, w.len())), false); continue }
         if s.write { let m = own(b"command line("); m.push_u64(k); m.push_str("): invalid syntax, continuing..."); c.complain(m, 0); continue }
-        for q in sysctl_all(sysctl_path(w)) { s.show(mut c, q, false) }
+        for q in sysctl_all(sysctl_path(w)) { if sysctl_strays(mut c, q) { c.status = 255; return true }; s.show(mut c, q, false) }
     }
     true
 }
