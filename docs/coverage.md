@@ -97,6 +97,7 @@ Several archives by a pattern come in the order of their names. `unzip` has no `
 - In names of files and in what is typed, everything that could steer a terminal is spelled out. `more` does that too on a terminal, where Debian's prints it as it is.
 - Options also count behind the names of files. A file that can't be opened makes `less` end with 1 if its output isn't a terminal, and the message goes to standard error.
 - After `-S`, `-N`, an arrow to the side, the rows are cut anew, and where lines are cut the first row begins with a line. less 668 keeps the old rows until they leave the screen, so letters are missing or stand there twice.
+- Colors go on behind a match that is turned round. less 668 remembers only the last three color codes there and loses the ones before.
 - With `-s`, `G` goes to the very end. less 668 stops a line before it if the text ends with an empty one.
 - Some messages differ where nothing can be found: after a search without a match, `Esc u` switches the marks where less 668 says there was no search, and on a short text with `-a` it is "Nothing to search". `N` after `&` alone needs a search of its own. Keys behind `+` aren't printed on the screen while they are done.
 - `more` goes to the places that `'`, `:n` and `:p` name, and shows the lines around a match, where Debian's shows others. `b` goes back by rows of the screen, not by lines, and stays in the file, where Debian's goes too far if lines are long and leaves a short file for the next one.

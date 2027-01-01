@@ -4,7 +4,7 @@ namespace bcore
 priv const LESS_HELP: str = "Usage: less [OPTION]... [FILE]...\nShow the FILEs, or standard input, one screen at a time. Options can also be in the variable LESS.\n\nKeys. N is a number typed before.\n  h H            this help; q  leave it, or less\n  Enter e j  Down     N lines on; y k  Up  N lines back; J K  also past the ends\n  Space f  PageDown   N lines on (a screen); b  PageUp  back\n  d u            half a screen on or back, or N lines from then on; z w  the same for a whole screen\n  Right Left     half a screen to the side, or N columns; Esc }  Esc {  all the way\n  g <  Home      line N, or the first; G >  End  line N, or the last; p %  N percent into the file\n  F              go to the end and wait for more, until ^C\n  /PATTERN       the Nth line on with a match; ?PATTERN  backwards\n                 PATTERN is an extended expression. In front of it ! or ^N finds lines without, ^R takes it as plain text,\n                 ^W goes on around the end, ^K stays here, ^E or * goes on in other files, ^F or @ begins at the first\n  n N            the next match, and the other way round; Esc n  Esc N  also in other files; Esc u  stop or start marking them\n  &PATTERN       only lines with a match; & alone  all lines\n  mX 'X          remember a place as X, and go there; ''  the place before the last jump; '^ '$  the ends\n  :n :p :x :d    the next file, the one before, the first, take this one off the list; :e or E  other files\n  = ^G :f        where this is; r ^L  draw the screen again; R  read the file again\n  -X _X          change option X, and show it, or --NAME and __NAME; +X  behind less on the command line, keys to begin with\n\nOptions.\n  -F  leave at once if all fits on a screen; -X  leave the screen as it is at the end; -e -E  leave at the second or first end of the file\n  -S  cut long lines; -N  number them; -s  one empty line for several; -R  let colors through; -x N  tabs every N columns\n  -i  small letters in patterns match large ones; -I  letters of both kinds always do; -G -g  mark no matches, or only the last\n  -p PATTERN  begin there; -j N  show what was found in line N; -a  search from the end of the screen on\n  -m -M  longer prompts; -P TEXT  prompts of your own; -~  no ~ behind the end; -w -W  mark the first new line\n  -z N  lines in a screen; -h N, -y N  how far to scroll; -# N  how far to the side; -c  draw from the top; -K  ^C leaves; -f  open anything\n  -U  show backspaces, tabs and returns as letters; --header=L,C,N  L lines from line N on and C columns stay in sight\n  --line-num-width=N; --rscroll=X  the sign for cut lines; --match-shift=N; --search-options=NFEKRW  signs for every pattern\n"
 
 /// A short name and a long one, and what kind of option it is: b switches, n takes a number, s a text, x does nothing here, - can't be had. Those from 128 on have only the long name.
-priv const LESS_OPTIONS: [(u8, str, u8); 89] = [
+priv const LESS_OPTIONS: [(u8, str, u8); 88] = [
     ('a', "search-skip-screen", 'b'), ('A', "SEARCH-SKIP-SCREEN", 'x'), ('b', "buffers", 'i'), ('B', "auto-buffers", 'x'), ('c', "clear-screen", 'b'), ('C', "CLEAR-SCREEN", 'c'), ('d', "dumb", 'x'), ('D', "color", 'S'),
     ('e', "quit-at-eof", 'b'), ('E', "QUIT-AT-EOF", 'b'), ('f', "force", 'b'), ('F', "quit-if-one-screen", 'b'), ('g', "hilite-search", 'b'), ('G', "HILITE-SEARCH", 'b'), ('h', "max-back-scroll", 'n'), ('i', "ignore-case", 'b'),
     ('I', "IGNORE-CASE", 'b'), ('j', "jump-target", 'n'), ('J', "status-column", 'x'), ('k', "lesskey-file", '-'), ('K', "quit-on-intr", 'b'), ('L', "no-lessopen", 'x'), ('m', "long-prompt", 'b'), ('M', "LONG-PROMPT", 'b'),
@@ -16,7 +16,7 @@ priv const LESS_OPTIONS: [(u8, str, u8); 89] = [
     (141, "exit-follow-on-close", 'b'), (35, "shift", 'n'), (34, "quotes", 'S'), (113, "silent", 'x'), (81, "SILENT", 'x'), (142, "use-color", 'x'), (142, "incsearch", 'x'),
     (142, "mouse", 'x'), (142, "MOUSE", 'x'), (142, "no-keypad", 'x'), (142, "no-histdups", 'x'), (142, "save-marks", 'x'), (142, "file-size", 'x'), (142, "follow-name", 'x'),
     (142, "no-vbell", 'x'), (142, "redraw-on-quit", 'x'), (142, "status-line", 'x'), (142, "use-backslash", 'x'), (142, "show-preproc-errors", 'x'), (143, "wheel-lines", 'S'), (143, "intr", 'S'),
-    (143, "status-col-width", 'S'), (143, "modelines", 'S'), (144, "wordwrap", '-'), (144, "lesskey-src", '-'), (144, "lesskey-content", '-'), (144, "lesskey-context", '-'), (144, "no-search-header-columns", '-'),
+    (143, "status-col-width", 'S'), (143, "modelines", 'S'), (144, "wordwrap", '-'), (144, "lesskey-src", '-'), (144, "lesskey-content", '-'), (144, "no-search-header-columns", '-'),
 ]
 
 priv const LESS_KEYS: [(str, u8); 92] = [
@@ -60,6 +60,11 @@ pub struct Less {
     heads: u64 = 0, hold: u64 = 0, head_line: u64 = 1, head_rows: Vec<u64> = [], head_known: bool = false, floor: u64 = 0, first: u64 = 0, head_bare: bool = false, head_skip: bool = false
     /// Signs in front of a pattern as bits: 1 lines without it, 2 from the first file on, 4 on in other files, 8 stay here, 32 plain text, 64 around the end.
     ways: u8 = 0, usual: u8 = 0, lasting: u8 = 0
+    /// What a change of an option asks for: 2 the other way round, 0 after `-+`, 1 after `-!` and 3 only what it is.
+    sign: u8 = 2
+    missed: bool = false
+    /// What was typed behind a number: a point and what follows, for a part of a percent.
+    part: std.bytes.Bytes = std.bytes.Bytes.new()
     /// How backspaces, returns and tabs are shown: by `-u` and `-U`, and each by its own option.
     special: u8 = 0, backs: u8 = 0, returns: u8 = 0, tabs: u8 = 0
     width: u64 = 7, beside: Option<u64> = .None, closes: bool = false, retry: u8 = 0
@@ -389,7 +394,7 @@ priv fn less_ask(mut l: Less) needs { Sys, std.os.Libc } {
     }
     if l.letters.len() > 0 || l.count.is_some() {
         l.screen.out.push_str(if l.letters.len() > 0 { " " } else { ":" })
-        if l.count is .Some(n) { l.screen.out.push_u64(n) }
+        if l.count is .Some(n) { if n > 0 || l.part.len() == 0 { l.screen.out.push_u64(n) }; l.screen.out.push_bytes(l.part) }
         let typed = std.bytes.Bytes.new()
         for b in l.letters { typed.push_byte(b) }
         l.screen.out.push_bytes(pager_clean(typed))
@@ -404,7 +409,7 @@ priv fn less_ask(mut l: Less) needs { Sys, std.os.Libc } {
     if t.len() == 0 { l.screen.out.push_byte(':') } else {
         // One that is too long for the line loses its beginning.
         let from: u64 = 0
-        while text_width(t.view_range(from, t.len()), true) >= l.screen.cols { from += 1; while from < t.len() && t.byte(from) & 0xc0 == 0x80 { from += 1 } }
+        while text_width(t.view_range(from, t.len()), true) > l.screen.cols { from += 1; while from < t.len() && t.byte(from) & 0xc0 == 0x80 { from += 1 } }
         l.screen.out.push_str("\x1b[7m")
         l.screen.out.push_bytes(t.view_range(from, t.len()))
         l.screen.out.push_str("\x1b[m")
@@ -442,27 +447,29 @@ priv fn less_key(mut l: Less, watch: bool, ms: i64) -> Option<u8> needs { Sys, s
 priv fn less_signals(mut l: Less) needs { Sys, std.os.Libc } {
     let bits = Sys.sys_pager_came()
     if bits & 2 != 0 { l.screen.measure(); less_reshape(mut l); l.drawn = true; l.lead = 0; l.message.clear(); l.fresh = false }
-    if bits & 1 != 0 { l.text.broke = true; l.letters.clear(); l.count = .None }
+    if bits & 1 != 0 { l.text.broke = true; l.letters.clear(); l.count = .None; l.part.clear() }
 }
 
 /// What an option changed is shown before anything else is typed.
 priv fn less_now(mut l: Less) needs { Sys, std.os.Libc } { if l.changed && l.drawn { l.changed = false; l.hold_ = false; let old = std.mem.take(mut l.frame); less_look(mut l); less_draw(mut l, old) } }
 
 /// Reads a line at the bottom, after `ask`. `None` if it was given up.
-priv fn less_line(mut l: Less, ask_: str) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } { less_typed(mut l, ask_, 0) }
+priv fn less_line(mut l: Less, ask_: str) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } { less_typed(mut l, ask_, 0, false) }
 
 /// The same for a pattern, where the first letters can be signs. `signs` has those that there are, and `ways` gets those that were typed.
-priv fn less_typed(mut l: Less, ask_: str, signs: u8) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+/// With `names` it is an option's name: as soon as it can be only one, that is filled in.
+priv fn less_typed(mut l: Less, ask_: str, signs: u8, names: bool) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
     less_now(mut l)
     let d = std.bytes.Bytes.new()
     let plain = false
     l.ways = l.usual & signs
     let back = l.past.len()
+    let filled = false
     loop {
         let ask = std.bytes.Bytes.new()
         for w in [(1u8, "Non-match "), (2, "First-file "), (4, "EOF-ignore "), (8, "Keep-pos "), (32, "Regex-off "), (64, "Wrap ")] { if l.ways & w.0 != 0 { ask.push_str(w.1) } }
         if plain { ask.push_str("Lit ") }
-        ask.push_str(ask_)
+        ask.push_str(if names { match l.sign { 0 => "--+", 1 => "--!", 2 => "--", _ => "__" } } else { ask_ })
         l.screen.out.push_str("\r\x1b[K")
         l.screen.out.push_bytes(ask)
         let shown = pager_clean(d)
@@ -477,6 +484,10 @@ priv fn less_typed(mut l: Less, ask_: str, signs: u8) -> Option<std.bytes.Bytes>
             if l.force { let old = std.mem.take(mut l.frame); less_look(mut l); less_draw(mut l, old) }
             continue
         }
+        if names && (b == '\r' || b == '\n' || b == '=') { return .Some(move d) }
+        // Of a name that was filled in nothing can be taken back.
+        if filled && (b == 127 || b == 8 || b == 21) { return .None }
+        if filled { continue }
         if b == '\r' || b == '\n' { if d.len() > 0 { l.past.push(d.clone()) }; return .Some(move d) }
         if b == 127 || b == 8 {
             if d.len() == 0 { return .None }
@@ -487,6 +498,11 @@ priv fn less_typed(mut l: Less, ask_: str, signs: u8) -> Option<std.bytes.Bytes>
         }
         if b == 21 { if d.len() == 0 { return .None }; d.clear(); continue }
         if plain { plain = false; d.push_byte(b); continue }
+        if names && d.len() == 0 && (b == '+' || b == '!' || b == '-' || b == '_') {
+            // `--+` and `--!` as well, and each sign once more takes itself back.
+            if l.sign < 3 { if b == '+' { l.sign = if l.sign == 0 { 2 } else { 0 } } else if b == '!' { l.sign = if l.sign == 1 { 2 } else { 1 } } }
+            continue
+        }
         if signs != 0 && d.len() == 0 {
             let way: u8 = match b { 14 | '!' => 1, 6 | '@' => 2, 5 | '*' => 4, 11 => 8, 18 => 32, 23 => 64, _ => 0 }
             if way & signs != 0 {
@@ -498,8 +514,8 @@ priv fn less_typed(mut l: Less, ask_: str, signs: u8) -> Option<std.bytes.Bytes>
             if b == 12 { plain = true; continue }
             if b == 19 { less_say(mut l, "bcore's less can't search for a part of a pattern"); return .None }
         }
-        if b == 23 { while d.len() > 0 && d.byte(d.len() - 1) == ' ' { d.truncate(d.len() - 1) }; while d.len() > 0 && d.byte(d.len() - 1) != ' ' { d.truncate(d.len() - 1) }; continue }
-        if b == 27 {
+        if b == 23 && !names { while d.len() > 0 && d.byte(d.len() - 1) == ' ' { d.truncate(d.len() - 1) }; while d.len() > 0 && d.byte(d.len() - 1) != ' ' { d.truncate(d.len() - 1) }; continue }
+        if b == 27 && !names {
             // The arrows bring back what was typed before.
             if l.screen.keys.len() >= 2 {
                 let way = l.screen.keys[1]
@@ -511,6 +527,15 @@ priv fn less_typed(mut l: Less, ask_: str, signs: u8) -> Option<std.bytes.Bytes>
         }
         if b == 22 { if less_key(mut l, false, -1) is .Some(x) { d.push_byte(x) }; continue }
         d.push_byte(b)
+        if names {
+            let got = less_named_here(d)
+            if got.0 != 0 {
+                let large = d.byte(0) >= 'A' && d.byte(0) <= 'Z'
+                d.clear()
+                for x in own(got.2).view_of() { d.push_byte(if large && x >= 'a' && x <= 'z' { x - 32 } else { x }) }
+                filled = true
+            }
+        }
     }
 }
 
@@ -649,6 +674,7 @@ priv fn less_find(mut l: Less, back: bool, n: u64, again: bool, ways: u8) needs 
     // Now the size is known if everything is there.
     if l.text.fd == 0 { let e = l.text.end; let _ = l.text.get(e) }
     if found is .Some(x) {
+        l.missed = false
         let m = l.text.matches(x, s, l.shape.colors, true, std.u64.MAX)
         if ways & 8 == 0 { l.hit = .Some(x); less_jump(mut l, x) }
         if around && ways & 8 == 0 { less_say(mut l, if back { "Search hit top; continuing at bottom" } else { "Search hit bottom; continuing at top" }) }
@@ -662,16 +688,18 @@ priv fn less_find(mut l: Less, back: bool, n: u64, again: bool, ways: u8) needs 
             let end: u64 = 0
             for c in row.cells { if c.at < m[0].0 { col += c.wide.to_u64() }; if c.at < m[0].1 { end += c.wide.to_u64() } }
             let wide = l.shape.cols
-            if col < l.shape.shift || end > l.shape.shift + wide - 1 {
-                l.shape.shift = if end < wide { 0 } else { col - (if col < (l.beside ?? wide / 2) { col } else { l.beside ?? wide / 2 }) }
-                // Never further than to where the line ends.
-                if row.wide + 1 > wide && l.shape.shift > row.wide + 1 - wide { l.shape.shift = row.wide + 1 - wide }
+            if end + 1 < wide && l.shape.shift > 0 || col < l.shape.shift || end + 1 >= l.shape.shift + wide {
+                // Where the end of the line can be seen as well, or else with the match in the middle.
+                let most = if row.wide + 1 > wide { row.wide + 1 - wide } else { 0 }
+                let middle = l.beside ?? wide / 2
+                l.shape.shift = if end + 1 < wide { 0 } else if col >= most && end + 1 < most + wide { most } else if col > middle { col - middle } else { 0 }
                 less_reshape(mut l)
             }
         }
     } else {
         if l.which != home && home < l.files.len() { less_switch(mut l, home); l.marked = false }
         l.hit = .None
+        l.missed = true
         less_say(mut l, "Pattern not found")
         if around { l.next = own(if back { "Search hit top; continuing at bottom" } else { "Search hit bottom; continuing at top" }) }
     }
@@ -844,11 +872,22 @@ priv fn less_named(name: [u8]) -> (u8, u8, str) {
     if got.1 == 1 { (0, 1, "") } else { got }
 }
 
+/// The same while less runs, where `help` and `version` are names as well.
+priv fn less_named_here(name: [u8]) -> (u8, u8, str) {
+    let got = less_named(name)
+    for o in [(63u8, "help"), (86, "version")] {
+        let full: [u8] = o.1
+        if name.len() == 0 || !std.bytes.starts_with(full, less_small(name)) { continue }
+        return if got.0 != 0 || got.1 == 1 { (0, 1, "") } else { (o.0, 'h', o.1.clone()) }
+    }
+    got
+}
+
 /// Switches an option on, or with `off` back to what is usual, or with `turn` the other way round. What it is then, in words.
 priv fn less_option(mut l: Less, id: u8, how: u8) -> str {
     // `how` is 1 for on, 0 for off, 2 for the other way round and 3 for a question.
     match id {
-        'a' => { l.skips = less_pick(l.skips, how); if l.skips { "Search skips displayed screen" } else { "Search includes displayed screen" } }
+        'a' => { l.skips = less_pick(l.skips, how); if l.skips { "Search skips displayed screen" } else { "Search includes all of displayed screen" } }
         'c' | 'C' => { l.clears = less_pick(l.clears, how); if l.clears { "Repaint by painting from top of screen" } else { "Repaint by scrolling from bottom of screen" } }
         'e' | 'E' => { let v: u8 = if id == 'e' { 1 } else { 2 }; l.leave = less_level(l.leave, v, how); if l.leave == 0 { "Don't quit at end-of-file" } else if l.leave == 1 { "Quit at end-of-file" } else { "Quit immediately at end-of-file" } }
         'f' => { l.any = less_pick(l.any, how); if l.any { "Open even non-regular files" } else { "Open only regular files" } }
@@ -862,10 +901,13 @@ priv fn less_option(mut l: Less, id: u8, how: u8) -> str {
         'K' => { l.quits = less_pick(l.quits, how); if l.quits { "Interrupt (ctrl-C) exits less" } else { "Interrupt (ctrl-C) returns to prompt" } }
         'm' | 'M' => { let v: u8 = if id == 'm' { 1 } else { 2 }; l.level = less_level(l.level, v, how); if l.level == 0 { "Short prompt" } else if l.level == 1 { "Medium prompt" } else { "Long prompt" } }
         'n' | 'N' => {
-            if id == 'N' { l.numbers = less_pick(l.numbers, how); if l.numbers { l.counts = true } }
-            else { if how == 0 { l.counts = true } else if how == 1 { l.counts = false } else if how == 2 { l.counts = !l.counts }; if how != 3 { l.numbers = false } }
+            let v: u8 = if id == 'N' { 2 } else { 1 }
+            let now: u8 = if l.numbers { 2 } else if l.counts { 1 } else { 0 }
+            let to: u8 = if how == 0 { 1 } else if how == 1 { if id == 'N' { 2 } else { 0 } } else if how == 2 { if now == v { 0 } else { v } } else { now }
+            l.numbers = to == 2
+            l.counts = to > 0
             less_reshape(mut l)
-            if l.numbers { "Constantly display line numbers" } else if l.counts && id == 'N' && how == 3 || l.counts && id == 'n' { "Use line numbers" } else { "Don't use line numbers" }
+            if to == 2 { "Constantly display line numbers" } else if to == 1 { "Use line numbers" } else { "Don't use line numbers" }
         }
         'r' | 'R' => { l.shape.colors = less_pick(l.shape.colors, how); less_reshape(mut l); if l.shape.colors { "Display ANSI sequences directly, other control characters as ^X" } else { "Display control characters as ^X" } }
         's' => { l.shape.squeeze = less_pick(l.shape.squeeze, how); less_reshape(mut l); if l.shape.squeeze { "Squeeze multiple blank lines" } else { "Display all blank lines" } }
@@ -1051,72 +1093,93 @@ priv fn less_wrong(id: u8, v: [u8]) -> std.bytes.Bytes {
 
 priv fn less_none(mut l: Less, id: u8, name: [u8]) { let m = own(b"bcore's less has no -"); if id < 128 { m.push_byte(id) } else { m.push_byte('-'); m.push_bytes(name) }; l.message = move m }
 
+/// So much of `size`, to the nearest byte, and where two are as near to the even one. `part` is the point and the digits behind the percent.
+priv fn less_percent(size: u64, percent: u64, part: [u8]) -> u64 {
+    let k = percent
+    let all: u64 = 100
+    for i in 1..part.len() { if i > 4 || part[i] < '0' || part[i] > '9' { break }; k = k * 10 + (part[i] - '0').to_u64(); all *= 10 }
+    let p = size / all * k + size % all * k / all
+    let rest = size % all * k % all
+    if rest * 2 > all || rest * 2 == all && p % 2 == 1 { p + 1 } else { p }
+}
+
+/// What an option with a number or a text is set to, in words.
+priv fn less_setting(l: Less, id: u8) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    match id {
+        'j' => { m.push_str("Position target at screen line "); m.push_i64(l.target) }
+        'x' => { m.push_str("Tab stops every "); m.push_u64(l.shape.tab); m.push_str(" spaces") }
+        'z' => { m.push_str("Scroll window size is "); m.push_i64(l.size); m.push_str(" lines") }
+        'h' => { m.push_str("Backwards scroll limit is "); m.push_i64(l.most_back); m.push_str(" lines") }
+        'y' => { m.push_str("Forward scroll limit is "); m.push_i64(l.most_on); m.push_str(" lines") }
+        128 => { m.push_str("Header (lines,columns,line-number) is "); m.push_u64(l.heads); m.push_byte(','); m.push_u64(l.hold); m.push_byte(','); m.push_u64(if l.heads == 0 && l.hold == 0 { 0 } else { l.head_line }) }
+        129 => { m.push_str("rscroll character is "); m.push_bytes(l.screen.sign) }
+        130 => { m.push_str("Line number width is "); m.push_u64(l.width); m.push_str(" chars") }
+        131 => { m.push_str("Search match shift is "); if l.beside is .Some(n) { m.push_u64(n) } else { m.push_str(".5 of screen width") } }
+        132 => { m.push_str("search options: "); for k in 0..7 { if l.usual >> k.to_u8() & 1 != 0 { m.push_byte("NFEK RW".byte(k)) } }; if l.usual == 0 { m.push_byte('-') } }
+        _ => { m.push_str("Horizontal shift "); m.push_u64(l.side ?? 0); m.push_str(" columns") }
+    }
+    m
+}
+
 /// `-` and `_`: changes an option or tells what it is.
 priv fn less_change(mut l: Less, ask: bool) needs { Sys, std.os.Libc } {
     less_now(mut l)
     l.hold_ = true
     l.changed = true
-    l.screen.out.push_str(if ask { "\r\x1b[K_" } else { "\r\x1b[K-" })
-    l.screen.send()
     let id: u8 = 0
     let kind: u8 = 0
     let name = ""
-    let value: Option<std.bytes.Bytes> = .None
     let how: u8 = if ask { 3 } else { 2 }
     loop {
+        l.screen.out.push_str("\r\x1b[K")
+        l.screen.out.push_str(match how { 0 => "-+", 1 => "-!", 2 => "-", _ => "_" })
+        l.screen.send()
         if less_key(mut l, false, -1) is .Some(b) {
-            if b == '-' && how == 2 || b == '_' && ask {
-                // By its long name, maybe with a value behind it.
-                let .Some(typed) = less_line(mut l, if ask { "__" } else { "--" }) else { return }
-                if typed.len() == 0 { return }
-                let end = std.bytes.find_byte(typed, 0, typed.len(), '=')
-                if end < typed.len() && !ask { value = .Some(own(typed.view_range(end + 1, typed.len()))) }
-                let got = less_named(typed.view_range(0, end))
+            if b == '-' && !ask || b == '_' && ask {
+                // By its long name.
+                l.sign = how
+                let .Some(typed) = less_typed(mut l, "", 0, true) else { return }
+                how = l.sign
+                let got = less_named_here(typed)
                 id = got.0
                 kind = got.1
                 name = got.2
-                if id == 0 { let m = own(b"There is no --"); m.push_bytes(typed.view_range(0, end)); m.push_str(" option"); less_say(mut l, m); return }
+                if id == 0 { let m = own(b"There is no --"); m.push_bytes(typed); m.push_str(" option"); less_say(mut l, m); return }
                 break
             }
-            if b == '+' && how == 2 { how = 0; continue }
-            if b == '!' && how == 2 { how = 1; continue }
+            if b == '+' && !ask { how = if how == 0 { 2 } else { 0 }; continue }
+            if b == '!' && !ask { how = if how == 1 { 2 } else { 1 }; continue }
             if b == 127 || b == 8 || b == '\r' || b == '\n' || b == 27 { return }
             id = b
+            if id == '?' || id == 'V' { kind = 'h' }
             for o in LESS_OPTIONS { if o.0 == id && id < 128 { kind = o.2; name = o.1.clone(); break } }
             if kind == 0 { let m = own(b"There is no -"); m.push_byte(id); m.push_str(" option"); less_say(mut l, m); return }
             break
         }
         if l.over || l.text.broke { l.text.broke = false; return }
     }
+    if kind == 'h' { less_say(mut l, if id == '?' { "Use \"h\" for help" } else { "less (bcore)" }); return }
+    let number = id == 'h' || id == 'y' || id == 'z' || id == 130
+    if how == 1 && (number || id == 'b') { less_say(mut l, "Can't use \"-!\" for a numeric option"); return }
+    if how < 2 && !number && id != 143 && (kind == 'n' || kind == 's' || kind == 'S' || kind == '-') { less_say(mut l, "Cannot use \"-+\" or \"--\" for a string option"); return }
     if kind == '-' { less_none(mut l, id, name); return }
     if kind == 'b' || kind == 'c' { let t = less_option(mut l, id, how); less_say(mut l, t); if id == 'u' || id == 'U' || id >= 135 && id <= 140 { l.hold_ = false }; if id == 'K' { Sys.sys_pager_quit_on_int(if l.quits { 2 } else { 0 }) }; l.force = true; return }
     if kind == 'n' || id == 128 || id == 129 || id == 132 {
-        if ask {
-            let m = std.bytes.Bytes.new()
-            match id {
-                'j' => { m.push_str("Position target at screen line "); m.push_i64(l.target) }
-                'x' => { m.push_str("Tab stops every "); m.push_u64(l.shape.tab); m.push_str(" spaces") }
-                'z' => { m.push_str("Scroll window size is "); m.push_i64(l.size); m.push_str(" lines") }
-                'h' => { m.push_str("Backwards scroll limit is "); m.push_i64(l.most_back); m.push_str(" lines") }
-                'y' => { m.push_str("Forward scroll limit is "); m.push_i64(l.most_on); m.push_str(" lines") }
-                128 => { m.push_str("Header (lines,columns,line-number) is "); m.push_u64(l.heads); m.push_byte(','); m.push_u64(l.hold); m.push_byte(','); m.push_u64(l.head_line) }
-                129 => { m.push_str("rscroll character is "); m.push_bytes(l.screen.sign) }
-                130 => { m.push_str("Line number width is "); m.push_u64(l.width); m.push_str(" chars") }
-                131 => { m.push_str("Search match shift is "); m.push_u64(l.beside ?? l.screen.cols / 2) }
-                132 => { m.push_str("search options: "); for k in 0..7 { if l.usual >> k.to_u8() & 1 != 0 { m.push_byte("NFEK RW".byte(k)) } }; if l.usual == 0 { m.push_byte('-') } }
-                _ => { m.push_str("Horizontal shift "); m.push_u64(l.side ?? 0); m.push_str(" columns") }
-            }
+        if ask { let m = less_setting(l, id); less_say(mut l, m); return }
+        if how == 0 {
+            match id { 'h' => { l.most_back = -1 }, 'y' => { l.most_on = -1 }, 'z' => { l.size = -1 }, _ => { l.width = 7; less_reshape(mut l) } }
+            l.force = true
+            let m = less_setting(l, id)
             less_say(mut l, m)
             return
         }
-        let v = std.bytes.Bytes.new()
-        if value is .Some(x) { v = x.clone() } else {
-            let .Some(x) = less_line(mut l, match id { 'j' => "Target line: ", 'x' => "Tab stops: ", 'z' => "Scroll window size: ", 'h' => "Backwards scroll limit: ", 'y' => "Forward scroll limit: ", 128 => "Header lines: ", 129 => "rscroll character: ", 130 => "Line number width: ", 131 => "Search match shift: ", 132 => "Search options: ", _ => "Horizontal shift: " }) else { return }
-            v = move x
-        }
+        let .Some(v) = less_line(mut l, match id { 'j' => "Target line: ", 'x' => "Tab stops: ", 'z' => "Scroll window size: ", 'h' => "Backwards scroll limit: ", 'y' => "Forward scroll limit: ", 128 => "Header lines: ", 129 => "rscroll character: ", 130 => "Line number width: ", 131 => "Search match shift: ", 132 => "Search options: ", _ => "Horizontal shift: " }) else { return }
         let first = l.first
-        if v.len() > 0 && !less_value(mut l, id, v) { let m = less_wrong(id, v); less_say(mut l, if id < 128 { own(b"Number is required") } else { move m }) }
-        if id == 130 && l.message.len() == 0 { let m = own(b"Line number width is "); m.push_u64(l.width); m.push_str(" chars"); less_say(mut l, m) }
+        let good = v.len() > 0 && less_value(mut l, id, v)
+        // A number is told in any case, others only if there was nothing new.
+        if number || id == 131 && v.len() == 0 { let m = less_setting(l, id); less_say(mut l, m) }
+        else if v.len() > 0 && !good { let m = less_wrong(id, v); less_say(mut l, if id < 128 { own(b"Number is required") } else { move m }) }
         if id == 128 && v.len() > 0 && l.message.len() == 0 {
             if l.head_line == 0 { let line = l.text.line_start(first + 1); l.head_line = (l.text.lines_before(line) ?? 0) + 1 }
             less_head(mut l)
@@ -1127,7 +1190,7 @@ priv fn less_change(mut l: Less, ask: bool) needs { Sys, std.os.Libc } {
         l.force = true
         return
     }
-    if id == 'P' && !ask { if value is .Some(v) { let _ = less_value(mut l, id, v); return }; let .Some(v) = less_line(mut l, "prompt: ") else { return }; let _ = less_value(mut l, id, v); return }
+    if id == 'P' && !ask { let .Some(v) = less_line(mut l, "prompt: ") else { return }; let _ = less_value(mut l, id, v); return }
     if id == 'P' { let m = l.short.clone(); less_say(mut l, m); return }
     let m = own(b"The -")
     if id < 128 { m.push_byte(id); m.push_str(" (--"); m.push_str(name); m.push_byte(')') } else { m.push_byte('-'); m.push_str(name) }
@@ -1210,6 +1273,7 @@ priv fn less_keys(mut l: Less) -> u8 needs { Sys, std.os.Libc } {
     if one != 0 && std.bytes.find_byte("/?&m'-_+", 0, 8, one) < 8 { action = one }
     if action == 0 { return if maybe { 1 } else { 0 } }
     let told = l.count
+    let part = std.mem.take(mut l.part)
     let n = told ?? 1
     let h = l.height()
     let body = h - less_heads(l)
@@ -1244,12 +1308,21 @@ priv fn less_keys(mut l: Less) -> u8 needs { Sys, std.os.Libc } {
             shape.chop = true
             shape.shift = 0
             shape.cols = 1 << 30
-            for r in l.frame.clone() { if r.kind == 0 { let line = l.text.line_start(r.at + 1); let x = l.text.row(line, shape, false); if x.wide > most { most = x.wide } } }
+            // The lines count that are there once they are cut.
+            let p = l.top
+            for _k in 0..h {
+                if l.text.get(p) < 0 { break }
+                let x = l.text.row(l.text.line_start(p + 1), shape, false)
+                if x.wide > most { most = x.wide }
+                let e = l.text.line_end(p)
+                if e < 0 { break }
+                p = e.to_u64()
+            }
             l.shape.shift = if most > l.shape.cols { most - l.shape.cols } else { 0 }
             less_reshape(mut l)
             less_whole(mut l)
         }
-        '{' => { l.shape.shift = 0; less_reshape(mut l) }
+        '{' => { l.shape.shift = 0; less_reshape(mut l); if l.text.get(l.top) >= 0 { l.top = l.text.line_start(l.top + 1) } }
         'r' | 'R' => {
             l.force = true
             if action == 'R' && !l.text.pipe && !l.helped { l.text.blocks.clear(); l.text.ended = false; l.text.end = 0; l.text.marks = [(0, 0)]; l.text.long_rows = [] }
@@ -1262,13 +1335,13 @@ priv fn less_keys(mut l: Less) -> u8 needs { Sys, std.os.Libc } {
             let size = l.text.size() ?? l.text.end
             if size == 0 && told.is_some() { less_say(mut l, "Cannot seek to that file position"); return 2 }
             let k = if told is .Some(x) { if x > 100 { 100 } else { x } } else { 0 }
-            let p = if size < 1 << 56 { (size * k + 49) / 100 } else { size / 100 * k }
+            let p = less_percent(size, k, if k < 100 { part.view_of() } else { "" })
             let to = l.text.line_start(if k == 100 { size } else { p + 1 })
             less_jump(mut l, to)
             if l.unread > 0 { l.new_line = .Some(to); l.force = true }
         }
         '/' | '?' => {
-            let .Some(d) = less_typed(mut l, if action == '/' { "/" } else { "?" }, 111) else { return 2 }
+            let .Some(d) = less_typed(mut l, if action == '/' { "/" } else { "?" }, 111, false) else { return 2 }
             let ways = l.ways
             let again = false
             let .Some(s) = less_pattern(mut l, d, mut again) else { return 2 }
@@ -1281,12 +1354,13 @@ priv fn less_keys(mut l: Less) -> u8 needs { Sys, std.os.Libc } {
         'n' | 'N' | 'o' | 'O' => { let back = l.back != (action == 'N' || action == 'O'); let ways = l.lasting | (if action == 'o' || action == 'O' { 4 } else { 0 }); less_find(mut l, back, n, true, ways) }
         'C' => { l.marked = false; l.hit = .None; l.force = true }
         '&' => {
-            let .Some(d) = less_typed(mut l, "&/", 33) else { return 2 }
+            let .Some(d) = less_typed(mut l, "&/", 33, false) else { return 2 }
             if d.len() == 0 { l.filter = .None } else { let again = false; let .Some(s) = less_pattern(mut l, d, mut again) else { return 2 }; l.filter = .Some(move s) }
             if d.len() > 0 { l.top = l.text.line_start(l.first + 1); l.lead = 0 }
             l.force = true
         }
-        'U' => { if l.search is .None { less_say(mut l, "No previous regular expression"); return 2 }; l.marked = !l.marked; l.force = true }
+        // After a search that found nothing there is nothing to show either.
+        'U' => { if l.search is .None || l.missed { less_say(mut l, "No previous regular expression"); return 2 }; l.marked = !l.marked; l.force = true }
         'm' | '\'' => {
             l.screen.out.push_str(if action == 'm' { "\r\x1b[Kset mark: " } else { "\r\x1b[Kgoto mark: " })
             l.screen.send()
@@ -1520,6 +1594,8 @@ pub fn less(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         }
         if l.asked { l.fresh = false }
         l.new_line = .None
+        if l.letters.len() == 0 && (b == '.' || l.part.len() > 0 && b >= '0' && b <= '9') { if l.count is .None { l.count = .Some(0) }; if l.part.len() < 32 { l.part.push_byte(b) }; continue }
+        if l.letters.len() == 0 && l.part.len() > 0 && (b == 127 || b == 8) { l.part.truncate(l.part.len() - 1); continue }
         if l.letters.len() == 0 && b >= '0' && b <= '9' { let n = l.count ?? 0; if n < 1 << 50 { l.count = .Some(n * 10 + (b - '0').to_u64()) }; continue }
         if l.letters.len() == 0 && (b == 127 || b == 8) && l.count is .Some(n) { l.count = if n >= 10 { .Some(n / 10) } else { .None }; continue }
         l.letters.push(b)
@@ -1530,7 +1606,7 @@ pub fn less(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         let was_end = l.at_end && !l.quiet && (on && b != 'x' || l.letters.len() == 1 && b == 'J')
         let did = less_keys(mut l)
         if was_low && (did == 2 && !on || did != 1 && l.frame.len() > 0 && l.frame[0].kind != 0) { l.force = true; l.hold_ = false }
-        if did == 0 { l.letters.clear(); l.count = .None }
+        if did == 0 { l.letters.clear(); l.count = .None; l.part.clear() }
         if did != 1 && l.message.len() == 0 && l.next.len() > 0 { l.message = std.mem.take(mut l.next) }
         if did == 2 {
             if l.quiet { less_look(mut l) }

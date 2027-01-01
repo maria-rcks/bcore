@@ -357,13 +357,23 @@ pub fn PagerText.row(mut t: PagerText, p: u64, s: PagerShape, build: bool) -> Pa
             } else { shown.push_bytes(whole); wide = text_width(whole, true) }
         }
         if col + wide > limit && wide > 0 {
-            if s.chop { over = true; r.cut = true; continue }
-            if b == 9 && !s.tabs { shown.truncate(limit - col); wide = limit - col; if wide == 0 { break } } else if col > 0 { break }
+            if s.chop {
+                over = true
+                r.cut = true
+                // Of the blanks of a tab those stay that fit.
+                if b != 9 || s.tabs || col >= limit { continue }
+                wide = limit - col
+                shown.truncate(wide)
+            } else if col > 0 {
+                // A tab goes on in the next row as a whole, and its color fills this one.
+                if build && b == 9 && !s.tabs && col < limit { shown.truncate(limit - col); r.cells.push(PagerCell { from: r.text.len().to_u32(), size: shown.len().to_u32(), wide: shown.len().to_u32(), look, at: from }); r.text.push_bytes(shown) }
+                break
+            }
         }
         if build && (col + wide > skip || col < hold || wide == 0 && r.cells.len() > 0) {
             // Of a letter that the left edge cuts, blanks are left.
             let cut = if col < skip && col >= hold { skip - col } else { 0 }
-            if cut > 0 { if b == 9 || shown.len() == wide { let rest = own(shown.view_range(cut, shown.len())); shown = move rest } else { shown.clear(); for _k in 0..wide - cut { shown.push_byte(' ') } } }
+            if cut > 0 { if b == 9 || shown.len() == wide { let rest = own(shown.view_range(cut, shown.len())); shown = move rest } else { shown.clear(); look |= 1; for _k in 0..wide - cut { shown.push_byte(' ') } } }
             r.cells.push(PagerCell { from: r.text.len().to_u32(), size: shown.len().to_u32(), wide: (wide - cut).to_u32(), look, at: from })
             r.text.push_bytes(shown)
         }
@@ -585,11 +595,15 @@ pub fn PagerScreen.row(mut s: PagerScreen, r: PagerRow, marks: Vec<(u64, u64)>, 
     let col: u64 = 0
     let cut = chop && r.cut && !std.bytes.eq(s.sign, b"-")
     for c in r.cells {
-        if cut && col + c.wide.to_u64() >= wide { break }
+        let last = cut && col + c.wide.to_u64() >= wide
+        // The blanks of a tab may end at the sign for a cut line, no other letter.
+        if last && !(c.wide == c.size && c.size > 1 && col + 1 < wide && r.text.byte(c.from.to_u64()) == ' ') { break }
         let look = c.look
         for m in marks { if c.at >= m.0 && c.at < m.1 { look |= 1 } }
         if look != now { s.look(r, look); now = look }
-        s.out.push_bytes(r.text.view_range(c.from.to_u64(), (c.from + c.size).to_u64()))
+        let size: u64 = if last { wide - 1 - col } else { c.size.to_u64() }
+        s.out.push_bytes(r.text.view_range(c.from.to_u64(), c.from.to_u64() + size))
+        if last { col += size; break }
         col += c.wide.to_u64()
     }
     if now != 0 { s.out.push_str("\x1b[m") }
