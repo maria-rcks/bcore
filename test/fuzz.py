@@ -274,6 +274,45 @@ def broken(r, d):
 # Users for id and groups: with and without a name, and what only looks like one.
 WHO = ["root", "0", "+0", "daemon", "bin", "1", "nobody", "65534", "12345", "+12345", "nosuch", "", "00", " 0", "0 ", "-1", "4294967295", "4294967296", "9" * 21, "root:root", "odd1", "odd2", "77", "1e3"]
 globals()["g_["] = lambda r: g_test(r) + (["]"] if r.random() < .95 else [])
+# Shows what a program may do once it runs, and where.
+LOOK = ["sh", "-c", "id; grep -E '^(Cap|NoNew|Seccomp:|Groups)' /proc/self/status; cat /proc/self/uid_map /proc/self/gid_map /proc/self/setgroups; ulimit -a; pwd; echo $HOME $USER; echo /proc/[0-9]* | wc -w | sed 's/^.$/few/;s/^..*[0-9]$/many/'"]
+NEIGHBOURS = []  # processes in other namespaces, for nsenter
+def g_prlimit(r):
+    lim = lambda: r.choice(["", "", "=100", "=50:60", "=7:", "=:200", "=unlimited", "=unlimited:5", "=x", "=5:x", "=:", "=", "=-1", "= 5", "=+5", "=1:2:3", "=18446744073709551616", "=300:200"])
+    return flat(some(r, [lambda: "--" + r.choice(["nofile", "nproc", "core", "cpu", "nofi", "stack", "rss", "locks", "nice", "n", "msgqueue", "rttime"]) + lim(), lambda: "-" + r.choice("cnuimxleqrys") + lim(), lambda: "-" + r.choice("cnumxl") + lim()[1:], lambda: ["-o", r.choice(["SOFT", "hard,units", "RESOURCE,DESCRIPTION", "x", "", "SOFT,,HARD", "+SOFT", "units,soft,resource"])], "--raw", "--noheadings", "--verbose", lambda: ["-p", r.choice(["0", "99999999", "x", "-1", "", "1x", "9" * 12])], "--bogus"], 4)) + r.choice([[], [], [], LOOK, LOOK, ["/nope"], [""], ["sh", "-c", "exit 4"]])
+def g_setpriv(r):
+    caps = lambda: ",".join(r.choice("+++--") + r.choice(["net_raw", "sys_admin", "chown", "all", "cap_12", "KILL", "cap_99", "bogus", "", "setuid", "net_admin"]) for _ in range(r.choice([1, 1, 2, 3]))) if r.random() < .95 else r.choice(["", "chown", "+"])
+    who = lambda: r.choice(["1", "65534", "0", "nobody", "daemon", "nosuch", "12x", "", "777"])
+    bits = lambda: ",".join(r.choice("+-") + r.choice(["noroot", "noroot_locked", "no_setuid_fixup", "keep_caps_locked", "keep_caps", "x", "all"]) for _ in range(r.choice([1, 2])))
+    return r.choice([["-d"], ["-dd"], ["-d", "--nnp"], ["--list-caps"], ["--list-caps", "x"]]) if r.random() < .06 else flat(some(r, ["--nnp", "--no-new-privs", lambda: ["--inh-caps", caps()], lambda: "--bounding-set=-" + r.choice(["all", "net_raw", "chown,-kill"]), lambda: ["--inh-caps", "+net_raw,+chown", "--ambient-caps", r.choice(["+net_raw", "+chown,-net_raw", "-all"])], lambda: ["--reuid", who()], lambda: ["--regid", who()], lambda: ["--ruid", who()], lambda: ["--egid", who()], "--clear-groups", "--clear-groups", "--keep-groups", "--init-groups", lambda: "--groups=" + r.choice(["5", "5,4,5", "users,1", "x", "", "5,"]), lambda: ["--securebits", bits()], lambda: ["--pdeathsig", r.choice(["TERM", "keep", "clear", "9", "sigkill", "x"])], "--reset-env", lambda: ["--landlock-access", r.choice(["fs:write-file", "fs:make-dir,refer", "fs", "fs:x"])], lambda: ["--landlock-access", "fs", "--landlock-rule", "path-beneath:" + r.choice(["execute,read-file,read-dir", "", "x"]) + ":" + r.choice(["/", "/", "/usr", "/nope"])], lambda: ["--ptracer", r.choice(["any", "x", "0"])], "--bogus"], 4)) + r.choice([LOOK, LOOK, LOOK, LOOK, ["/nope"], []])
+def g_unshare(r):
+    maps = lambda: r.choice(["0:0:1", "0:0:10", "5:5:20", "0:10:10", "3,4,5", "all", "x", "0:0", "0:0:1:2", "7:0:3"])
+    out = flat(some(r, ["-m", "-u", "-i", "-n", "-C", "-T", "-U", "-r", "-c", "-f", ["-p", "-f"], ["-p", "-f", "--mount-proc"], lambda: ["--map-user", r.choice(["5", "0", "9", "daemon", "x", "15"])], lambda: ["--map-group", r.choice(["5", "0", "audio", "x"])], lambda: ["--map-users", maps()], lambda: ["--map-users", maps()], lambda: ["--map-groups", maps()], lambda: ["--propagation", r.choice(["slave", "shared", "unchanged", "private", "x"])], lambda: ["--setgroups", r.choice(["allow", "deny", "x"])], "--keep-caps", lambda: "--kill-child" + r.choice(["", "=TERM", "=x", "=9"]), lambda: ["-w", r.choice(["/", "/usr", "/nope"])], lambda: ["-R", r.choice(["/", "/nope"])], lambda: ["-S", r.choice(["0", "1", "5", "x"])], lambda: ["-G", r.choice(["0", "1", "5", "x"])], lambda: ["-T", "--monotonic", r.choice(["5", "x", "-3"])], ["--boottime", "9"], "--uts=/nope", "--bogus"], 5))
+    return out + r.choice([LOOK, LOOK, LOOK, ["/nope"], ["sh", "-c", "exit 3"], ["sh", "-c", "kill -9 $$"]])
+def g_nsenter(r):
+    import os
+    t = str(r.choice([p.pid for p in NEIGHBOURS] or [1]))
+    return ["-t", t] * (r.random() < .95) + flat(some(r, ["-m", "-u", "-i", "-n", "-p", "-C", "-T", "-U", "-U", "-a", ["-r", "-w"], "-w", "-w/usr", "-W/", "-e", "-F", "--preserve-credentials", ["-U", "--keep-caps"], lambda: ["-S", r.choice(["0", "1", "follow", "x"])], lambda: ["-G", r.choice(["0", "1", "follow", "x"])], f"--uts=/proc/{t}/ns/uts", "--net=/nope", f"-i/proc/{t}/ns/ipc", "--bogus"], 5)) + r.choice([LOOK, LOOK, LOOK, ["/nope"], ["sh", "-c", "exit 3"], ["sh", "-c", "kill -9 $$"]])
+def g_lscpu(r): return ["-s", r.choice(["machine"] * 9 + ["missing"])] + flat(some(r, [lambda: r.choice(["-e", "-p", "-C", "-e", "-p"]), lambda: r.choice(["-e=", "-p="]) + r.choice(["", "+"]) + ",".join(r.choice(["CPU", "core", "Socket", "node", "cache", "online", "mhz", "maxmhz", "MINMHZ", "scalmhz%", "modelname", "bogomips", "x", "cluster"]) for _ in range(r.randrange(4))), lambda: "-C=" + r.choice(["", "+"]) + r.choice(["name,ways", "ONE-SIZE", "type,sets,level", "x"]), "-J", "-r", "-B", "-x", "-y", "-a", "-b", "-c", "--output-all", "--hierarchic", "--hierarchic=never", "extra", "--bogus"], 4))
+def machine(r, top):
+    """What the kernel would tell of a made-up machine, for `lscpu`."""
+    def w(p, t): os.makedirs(os.path.dirname(f"{top}/{p}"), exist_ok=True); open(f"{top}/{p}", "w").write(f"{t}\n")
+    sockets, cores, threads = r.choice([1, 1, 2, 4]), r.choice([1, 2, 3, 8]), r.choice([1, 2]); n = sockets * cores * threads; far = r.random() < .5; gap = r.choice([1, 2]); base = "sys/devices/system/cpu/"
+    at = {c: divmod(c % (sockets * cores), cores) if far else (c // (cores * threads), c // threads % cores) for c in range(n)}; on = [c for c in range(n) if not c or r.random() < .9]
+    mask = lambda s: "".join(f"{sum(1 << c for c in s):016x}"[i:i + 8] + "," * (i == 0) for i in (0, 8)) if n > 32 else f"{sum(1 << c for c in s):x}"; listed = lambda s: ",".join(map(str, s))
+    w(base + "possible", f"0-{n + 1}"); w(base + "present", f"0-{n - 1}" if n > 1 else "0"); w(base + "online", listed(on)); w("sys/kernel/cpu_byteorder", "little")
+    caches = [("Data", 1, 48), ("Instruction", 1, 32), ("Unified", 2, r.choice([512, 1280, 2048])), ("Unified", 3, r.choice([32768, 36608]))][:r.choice([0, 1, 3, 4])]; clocks = r.random() < .5; ids = r.random() < .8
+    for c in on:
+        twins = [x for x in on if at[x] == at[c]]; near = [x for x in on if at[x][0] == at[c][0]]; p = f"{base}cpu{c}/"
+        for a, b in (("thread_siblings", mask(twins)), ("core_siblings", mask(near)), ("core_id", at[c][1] * gap), ("physical_package_id", at[c][0])): w(p + "topology/" + a, b)
+        for i, (kind, level, size) in enumerate(caches):
+            s = twins if level < 3 else near
+            for a, b in (("type", kind), ("level", level), ("size", f"{size}K"), ("ways_of_associativity", 8), ("number_of_sets", size * 2), ("coherency_line_size", 64), ("physical_line_partition", 1), ("shared_cpu_map", mask(s))) + ((("id", min(s)),) if ids else ()): w(f"{p}cache/index{i}/{a}", b)
+        if clocks: m = r.choice([4200000, 5100000]); w(p + "cpufreq/cpuinfo_max_freq", m); w(p + "cpufreq/cpuinfo_min_freq", 800000); w(p + "cpufreq/scaling_cur_freq", r.randrange(400000, m))
+    for k in range(r.choice([0, 1, 2])): w(f"sys/devices/system/node/node{k}/cpumap", mask([c for c in on if at[c][0] % 2 == k]))
+    for v in r.sample(["l1tf", "spectre_v1", "mds"], r.randrange(3)): w(base + "vulnerabilities/" + v, r.choice(["Not affected", "Mitigation; PTI"]))
+    flags = "fpu sse2 " + r.choice(["", "lm ", "lm vmx ", "lm svm ", "lm hypervisor "]) + "avx"
+    w("proc/cpuinfo", "\n".join(f"processor\t: {c}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 106\nmodel name\t: Made Up(R) CPU @ 2.00GHz\nstepping\t: 6\ncpu MHz\t\t: {r.randrange(800000, 4000000) / 1000:.3f}\nflags\t\t: {flags}\nbogomips\t: 4000.00\naddress sizes\t: 46 bits physical, 57 bits virtual\npower management:\n" for c in on))
 GEN = {k[2:]: v for k, v in list(globals().items()) if k.startswith("g_") and k not in ("g_paths", "g_run", "g_check", "g_number", "g_stops")}
 LOCALES = [{}, {"TZ": "America/New_York"}, {"TZ": "Asia/Kolkata"}, {"TZ": "Foo/Bar"}, {"LC_ALL": "C", "A": "0", "B": "b"}, {"LC_ALL": "C.UTF-8"}, {"LANG": "C.UTF-8"}, {"LANG": "en_US.UTF-8"}, {"LC_ALL": "xx_YY.UTF-8"}, {"LANG": "C.UTF-8", "LC_TIME": "xx_YY.UTF-8"}, {"LC_CTYPE": "C.UTF-8", "LANG": "xx_YY"},
            {"LC_COLLATE": "en_US.UTF-8"}, {"LC_CTYPE": "C", "LANG": "en_US.UTF-8"}, {"LC_COLLATE": "C", "LANG": "en_US.UTF-8"}, {"LC_NUMERIC": "de_DE.UTF-8"}, {"LC_TIME": "de_DE.UTF-8", "LANG": "C"}, {"LC_CTYPE": "en_US.iso88591"}, {"POSIXLY_CORRECT": "1"}, {"POSIXLY_CORRECT": "", "LC_ALL": "C.UTF-8"}]
@@ -343,6 +382,7 @@ def work(a):
         while time.time() < end:
             data = {k: blob(r) for k in ["f1", "f2", "f3", "we ird", "it's"]}; data["empty"] = b""; data["b64"] = b64(r); data["nums"] = nums(r); data["sums"] = sums(r, data); data["kind"] = kinds(r); data["broken"] = broken(r, data["kind"])
             d = os.path.join(base, "d"); setup(d if not os.mkdir(d) else d, data)
+            if "lscpu" in tools: machine(r, d + "/machine")
             for _ in range(40):
                 t = r.choice(tools); args = GEN[t](r); t = {"handover": "printf"}.get(t, t); inp = data["sums"] if t.startswith("sha") and r.random() < .7 else data["f2"][:1 << 20]; env = r.choice(LOCALES); mode = r.choice(["file", "pipe"]); env = plain(env) if t in ("env", "printenv", "nice", "timeout", "stdbuf") else env; inp = data["f2"][:1 << 20]
                 full = r.random() < .06 and t not in ("nice", "timeout"); as_ = r.choice([t, t, "/usr/bin/" + t, "./x/" + t]); how = dict(full=full)
@@ -377,6 +417,22 @@ def work(a):
                 if t == "od" and any(x.startswith(("-S", "--str")) for x in args) and any(x.startswith(("-N", "--read")) for x in args): continue
                 # What a broken file is, or one of random words, is a guess. It has to end well, and in no time.
                 if t == "file" and (full or {"broken", "f1", "f2", "nums", "-"} & set(args) or len(o) > 1 and b"zlib" in o[1]) and g[0] == o[0]: continue
+                # A wish that the kernel doesn't grant ends ours. The original starts the program without it.
+                if t == "setpriv" and o[0] == 127 and isinstance(o[2], bytes) and b"ambient" in o[2]: continue
+                # Two things are wrong, and which one is told first is no matter.
+                if t in ("setpriv", "unshare", "nsenter") and g[0] in (1, 127) and o[0] in (1, 127) and not o[1] and o[2]: continue
+                # These work with ours, or stop it where the original starts the program with other rights than it was told.
+                if t == "unshare" and "deny" in args and b"setgroups: Operation" in g[2] or t == "nsenter" and b"setgroups failed" in (o[2] or b"") or t == "setpriv" and "777" in args and "--reset-env" in args: continue
+                # What it told of before a step failed wasn't so yet. And --keep-caps only works there if more than the users' namespace is entered.
+                if t == "prlimit" and g[0] == o[0] == 1 and g[2] == o[2]: continue
+                if t == "nsenter" and "--keep-caps" in args and isinstance(g[1], bytes): g, o = ((x[0], re.sub(rb"Cap(Inh|Amb).*", b"", x[1]), *x[2:]) for x in (g, o))
+                if t == "prlimit" and isinstance(g[1], bytes): g, o = ((x[0], re.sub(rb"pid \d+:", b"", x[1]), *x[2:]) for x in (g, o))
+                # It takes no more columns than there are, and an error of the output has a reason here.
+                if t == "lscpu" and ("--output-all" in args and any("=" in x for x in args) or full): continue
+                # It shows the limits, too, if the program can't be started.
+                if t == "prlimit" and all(isinstance(x[2], bytes) and b"failed to execute" in x[2] for x in (g, o)): continue
+                # The original's numbers are text beside a missing one, and a bare - is no JSON.
+                if t == "lscpu" and "-y" in args and "-J" in args and isinstance(g[1], bytes) and b": -" in g[1]: continue
                 # Help texts are our own.
                 if all(isinstance(x[1], bytes) and (b"Usage: " in x[1][:12] or b"coreutils) " in x[1][:40] or b" (bcore)" in x[1][:40]) for x in (g, o)) or t == "hostname" and all(isinstance(x[2], bytes) and x[2][:7] == b"Usage: " for x in (g, o)): g, o = g[:1], o[:1]
                 if g != o:
@@ -442,6 +498,7 @@ if __name__ == "__main__":
     a = ap.parse_args(); print("seed", a.seed)
     if a.dates: sys.exit(1 if dates(os.path.abspath(a.ours), a.originals, a.dates, a.seed + os.getpid()) else 0)
     a.tools = ",".join(t for t in a.tools.split(",") if os.path.exists(original(a.originals, {"handover": "printf"}.get(t, t))))
+    if "nsenter" in a.tools.split(",") and os.getuid() == 0: NEIGHBOURS[:] = [subprocess.Popen(["/usr/bin/unshare", *w, "sleep", "600"], env={"A": "b", "PATH": "/usr/bin:/bin"}, cwd="/usr") for w in (["-mu"], ["-Urmun"], ["-mnC"], ["-Uru"], [])]; time.sleep(.3)
     with mp.Pool(a.jobs) as p: res = p.map(work, [(os.path.abspath(a.ours), a.originals, a.tools.split(","), a.seconds, a.seed * 1000 + i) for i in range(a.jobs)])
     n = collections.Counter(); bad = {}
     for c, b in res:

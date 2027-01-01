@@ -7,9 +7,10 @@ change.py ask OURS ORIGINALS SECONDS [DIR]     `rm` and `mv` with questions: ans
 change.py guard OURS [SECONDS]                 what must never happen: a walk led out of its tree by a name swapped for a link, a source gone from a full disk,
                                                very deep trees with few descriptors, a file lost that was put into a folder while `mv` copied it
 change.py faults OURS SECONDS                  every system call fails once, with four errors; checks that what was lost shows in the status (needs strace)
+change.py rights OURS SECONDS                  the same for the tools that change rights; checks that no program starts with other ones than asked (needs root)
 change.py crash OURS ORIGINALS [DIR]           kills both at every file operation (needs strace); checks that no data is lost
 """
-import collections, hashlib, multiprocessing as mp, os, pty, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
+import collections, concurrent.futures, hashlib, multiprocessing as mp, os, pty, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
 STRACE = shutil.which("strace") or "strace"
 TOOLS = ["mkdir", "rmdir", "touch", "tee", "ln", "chmod", "chown", "cp", "mv", "rm", "install", "truncate", "split", "csplit", "shred", "dd", "mktemp", "mkfifo", "mknod", "chgrp", "tree"]
 
@@ -521,6 +522,60 @@ def ask(a):
         if res[0] != res[1]: bad.append((args, how, text, lang + (" as root" if root else f" as {mixed}" if mixed else ""), *res))
     ask_setup(w, 0); shutil.rmtree(top); return n, bad
 
+def rights(ours, limit):
+    """Every system call of the tools that change rights fails once, with each of three errors. The program they start may then only run if it has exactly the rights that were asked for."""
+    top = tempfile.mkdtemp(prefix="bt-rights-", dir="/dev/shm"); subprocess.run(["mount", "-t", "tmpfs", "none", top], check=True); subprocess.run(["mount", "--make-private", top], check=True); ours = shutil.copy(ours, top + "/bcore")
+    open(top + "/see", "w").write("""import ctypes, os, re, resource
+    c = ctypes.CDLL(None); n = ctypes.c_int(); c.prctl(2, ctypes.byref(n))
+    read = lambda p: open(p).read() if os.path.exists(p) else None
+    print("RAN", os.getresuid(), os.getresgid(), sorted(os.getgroups()), os.getcwd(), sorted((a, b.replace("/sbin:/bin:", "")) for a, b in os.environ.items()), n.value, c.prctl(27, 0, 0, 0, 0), os.getpid() == int(os.readlink("/proc/self")))
+    print([x for x in read("/proc/self/status").splitlines() if re.match("Cap|NoNew|Seccomp:|SigIgn|SigBlk", x)], [read("/proc/self/" + x) for x in ("uid_map", "gid_map", "setgroups", "timens_offsets")], [resource.getrlimit(x) for x in range(16)])
+    for x in ("user", "cgroup", "ipc", "uts", "net", "pid", "mnt", "time"): print(x, os.readlink("/proc/self/ns/" + x) == os.environ.get("NS_" + x), end=" ")
+    print(sorted(set(re.sub("[0-9]+", "", " ".join(x.split(" - ")[0].split(" ")[6:])) for x in read("/proc/self/mountinfo").splitlines())), len(read("/proc/net/dev").splitlines()))
+    try: open("TOP/wrote", "w"); print("writes")
+    except OSError as e: print(e.errno)
+    """.replace("\n    ", "\n").replace("TOP", top))
+    open(top + "/filter", "wb").write(struct.pack("<HBBI", 6, 0, 0, 0x7fff0000)); open(top + "/keep", "w"); os.chmod(top, 0o777)
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", **{"NS_" + x: os.readlink("/proc/self/ns/" + x) for x in ("user", "cgroup", "ipc", "uts", "net", "pid", "mnt", "time")}}
+    near = [subprocess.Popen(["/usr/bin/unshare", *w, "sleep", "600"], cwd="/usr", env={"A": "b", **env}) for w in (["-munipC", "-f", "--kill-child"], ["-Urmunp", "-f", "--kill-child"])]; time.sleep(.5)
+    inner = [open(f"/proc/{p.pid}/task/{p.pid}/children").read().split()[0] for p in near]
+    CASES = ["unshare -m -u -i -n -p -C -T -f --mount-proc --propagation slave --monotonic 5", "unshare -U -r -m -n --keep-caps", "unshare --map-users 0:0:10 --map-groups 0:0:10 --map-user 2 -S 3 -G 4 -f -p --kill-child", "unshare --uts=KEEP -m -R / -w /tmp", "unshare --pid=KEEP -f -G 5", "unshare -U --setgroups deny --map-user 7", "unshare -c --user=KEEP -n",
+             "setpriv --reuid 1 --regid 2 --clear-groups", "setpriv --reuid 1 --regid 2 --groups 3,4 --nnp --inh-caps -all --bounding-set -sys_admin,-net_raw", "setpriv --reuid daemon --regid 2 --init-groups --inh-caps +net_raw --ambient-caps +net_raw --securebits +noroot,+keep_caps_locked --pdeathsig TERM", "setpriv --landlock-access fs:write-file --landlock-rule path-beneath:write-file:/tmp --seccomp-filter TOP/filter --reset-env", "setpriv --ruid 1 --egid 5 --keep-groups",
+             "nsenter -t ONE -a", "nsenter -t TWO -a -e", "nsenter -t TWO -U -m -u -p -r -w -S 0 -G 0 --keep-caps", "nsenter -t ONE -n -m -W/tmp -S 1 -G 2", "nsenter -t TWO -U -S follow -G follow", "nsenter -t TWO -n -U --preserve-credentials",
+             "prlimit -n100:200 -u50: -c0", "chroot --userspec 1:2 --groups 3 /", "chroot --userspec daemon /"]
+    member = next((l.rstrip().split(":")[3].split(",")[0] for l in open("/etc/group") if l.rstrip()[-1:] not in ":"), "daemon"); CASES[:] = [c.replace("daemon", member) for c in CASES]
+    def go(k, inject=None, log="/dev/null"):
+        keep = f"{top}/keep{threading.get_ident()}"; open(keep, "w")
+        words = CASES[k].replace("KEEP", keep).replace("TOP", top).replace("ONE", inner[0]).replace("TWO", inner[1]).split()
+        try: return subprocess.run([STRACE, "-qq", "-f", "-b", "execve", "-o", log] + (["-e", "trace=" + inject[0], "-e", f"inject={inject[0]}:error={inject[1]}:when={inject[2]}"] if inject else []) + [top + "/bin/" + words[0], *words[1:], "/usr/bin/python3", "-I", "-S", top + "/see"], cwd="/", env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+        except subprocess.TimeoutExpired: return None
+        finally: subprocess.run(["umount", "-l", keep], capture_output=True)
+    os.mkdir(top + "/bin"); [os.symlink(ours, f"{top}/bin/{t}") for t in ("unshare", "setpriv", "nsenter", "prlimit", "chroot")]
+    try:
+        jobs = []; refs = []; wrong = collections.OrderedDict(); ran = failed = 0
+        for k, c in enumerate(CASES):
+            r = go(k, None, top + "/log"); assert r.returncode == 0 and r.stdout[:3] == b"RAN", (c, r.returncode, r.stderr, r.stdout); refs.append(r.stdout); assert go(k).stdout == r.stdout, c
+            names = collections.Counter(m[1] for l in open(top + "/log") if (m := re.match(r"(?:\d+ +)?(\w+)\(", l)))
+            jobs += [(k, n, w, e) for n, count in names.items() if n not in ("execve", "exit_group", "exit", "arch_prctl", "set_tid_address", "brk", "munmap", "rt_sigreturn", "rt_sigaction", "rt_sigprocmask", "geteuid", "getuid", "getgid", "getegid", "getpid") for w in range(1, count + 1) for e in ("EPERM", "ENOSYS", "EINTR")]
+        random.Random().shuffle(jobs); end = time.time() + limit
+        with concurrent.futures.ThreadPoolExecutor(2 * len(os.sched_getaffinity(0))) as x: results = list(x.map(lambda j: (j, go(j[0], (j[1], j[3], j[2]))) if time.time() < end else (j, False), jobs))
+        for (k, n, w, e), r in results:
+            if r is False: continue
+            ran += 1; say = lambda why: wrong.setdefault((CASES[k], n, why), (w, e, r and r.stderr[-200:], r and r.stdout[:900]))
+            if r is None: say("hangs")
+            elif b"RAN" in r.stdout:
+                if r.stdout != refs[k]: say("RAN WITH OTHER RIGHTS")
+            else:
+                failed += 1
+                if r.returncode == 0: say("status 0, but nothing ran")
+                elif not r.stderr: say(f"status {r.returncode} without a word")
+        print(f"rights: {ran} of {len(jobs)} runs, {failed} ended before the program, {len(wrong)} wrong")
+        for (c, n, why), (w, e, err, out) in list(wrong.items())[:12]: print(f"  {c}: {n} number {w} {e}: {why} {err}"); print("    ", next(((a, b) for a, b in zip((out or b"").split(b", "), refs[CASES.index(c)].split(b", ")) if a != b), "") if "OTHER" in why else "")
+        return wrong
+    finally:
+        [p.kill() for p in near]; subprocess.run(["umount", "-l", top]); shutil.rmtree(top, ignore_errors=True)
+
+
 if __name__ == "__main__":
     mode, ours, orig = sys.argv[1], os.path.abspath(sys.argv[2]), (sys.argv + ["30"])[3]
     if mode == "fuzz":
@@ -549,6 +604,7 @@ if __name__ == "__main__":
         bad = [x for _, b in got for x in b]; print("cases", sum(n for n, _ in got), "differences", len(bad))
         for x in sorted(bad, key=lambda x: len(str(x[:3])))[:8]: print(f"\n{x[0]} {x[1]} {x[2]} {x[3]}\n  gnu  {x[4]}\n  ours {x[5]}")
     elif mode == "faults": sys.exit(1 if faults(ours, float(orig)) else 0)
+    elif mode == "rights": sys.exit(1 if rights(ours, float(orig)) else 0)
     elif mode == "guard": sys.exit(1 if guard(ours, float(orig)) else 0)
     else:
         base = sys.argv[4] if len(sys.argv) > 4 else "/dev/shm"; lost = 0

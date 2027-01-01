@@ -225,6 +225,12 @@ A copy is readable for its owner alone until it has its mode. If it can't be fin
 
 `getopt` takes the options of a script apart and quotes them for the shell, with all options of util-linux's.
 
+## Other rights, other namespaces, other limits
+
+`unshare` runs a program in new namespaces: `unshare -rn CMD` without a network, `unshare -rpf --mount-proc CMD` where it sees only its own processes. `nsenter -t PID -a CMD` goes into those of a process that is there already. `setpriv` takes rights away: `setpriv --reuid=www --regid=www --init-groups --no-new-privs CMD`. If one of their steps fails, the program doesn't start.
+
+`prlimit` shows how much a process may use, and changes it: `prlimit -n` for this shell's files, `prlimit --pid PID --nofile=1024:4096`, or `prlimit --cpu=10 CMD`. `lscpu` tells what the processors are; `-e` has a line for each, `-C` lists the caches and `-J` prints JSON.
+
 ## One screen at a time
 
 `less` shows a text forwards and backwards, and `more` forwards. `less -S` cuts long lines, `-N` numbers them, `-R` lets colors through, `-F` just prints what fits on one screen, and `-i` finds small and large letters. `/` and `?` search, `&` shows only the lines with a match, `F` waits for what is added to the file, and `h` lists all keys. Options you always want go into the variable `LESS`, or `MORE`.
