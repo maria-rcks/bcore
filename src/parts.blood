@@ -1,0 +1,156 @@
+/// `run-parts`: runs the programs in a folder, one after the other in the order of their names.
+namespace bcore
+
+priv const PARTS_HELP: str = "Usage: run-parts [OPTION]... DIR...\nRun the programs in each DIR in the order of their names, which may have letters, digits, _ and -.\n\n  --test  only show what would run; --list  all files whose names fit, also those that can't run\n  -v, --verbose  say what runs; --report  the name of a program before what it prints; -d, --debug\n  --reverse; --exit-on-error  stop at the first that fails; --new-session  each in its own session\n  -a, --arg=WORD  a word for every program; -u, --umask=MASK  022 unless told; --stdin  each gets all of standard input\n  --lsbsysinit  names as the LSB has them; --regex=PATTERN  names that fit this\n"
+
+priv fn parts_name(n: [u8], small: bool) -> bool {
+    for b in n { if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '-' || !small && b >= 'A' && b <= 'Z') { return false } }
+    n.len() > 0
+}
+
+/// Names as the LSB has them: `a`, `a-b.c-d`, and those that cron takes.
+priv fn parts_lsb(n: [u8]) -> bool {
+    if parts_name(n, true) { return true }
+    for e in [".dpkg-old", ".dpkg-dist", ".dpkg-new", ".dpkg-tmp"] { if std.bytes.ends_with(n, e) { return false } }
+    let .Some(k) = std.bytes.rfind_byte(n, '-') else { return false }
+    for i in 0..n.len() { let b = n[i]; if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || i <= k && (b == '_' || b == '.' || b == '-')) { return false } }
+    k > 0 && k + 1 < n.len()
+}
+
+pub fn run_parts(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "test", takes: .Nothing, id: '1' }, Long { name: "list", takes: .Nothing, id: '2' }, Long { name: "verbose", takes: .Nothing, id: 'v' }, Long { name: "debug", takes: .Nothing, id: 'd' },
+        Long { name: "report", takes: .Nothing, id: '3' }, Long { name: "reverse", takes: .Nothing, id: '4' }, Long { name: "exit-on-error", takes: .Nothing, id: '5' }, Long { name: "stdin", takes: .Nothing, id: '6' },
+        Long { name: "lsbsysinit", takes: .Nothing, id: '7' }, Long { name: "new-session", takes: .Nothing, id: '8' }, Long { name: "regex", takes: .Value, id: '9' }, Long { name: "umask", takes: .Value, id: 'u' },
+        Long { name: "arg", takes: .Value, id: 'a' }, Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' },
+    ]
+    let p = demand_part(c, 1, b"vdu:a:hV", longs)
+    let on: [bool; 9] = [false; 9]
+    let loud = false
+    let mask: u64 = 18
+    let args: Vec<std.bytes.Bytes> = []
+    let pattern: Option<Regex> = .None
+    for h in p.hits {
+        let v = h.value.clone() ?? std.bytes.Bytes.new()
+        match h.id {
+            '7' => { on[7] = true; pattern = .None }
+            '1' | '2' | '3' | '4' | '5' | '6' | '8' => { on[(h.id - '0').to_u64()] = true }
+            'v' => { loud = true }
+            'd' => { on[0] = true }
+            'a' => { args.push(move v) }
+            'u' => {
+                mask = 0
+                let good = v.len() > 0 && v.len() < 6
+                for b in v.view_of() { if b >= '0' && b < '8' { mask = mask * 8 + (b - '0').to_u64() } else { good = false } }
+                if !good || mask > 0x1ff { c.complain("bad umask value", 0); return true }
+            }
+            '9' => {
+                let r: Option<Regex> = try { .Some(Regex.read(regex_plain(v), true)?) } catch { _ => .None }
+                if r is .None { c.complain("Unable to build regexp", 0); return true }
+                pattern = r
+                on[7] = false
+            }
+            'h' => { c.put(PARTS_HELP); return true }
+            _ => { c.put(b"run-parts (bcore)\n"); return true }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, b"vdu:a:hV", longs, PARTS_HELP, 1) }
+    if p.rest.len() == 0 { return usage(mut c, "missing operand", 1) }
+    if on[1] && on[2] { return usage(mut c, "--list and --test can not be used together", 1) }
+    let _ = Sys.sys_umask(mask.to_u32())
+    let held: i32 = -1
+    if on[6] {
+        held = zip_memory()
+        if held < 0 { c.complain("no room for standard input", -held); return true }
+        let d = std.bytes.Bytes.new()
+        let code: i32 = try { while fill(mut d, 0, 65536)? > 0 { write_all(held, d)? }; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain("failed to copy standard input", code); return true }
+    }
+    for dir in p.rest {
+        let fd = files_open(HERE, dir, O_RDONLY | O_DIRECTORY, 0)
+        if fd < 0 { let m = own(b"failed to open directory "); m.push_bytes(dir); c.complain(m, -fd); continue }
+        let room = std.bytes.Bytes.new()
+        let n = files_names(fd, mut room)
+        let _ = Sys.sys_close(fd)
+        if n.code != 0 { let m = own(b"failed to read directory "); m.push_bytes(dir); c.complain(m, n.code); continue }
+        let names: Vec<std.bytes.Bytes> = []
+        for f in n.all {
+            let name = n.text.view_range(f.at, f.end - 1)
+            if on[7] { if parts_lsb(name) { names.push(own(name)) } } else if pattern is .Some(r) { if r.match_(name, true).found { names.push(own(name)) } } else if parts_name(name, false) { names.push(own(name)) }
+        }
+        names.sort_by { (a: std.bytes.Bytes, b: std.bytes.Bytes) -> Ordering => std.bytes.cmp(a, b) }
+        for k in 0..names.len() {
+            let path = dir.clone()
+            path.push_byte('/')
+            path.push_bytes(names[if on[4] { names.len() - 1 - k } else { k }])
+            let .Some(i) = path_info(path) else { continue }
+            if on[0] { let m = own(b"run-parts: checking "); m.push_bytes(path); m.push_byte('\n'); zip_say(mut c, m) }
+            if !i.regular() { continue }
+            if on[2] { path.push_byte('\n'); c.put(path); continue }
+            if !may(path, 1) { continue }
+            if on[1] { path.push_byte('\n'); c.put(path); continue }
+            if loud { let m = own(b"run-parts: executing "); m.push_bytes(path); m.push_byte('\n'); zip_say(mut c, m) }
+            let got = parts_run(mut c, path, args, on[3], on[8], held)
+            if got == 0 { continue }
+            c.status = got
+            if on[5] { return true }
+        }
+    }
+    true
+}
+
+/// Runs one and answers its status, 1 for a signal.
+priv fn parts_run(mut c: Ctx, path: [u8], args: Vec<std.bytes.Bytes>, report: bool, session: bool, held: i32) -> u8 needs { Sys, std.os.Libc } {
+    c.flush()
+    let out: [i32; 2] = [-1, -1]
+    let err: [i32; 2] = [-1, -1]
+    if report {
+        let code: i32 = try { let _ = Sys.sys_pipe(mut out, O_CLOEXEC)?; let _ = Sys.sys_pipe(mut err, O_CLOEXEC)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain("failed to make a pipe", code); return 1 }
+    }
+    if held >= 0 { let _ = seek(held, 0, 0) }
+    let pid: i32 = try { Sys.sys_fork()? } catch { std.os.Errno { code } => -code }
+    if pid < 0 { c.complain("failed to fork", -pid); return 1 }
+    if pid == 0 {
+        if session { let _ = ask(112, 0, 0, 0, 0, 0) }
+        if report { files_onto(mut c, out[1], 1, path); files_onto(mut c, err[1], 2, path) }
+        if held >= 0 { files_onto(mut c, held, 0, b"-") }
+        let words: Vec<std.bytes.Bytes> = [own(path)]
+        for a in args { words.push(a.clone()) }
+        // Without a line that names an interpreter it is no program for us, unlike for a shell.
+        let code = launch_exec(path, CWords.new(words, 0), .None)
+        let m = own(b"failed to exec ")
+        m.push_bytes(path)
+        c.complain(m, code)
+        Sys.sys_exit(1)
+    }
+    if report {
+        let _ = Sys.sys_close(out[1])
+        let _ = Sys.sys_close(err[1])
+        let named = false
+        let open: [bool; 2] = [true, true]
+        let d = std.bytes.Bytes.new()
+        while open[0] || open[1] {
+            let asks: [u64; 2] = [(if open[0] { out[0].to_u64() } else { 0xffff_ffff }) & 0xffff_ffff | 1 << 32, (if open[1] { err[0].to_u64() } else { 0xffff_ffff }) & 0xffff_ffff | 1 << 32]
+            if Sys.sys_poll_back(mut asks, 2, -1) < 0 { continue }
+            for k in 0..2 {
+                if !open[k] || asks[k] >> 48 == 0 { continue }
+                let n: u64 = try { fill(mut d, if k == 0 { out[0] } else { err[0] }, 65536)? } catch { std.os.Errno { .. } => 0 }
+                if n == 0 { open[k] = false; continue }
+                let to: i32 = if k == 0 { 1 } else { 2 }
+                if !named { named = true; let m = own(path); m.push_str(":\n"); let _ = try write_all(to, m) }
+                let _ = try write_all(to, d)
+            }
+        }
+        let _ = Sys.sys_close(out[0])
+        let _ = Sys.sys_close(err[0])
+    }
+    let status = step_wait(mut c, pid, false)
+    if status == 0 { return 0 }
+    let m = own(path)
+    let died = status & 0x7f
+    m.push_str(if died == 0 { " exited with return code " } else { " exited because of uncaught signal " })
+    m.push_i64((if died == 0 { status >> 8 & 0xff } else { died }).to_i64())
+    c.complain(m, 0)
+    if died == 0 { (status >> 8 & 0xff).to_u8() } else { 1 }
+}

@@ -1,0 +1,261 @@
+/// `sysctl`: the settings of the kernel that are files below `/proc/sys`.
+namespace bcore
+
+priv const SYSCTL_HELP: str = "Usage: sysctl [OPTION]... [NAME[=VALUE]]...\nShow or change settings of the kernel. A NAME is like kernel.hostname or kernel/hostname; of a group all are shown.\n\n  -a, --all  show all; -r, --pattern=REGEX  only names that fit; -n, --values; -N, --names  only that\n  -p, --load[=FILE]  take them from FILE (/etc/sysctl.conf); --system  from all files of the system\n  -w, --write  the words are settings; -q, --quiet  don't show what was set; -b, --binary  no end of line\n  -e, --ignore  unknown names are no error; --dry-run  only show; --deprecated\n"
+
+priv struct Sysctl { bare: bool = false, names: bool = false, raw: bool = false, ignore: bool = false, quiet: bool = false, write: bool = false, dry: bool = false, pattern: Option<Regex> = .None }
+
+/// The path of a name. What comes first, a dot or a slash, stands between the parts, and the other one is a letter.
+priv fn sysctl_path(name: [u8]) -> std.bytes.Bytes {
+    let dots = true
+    for b in name { if b == '.' { break }; if b == '/' { dots = false; break } }
+    let p = own(b"/proc/sys/")
+    for b in name { p.push_byte(if !dots { b } else if b == '.' { '/' } else if b == '/' { '.' } else { b }) }
+    p
+}
+
+/// The name of a path, always with dots between the parts.
+priv fn sysctl_name(path: [u8]) -> std.bytes.Bytes {
+    let n = std.bytes.Bytes.new()
+    for b in path[10..] { n.push_byte(if b == '/' { '.' } else if b == '.' { '/' } else { b }) }
+    n
+}
+
+priv fn Sysctl.wants(s: Sysctl, name: [u8]) -> bool { if s.pattern is .Some(r) { r.match_(name, true).found } else { true } }
+
+priv fn Sysctl.show(s: Sysctl, mut c: Ctx, path: [u8], all: bool) needs { Sys, std.os.Libc } {
+    let look = cp_look(HERE, cpath(path), 0)
+    if look.code != 0 {
+        if s.ignore || all { return }
+        let m = own(b"cannot stat ")
+        m.push_bytes(path)
+        c.complain(m, look.code)
+        return
+    }
+    if look.mode & 0xf000 == 0x4000 {
+        let n = where_names(path)
+        let list: Vec<std.bytes.Bytes> = []
+        for f in n.all { list.push(own(n.text.view_range(f.at, f.end - 1))) }
+        list.sort_by { (a: std.bytes.Bytes, b: std.bytes.Bytes) -> Ordering => std.bytes.cmp(a, b) }
+        for f in list { let p = own(path); if p.byte(p.len() - 1) != '/' { p.push_byte('/') }; p.push_bytes(f); s.show(mut c, p, true) }
+        return
+    }
+    let name = sysctl_name(path)
+    if !s.wants(name) || look.mode & 0x124 == 0 { return }
+    if s.names { name.push_byte('\n'); c.put(name); return }
+    let fd = files_open(HERE, path, O_RDONLY, 0)
+    let d = std.bytes.Bytes.new()
+    let code: i32 = if fd < 0 { -fd } else { try { while fill_more(mut d, fd, 65536)? > 0 { continue() }; 0 } catch { std.os.Errno { code } => code } }
+    if fd >= 0 { let _ = Sys.sys_close(fd) }
+    if code != 0 {
+        if all && code != 13 && code != 1 { return }
+        let m = own(if code == 13 || code == 1 { "permission denied on key '" } else { "reading key \"" })
+        m.push_bytes(name)
+        m.push_byte(if code == 13 || code == 1 { '\'' } else { '"' })
+        c.complain(m, if code == 13 || code == 1 { 0 } else { code })
+        return
+    }
+    if s.raw { if d.len() > 0 && d.byte(d.len() - 1) == '\n' { d.truncate(d.len() - 1) }; c.put(d); return }
+    // A value of several lines gets its name on each of them.
+    let at: u64 = 0
+    let b = std.bytes.Bytes.new()
+    while at < d.len() || at == 0 {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if !s.bare { b.push_bytes(name); b.push_str(" = ") }
+        b.push_bytes(d.view_range(at, end))
+        b.push_byte('\n')
+        at = end + 1
+    }
+    c.put(b)
+}
+
+/// Changes one setting. With `mild` nothing is said if that can't be.
+priv fn Sysctl.set(s: Sysctl, mut c: Ctx, path: [u8], value: [u8], mild: bool) needs { Sys, std.os.Libc } {
+    let name = sysctl_name(path)
+    if !s.wants(name) { return }
+    let look = cp_look(HERE, cpath(path), 0)
+    if look.code != 0 {
+        if s.ignore || mild { return }
+        let m = own(b"cannot stat ")
+        m.push_bytes(path)
+        c.complain(m, look.code)
+        return
+    }
+    let code: i32 = if look.mode & 0xf000 == 0x4000 { 21 } else if s.dry { 0 } else {
+        let v = own(value)
+        v.push_byte('\n')
+        (0 - step_write(path, v)).to_i32()
+    }
+    if code != 0 {
+        if mild { return }
+        let m = own(if code == 13 { "permission denied on key \"" } else { "setting key \"" })
+        m.push_bytes(name)
+        m.push_byte('"')
+        c.complain(m, if code == 13 { 0 } else { code })
+        return
+    }
+    if s.quiet { return }
+    let b = std.bytes.Bytes.new()
+    if s.names { b.push_bytes(name) } else { if !s.bare { b.push_bytes(name); b.push_str(" = ") }; b.push_bytes(value) }
+    if !s.raw || s.names { b.push_byte('\n') }
+    c.put(b)
+}
+
+/// A name that may have `*` in its parts, as the files of the system use it.
+priv fn sysctl_all(path: [u8]) -> Vec<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let star = false
+    for b in path { if b == '*' || b == '?' || b == '[' { star = true } }
+    if !star { return [own(path)] }
+    let all: Vec<std.bytes.Bytes> = [own(b"/proc/sys")]
+    let at: u64 = 10
+    while at < path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        let next: Vec<std.bytes.Bytes> = []
+        for base in all {
+            let n = where_names(base)
+            for f in n.all { let name = n.text.view_range(f.at, f.end - 1); if zip_fits(path[at..end], name, false, false) { let p = base.clone(); p.push_byte('/'); p.push_bytes(name); next.push(move p) } }
+        }
+        all = move next
+        at = end + 1
+    }
+    all.sort_by { (a: std.bytes.Bytes, b: std.bytes.Bytes) -> Ordering => std.bytes.cmp(a, b) }
+    all
+}
+
+priv fn sysctl_trim(d: [u8]) -> std.bytes.Bytes {
+    let a: u64 = 0
+    let z = d.len()
+    while a < z && std.bytes.is_space(d[a]) { a += 1 }
+    while z > a && std.bytes.is_space(d[z - 1]) { z -= 1 }
+    own(d[a..z])
+}
+
+priv fn Sysctl.load(s: Sysctl, mut c: Ctx, file: [u8]) needs { Sys, std.os.Libc } {
+    let input = std.bytes.eq(file, b"-")
+    let d = std.bytes.Bytes.new()
+    let fd = if input { 0 } else { files_open(HERE, file, O_RDONLY, 0) }
+    let code: i32 = if fd < 0 { -fd } else { try { while fill_more(mut d, fd, 65536)? > 0 { continue() }; 0 } catch { std.os.Errno { code } => code } }
+    if fd > 0 { let _ = Sys.sys_close(fd) }
+    if code != 0 { let m = own(b"cannot open \""); m.push_bytes(file); m.push_byte('"'); c.complain(m, code); return }
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        line += 1
+        let t = sysctl_trim(d.view_range(at, end))
+        at = end + 1
+        if t.len() == 0 || t.byte(0) == '#' || t.byte(0) == ';' { continue }
+        let mild = t.byte(0) == '-'
+        if mild { t.consume(1) }
+        let eq = std.bytes.find_byte(t, 0, t.len(), '=')
+        // A name alone behind a minus takes that name out of the patterns of other lines, which aren't applied to it then. It is no mistake.
+        if eq == t.len() && mild { continue }
+        let name = sysctl_trim(t.view_range(0, eq))
+        if eq == t.len() || name.len() == 0 { let m = own(file); m.push_byte('('); m.push_u64(line); m.push_str("): invalid syntax, continuing..."); c.complain(m, 0); continue }
+        for p in sysctl_all(sysctl_path(name)) { s.set(mut c, p, sysctl_trim(t.view_range(eq + 1, t.len())), mild) }
+    }
+}
+
+pub fn sysctl(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "all", takes: .Nothing, id: 'a' }, Long { name: "deprecated", takes: .Nothing, id: 'o' }, Long { name: "dry-run", takes: .Nothing, id: '1' }, Long { name: "binary", takes: .Nothing, id: 'b' },
+        Long { name: "ignore", takes: .Nothing, id: 'e' }, Long { name: "names", takes: .Nothing, id: 'N' }, Long { name: "values", takes: .Nothing, id: 'n' }, Long { name: "load", takes: .Maybe, id: 'p' },
+        Long { name: "system", takes: .Nothing, id: '2' }, Long { name: "pattern", takes: .Value, id: 'r' }, Long { name: "quiet", takes: .Nothing, id: 'q' }, Long { name: "write", takes: .Nothing, id: 'w' },
+        Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' },
+    ]
+    let shorts: [u8] = b"aAXbeNnp::f::r:qwoxdhV"
+    let p = demand_part(c, 1, shorts, longs)
+    let s = Sysctl {}
+    let all = false
+    let system = false
+    let load: Option<std.bytes.Bytes> = .None
+    for h in p.hits {
+        match h.id {
+            'a' | 'A' | 'X' => { all = true }
+            'b' => { s.raw = true }
+            'e' => { s.ignore = true }
+            'N' => { s.names = true }
+            'n' => { s.bare = true }
+            'p' | 'f' => { load = .Some(h.value.clone() ?? std.bytes.Bytes.new()) }
+            'r' => {
+                let v = h.value.clone() ?? std.bytes.Bytes.new()
+                let r: Option<Regex> = try { .Some(Regex.read(regex_plain(v), true)?) } catch { _ => .None }
+                if r is .None { let m = own(b"invalid pattern: "); m.push_bytes(v); c.complain(m, 0); return true }
+                s.pattern = r
+            }
+            'q' => { s.quiet = true }
+            'w' => { s.write = true }
+            '1' => { s.dry = true }
+            '2' => { system = true }
+            'o' | 'x' => {}
+            'h' | 'd' => { c.put(SYSCTL_HELP); return true }
+            _ => { c.put(b"sysctl (bcore)\n"); return true }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, SYSCTL_HELP, 1) }
+    if system {
+        // The first folder that has a file of a name counts, and all go in the order of the names.
+        let files: Vec<(std.bytes.Bytes, std.bytes.Bytes)> = []
+        for dir in ["/etc/sysctl.d", "/run/sysctl.d", "/usr/local/lib/sysctl.d", "/usr/lib/sysctl.d", "/lib/sysctl.d"] {
+            let n = where_names(dir)
+            for f in n.all {
+                let name = own(n.text.view_range(f.at, f.end - 1))
+                let known = !std.bytes.ends_with(name, b".conf")
+                for x in files { if std.bytes.eq(x.0, name) { known = true } }
+                if !known { let q = own(dir); q.push_byte('/'); q.push_bytes(name); files.push((move name, move q)) }
+            }
+        }
+        files.sort_by { (a: (std.bytes.Bytes, std.bytes.Bytes), b: (std.bytes.Bytes, std.bytes.Bytes)) -> Ordering => std.bytes.cmp(a.0, b.0) }
+        files.push((std.bytes.Bytes.new(), own(b"/etc/sysctl.conf")))
+        for f in files {
+            if path_info(f.1) is .None { continue }
+            if !s.quiet { let m = own(b"* Applying "); m.push_bytes(f.1); m.push_str(" ...\n"); c.put(m) }
+            s.load(mut c, f.1)
+        }
+        return true
+    }
+    if load is .Some(f) {
+        let files: Vec<std.bytes.Bytes> = []
+        if f.len() > 0 { files.push(f.clone()) }
+        for w in p.rest { files.push(w.clone()) }
+        if files.len() == 0 { files.push(own(b"/etc/sysctl.conf")) }
+        for x in files { s.load(mut c, x) }
+        return true
+    }
+    if all || s.pattern.is_some() && p.rest.len() == 0 { s.show(mut c, b"/proc/sys/", true); return true }
+    if p.rest.len() == 0 { c.put(SYSCTL_HELP); c.status = 1; return true }
+    for k in 0..p.rest.len() {
+        let w = p.rest[k].clone()
+        let eq = std.bytes.find_byte(w, 0, w.len(), '=')
+        if eq < w.len() { s.set(mut c, sysctl_path(sysctl_trim(w.view_range(0, eq))), sysctl_trim(w.view_range(eq + 1, w.len())), false); continue }
+        if s.write { let m = own(b"command line("); m.push_u64(k); m.push_str("): invalid syntax, continuing..."); c.complain(m, 0); continue }
+        for q in sysctl_all(sysctl_path(w)) { s.show(mut c, q, false) }
+    }
+    true
+}
+
+/// An extended expression in the way that `Regex` reads: there the signs for groups, counts and choices have a backslash.
+priv fn regex_plain(p: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < p.len() {
+        let x = p[i]
+        i += 1
+        if x == '\\' && i < p.len() {
+            let y = p[i]
+            i += 1
+            if std.bytes.find_byte(b"(){}|+?", 0, 7, y) == 7 { b.push_byte('\\') }
+            b.push_byte(y)
+        } else if x == '[' {
+            // Nothing is special in a set.
+            let from = i - 1
+            if i < p.len() && p[i] == '^' { i += 1 }
+            if i < p.len() && p[i] == ']' { i += 1 }
+            while i < p.len() && p[i] != ']' { if p[i] == '[' && i + 1 < p.len() && p[i + 1] == ':' { i = std.bytes.find(p, i, p.len(), b":]") + 2 } else { i += 1 } }
+            if i < p.len() { i += 1 }
+            if i > p.len() { i = p.len() }
+            b.push_bytes(p[from..i])
+        } else if std.bytes.find_byte(b"(){}|+?", 0, 7, x) < 7 { b.push_byte('\\'); b.push_byte(x) } else { b.push_byte(x) }
+    }
+    b
+}

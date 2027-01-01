@@ -225,6 +225,14 @@ A copy is readable for its owner alone until it has its mode. If it can't be fin
 
 `zip -r site.zip site` packs a folder, `zip -u` adds what is new or newer, `-d` takes files out, `-x '*.log'` leaves some out, and `zip -qr - site` writes to a pipe. `unzip site.zip -d there` unpacks, `-l` lists, `-t` checks, `-p` prints a file, and `-o` or `-n` says what happens to files that exist. `zipinfo` lists like `ls -l`, and `funzip` unpacks the first file of a pipe. Passwords use the old cipher of zip, which is easy to break.
 
+## Packed files
+
+`xz FILE` packs a file into `FILE.xz` and takes it away, `xz -d` or `unxz` brings it back, `-k` keeps both, `xzcat` prints it, and `xz -l` lists the sizes. `zgrep`, `zcmp`, `zdiff`, `zless` and `zmore` work on files that gzip or xz packed as if they weren't.
+
+## The system
+
+`dmesg -T` shows the messages of the kernel with the time of day, `-l err,warn` only the bad ones, `-w` waits for more. `sysctl kernel.hostname` shows a setting, `sysctl -w NAME=VALUE` changes it, `-p FILE` takes them from a file. `mountpoint DIR` tells whether something is mounted there, `namei -l PATH` shows who may pass on the way to a file, `whereis NAME` finds a program and its manual, `run-parts DIR` runs all programs in a folder, and `script` keeps what happens on a terminal.
+
 ## Options for shell scripts
 
 `getopt` takes the options of a script apart and quotes them for the shell, with all options of util-linux's.

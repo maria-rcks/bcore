@@ -1,0 +1,344 @@
+/// `whereis`, `mountpoint` and `namei`: where things are, and what is on the way there.
+namespace bcore
+
+// whereis
+
+priv const WHEREIS_HELP: str = "Usage: whereis [OPTION]... [-BMS DIR... -f] NAME...\nFind the programs, manuals and sources of each NAME.\n\n  -b, -m, -s  only programs, manuals or sources; -B, -M, -S DIR... -f  only in these folders\n  -u  only names that don't have exactly one of each; -g  NAME is a pattern; -l  show the folders\n"
+priv const WHEREIS_BINS: str = "/usr/bin /usr/sbin /bin /sbin /usr/lib/x86_64-linux-gnu /usr/lib /usr/lib32 /usr/lib64 /etc /usr/games /usr/local/bin /usr/local/sbin /usr/local/etc /usr/local/lib /usr/local/games /usr/include /usr/local /usr/libexec /usr/share "
+
+/// A folder and the kind of files it is searched for. `id` tells two names of one folder.
+priv struct WhereDir { path: std.bytes.Bytes, kind: u8, id: FileId }
+
+priv fn where_add(mut all: Vec<WhereDir>, path: [u8], kind: u8) needs { Sys, std.os.Libc } {
+    let look = cp_look(HERE, cpath(path), 0)
+    if look.code != 0 || look.mode & 0xf000 != 0x4000 { return }
+    for w in all { if w.kind == kind && w.id == look.id { return } }
+    all.push(WhereDir { path: own(path), kind, id: look.id })
+}
+
+priv fn where_names(path: [u8]) -> FileNames needs { Sys, std.os.Libc } {
+    let none = FileNames { text: std.bytes.Bytes.new(), all: [] }
+    let fd = files_open(HERE, path, O_RDONLY | O_DIRECTORY, 0)
+    if fd < 0 { return none }
+    defer { let _ = Sys.sys_close(fd) }
+    let room = std.bytes.Bytes.new()
+    files_names(fd, mut room)
+}
+
+/// The folders where each kind usually is.
+priv fn where_usual(mut all: Vec<WhereDir>, kind: u8) needs { Sys, std.os.Libc } {
+    if kind == 'b' {
+        let list = own(WHEREIS_BINS)
+        let at: u64 = 0
+        while at < list.len() { let end = std.bytes.find_byte(list, at, list.len(), ' '); where_add(mut all, list.view_range(at, end), kind); at = end + 1 }
+        let path = env_get("PATH\0") ?? std.bytes.Bytes.new()
+        at = 0
+        while at < path.len() { let end = std.bytes.find_byte(path, at, path.len(), ':'); if end > at { where_add(mut all, path.view_range(at, end), kind) }; at = end + 1 }
+        return
+    }
+    for top in (if kind == 'm' { ["/usr/share/man/", "/usr/share/info/", "/usr/local/man/", "/usr/local/share/man/"] } else { ["/usr/src/", "/usr/src/linux/", "", ""] }) {
+        if top.len() == 0 { continue }
+        if top.byte(top.len() - 2) == 'o' { where_add(mut all, own(top).view_range(0, top.len() - 1), kind); continue }
+        let n = where_names(top)
+        for f in n.all { let p = own(top); p.push_bytes(n.text.view_range(f.at, f.end - 1)); where_add(mut all, p, kind) }
+        if kind == 's' { where_add(mut all, own(top).view_range(0, top.len() - 1), kind) }
+    }
+}
+
+/// Whether a file is what was looked for: a program by its whole name, a manual by the number of its part, a source by its ending.
+priv fn where_fits(file: [u8], name: [u8], kind: u8) -> bool {
+    if kind == 'b' { return std.bytes.eq(file, name) }
+    let f = file
+    if kind == 's' {
+        if std.bytes.starts_with(f, b"s.") { f = f[2..] }
+        return std.bytes.eq(f, name) || f.len() > name.len() + 1 && f.len() < name.len() + 5 && std.bytes.starts_with(f, name) && f[name.len()] == '.'
+    }
+    for e in [".gz", ".xz", ".bz2", ".zst", ".Z", ".lzma"] { if std.bytes.ends_with(f, e) { f = f[..f.len() - e.len()]; break } }
+    if f.len() <= name.len() + 1 || !std.bytes.starts_with(f, name) || f[name.len()] != '.' { return false }
+    let end = f[name.len() + 1..]
+    end[0] >= '0' && end[0] <= '9' || std.bytes.eq(end, b"n") || std.bytes.eq(end, b"l") || std.bytes.eq(end, b"info")
+}
+
+pub fn whereis(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if c.words.len() == 1 { return usage(mut c, "not enough arguments", 1) }
+    let dirs: Vec<WhereDir> = []
+    let own_dirs: [bool; 3] = [false; 3]
+    let want: [bool; 3] = [false; 3]
+    let odd = false
+    let wild = false
+    let show = false
+    let names: Vec<std.bytes.Bytes> = []
+    let list: u8 = 0
+    for k in 1..c.words.len() {
+        let w = c.words[k].clone()
+        if w.len() < 2 || w.byte(0) != '-' {
+            if list != 0 { where_add(mut dirs, w, list + 32); continue }
+            let n = w.clone()
+            if std.bytes.rfind_byte(n, '/') is .Some(j) { n.consume(j + 1) }
+            names.push(move n)
+            continue
+        }
+        if std.bytes.eq(w, b"--help") { c.put(WHEREIS_HELP); return true }
+        if std.bytes.eq(w, b"--version") { c.put(b"whereis (bcore)\n"); return true }
+        for i in 1..w.len() {
+            match w.byte(i) {
+                'f' => { list = 0 }
+                'u' => { odd = true }
+                'g' => { wild = true }
+                'l' => { show = true }
+                'b' => { want[0] = true }
+                'm' => { want[1] = true }
+                's' => { want[2] = true }
+                'B' | 'M' | 'S' => { if i + 1 < w.len() { return usage(mut c, "bad usage", 1) }; list = w.byte(i); own_dirs[if list == 'B' { 0 } else if list == 'M' { 1 } else { 2 }] = true }
+                'h' => { c.put(WHEREIS_HELP); return true }
+                'V' => { c.put(b"whereis (bcore)\n"); return true }
+                _ => return usage(mut c, "bad usage", 1)
+            }
+        }
+    }
+    if list != 0 && names.len() == 0 { c.complain("option -f is missing", 0); return true }
+    if !want[0] && !want[1] && !want[2] { want = [true; 3] }
+    // The usual folders first, and then those that were named.
+    let given = std.mem.take(mut dirs)
+    for k in 0..3 { if !own_dirs[k] && (want[k] || show) { where_usual(mut dirs, "bms".byte(k)) } }
+    for d in given { dirs.push(d.clone()) }
+    if show { for d in dirs { let b = own(if d.kind == 'b' { "bin: " } else if d.kind == 'm' { "man: " } else { "src: " }); b.push_bytes(d.path); b.push_byte('\n'); c.put(b) } }
+    // Each folder is read once, however many names there are.
+    let found: Vec<std.bytes.Bytes> = []
+    let counts: Vec<[u64; 3]> = []
+    for _ in names { found.push(std.bytes.Bytes.new()); counts.push([0; 3]) }
+    for d in dirs {
+        let kind: u64 = if d.kind == 'b' { 0 } else if d.kind == 'm' { 1 } else { 2 }
+        if !want[kind] || names.len() == 0 { continue }
+        let n = where_names(d.path)
+        for f in n.all {
+            let file = n.text.view_range(f.at, f.end - 1)
+            for k in 0..names.len() {
+                let yes = if wild {
+                    let cut = own(file)
+                    if kind == 1 { for e in [".gz", ".xz", ".bz2", ".zst"] { if std.bytes.ends_with(cut, e) { cut.truncate(cut.len() - e.len()); break } }; if std.bytes.rfind_byte(cut, '.') is .Some(j) { cut.truncate(j) } }
+                    zip_fits(names[k], cut, false, false)
+                } else { where_fits(file, names[k], d.kind) }
+                if !yes { continue }
+                found[k].push_byte(' ')
+                found[k].push_bytes(d.path)
+                found[k].push_byte('/')
+                found[k].push_bytes(file)
+                counts[k][kind] += 1
+            }
+        }
+    }
+    for k in 0..names.len() {
+        if odd { let usual = true; for j in 0..3 { if want[j] && counts[k][j] != 1 { usual = false } }; if usual { continue } }
+        let b = names[k].clone()
+        b.push_byte(':')
+        b.push_bytes(found[k])
+        b.push_byte('\n')
+        c.put(b)
+    }
+    true
+}
+
+// mountpoint
+
+priv const MOUNTPOINT_HELP: str = "Usage: mountpoint [-qd] PATH\n       mountpoint -x DEVICE\nTell whether something is mounted at PATH. The status is 0 if so, 32 if not, and 1 for trouble.\n\n  -q, --quiet; --nofollow  PATH may be a link; -d, --fs-devno  the numbers of its device; -x, --devno  those of DEVICE\n"
+
+/// The path of an open file without any links, as the system has it.
+priv fn place_of(fd: i32) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let p = own(b"/proc/self/fd/")
+    p.push_i64(fd.to_i64())
+    let room: [u8; 4096] = [0; 4096]
+    let n: i64 = try { Sys.sys_readlink(cpath(p), mut room)? } catch { std.os.Errno { .. } => 0 }
+    own(room[..n.to_u64()])
+}
+
+/// Whether the list of mounts has this path. `None` if there is no list.
+priv fn place_mounted(path: [u8], mut device: std.bytes.Bytes) -> Option<bool> needs { Sys, std.os.Libc } {
+    let d = step_read(HERE, "/proc/self/mountinfo")?
+    let at: u64 = 0
+    let yes = false
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        // number parent major:minor root PLACE options
+        let from = at
+        let parts: [u64; 6] = [end; 6]
+        for k in 0..6 { parts[k] = from; if from < end { from = std.bytes.find_byte(d, from, end, ' ') + 1 }; if from > end { from = end } }
+        if parts[5] > parts[4] {
+            let b = std.bytes.Bytes.new()
+            let i = parts[4]
+            while i + 1 < parts[5] {
+                // Blanks are written as \040.
+                if d.byte(i) == '\\' && i + 3 < parts[5] { b.push_byte(((d.byte(i + 1) & 3) << 6) | ((d.byte(i + 2) & 7) << 3) | (d.byte(i + 3) & 7)); i += 4 } else { b.push_byte(d.byte(i)); i += 1 }
+            }
+            if std.bytes.eq(b, path) { yes = true; device = own(d.view_range(parts[2], parts[3] - 1)) }
+        }
+        at = end + 1
+    }
+    .Some(yes)
+}
+
+priv fn place_numbers(dev: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(dev >> 8 & 0xfff | dev >> 32 & 0xffff_f000)
+    b.push_byte(':')
+    b.push_u64(dev & 255 | dev >> 12 & 0xffff_ff00)
+    b
+}
+
+pub fn mountpoint(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [Long { name: "quiet", takes: .Nothing, id: 'q' }, Long { name: "nofollow", takes: .Nothing, id: 'n' }, Long { name: "fs-devno", takes: .Nothing, id: 'd' }, Long { name: "devno", takes: .Nothing, id: 'x' }, Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' }]
+    let p = demand_part(c, 1, b"qdxhV", longs)
+    let quiet = false
+    let stay = false
+    let numbers = false
+    let device = false
+    for h in p.hits { match h.id { 'q' => { quiet = true }, 'n' => { stay = true }, 'd' => { numbers = true }, 'x' => { device = true }, 'h' => { c.put(MOUNTPOINT_HELP); return true }, _ => { c.put(b"mountpoint (bcore)\n"); return true } } }
+    if p.broken { return refuse(mut c, 1, b"qdxhV", longs, MOUNTPOINT_HELP, 1) }
+    if p.rest.len() != 1 { return usage(mut c, "bad usage", 1) }
+    if device && stay { c.complain("--devno and --nofollow are mutually exclusive", 0); return true }
+    let name = p.rest[0].clone()
+    let look = cp_look(HERE, cpath(name), if stay { NO_FOLLOW } else { 0 })
+    if look.code != 0 { if !quiet { c.complain(name, look.code) }; c.status = 1; return true }
+    if device {
+        if look.mode & 0xf000 != 0x6000 { if !quiet { let m = name.clone(); m.push_str(": not a block device"); c.complain(m, 0) }; c.status = 32; return true }
+        let b = place_numbers(look.rdev)
+        b.push_byte('\n')
+        c.put(b)
+        return true
+    }
+    let yes = false
+    if look.mode & 0xf000 != 0xa000 {
+        let fd = files_open(HERE, name, O_PATH, 0)
+        let here = std.bytes.Bytes.new()
+        let listed: Option<bool> = if fd < 0 { .None } else { place_mounted(place_of(fd), mut here) }
+        if fd >= 0 { let _ = Sys.sys_close(fd) }
+        if listed is .Some(l) { yes = l } else if look.mode & 0xf000 == 0x4000 {
+            // Without a list: another device than the folder above, or none above.
+            let up = name.clone()
+            up.push_str("/..")
+            let above = cp_look(HERE, cpath(up), 0)
+            yes = above.code == 0 && (above.id.dev != look.id.dev || above.id == look.id)
+        }
+    }
+    let m = name.clone()
+    m.push_str(if yes { " is a mountpoint\n" } else { " is not a mountpoint\n" })
+    if yes && numbers { m = place_numbers(look.id.dev); m.push_byte('\n'); c.put(m) } else if !quiet { c.put(m) }
+    c.status = if yes { 0 } else { 32 }
+    true
+}
+
+// namei
+
+priv const NAMEI_HELP: str = "Usage: namei [OPTION]... PATH...\nShow each part of every PATH, and where links in it lead.\n\n  -l, --long  as -m -o -v; -m, --modes; -o, --owners; -v, --vertical  names below each other\n  -x, --mountpoints  a D for folders where something is mounted; -n, --nosymlinks  don't follow links\n"
+
+priv struct NameiStep { deep: u64, name: std.bytes.Bytes, look: CpLook, to: std.bytes.Bytes, mounted: bool }
+
+priv struct Namei { stay: bool = false, mounts: bool = false, steps: Vec<NameiStep> = [], links: u64 = 0, code: i32 = 0, lost: bool = false }
+
+/// Goes along a path from a folder. False if it ends early.
+priv fn Namei.walk(mut n: Namei, path: [u8], mut base: std.bytes.Bytes, deep: u64) -> bool needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    if path.len() > 0 && path[0] == '/' {
+        base = own(b"/")
+        let look = cp_look(HERE, b"/\0", 0)
+        n.steps.push(NameiStep { deep, name: own(b"/"), look, to: std.bytes.Bytes.new(), mounted: n.mounts })
+    }
+    while at < path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        let part = own(path[at..end])
+        at = end + 1
+        if part.len() == 0 { continue }
+        let had = base.len()
+        if had > 0 && base.byte(had - 1) != '/' { base.push_byte('/') }
+        base.push_bytes(part)
+        let look = cp_look(HERE, cpath(base), NO_FOLLOW)
+        let s = NameiStep { deep, name: move part, look, to: std.bytes.Bytes.new(), mounted: false }
+        if look.code != 0 { n.code = look.code; n.steps.push(move s); return false }
+        if look.mode & 0xf000 == 0xa000 {
+            let room: [u8; 4096] = [0; 4096]
+            let got: i64 = try { Sys.sys_readlink(cpath(base), mut room)? } catch { std.os.Errno { .. } => 0 }
+            s.to = own(room[..got.to_u64()])
+            let to = s.to.clone()
+            n.steps.push(move s)
+            // A link that isn't followed still has to lead somewhere.
+            if n.stay { if cp_look(HERE, cpath(base), 0).code != 0 { n.lost = true }; continue }
+            n.links += 1
+            if n.links > 20 { n.code = 40; return false }
+            base.truncate(had)
+            if !n.walk(to, mut base, deep + 1) { return false }
+            continue
+        }
+        if n.mounts && look.mode & 0xf000 == 0x4000 {
+            let fd = files_open(HERE, base, O_PATH, 0)
+            let device = std.bytes.Bytes.new()
+            if fd >= 0 { s.mounted = place_mounted(place_of(fd), mut device) ?? false; let _ = Sys.sys_close(fd) }
+        }
+        n.steps.push(move s)
+    }
+    true
+}
+
+pub fn namei(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [Long { name: "mountpoints", takes: .Nothing, id: 'x' }, Long { name: "modes", takes: .Nothing, id: 'm' }, Long { name: "owners", takes: .Nothing, id: 'o' }, Long { name: "long", takes: .Nothing, id: 'l' }, Long { name: "nosymlinks", takes: .Nothing, id: 'n' }, Long { name: "vertical", takes: .Nothing, id: 'v' }, Long { name: "context", takes: .Nothing, id: 'Z' }, Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' }]
+    let p = demand_part(c, 1, b"xmolnvZhV", longs)
+    let modes = false
+    let owners = false
+    let upright = false
+    let stay = false
+    let mounts = false
+    for h in p.hits {
+        match h.id {
+            'x' => { mounts = true }, 'm' => { modes = true }, 'o' => { owners = true }, 'l' => { modes = true; owners = true; upright = true }, 'n' => { stay = true }, 'v' => { upright = true }
+            'Z' => { c.complain("-Z isn't there; ls -Z shows the contexts", 0); return true }
+            'h' => { c.put(NAMEI_HELP); return true }
+            _ => { c.put(b"namei (bcore)\n"); return true }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, b"xmolnvZhV", longs, NAMEI_HELP, 1) }
+    if p.rest.len() == 0 { return usage(mut c, "pathname argument is missing", 1) }
+    let users: Vec<IdEntry> = []
+    let groups: Vec<IdEntry> = []
+    if owners { let _ = local_entries(mut c, mut users, false); let _ = local_entries(mut c, mut groups, true) }
+    let wide: [u64; 2] = [0, 0]
+    for path in p.rest {
+        if path.len() == 0 { c.status = 1; continue }
+        let n = Namei { stay, mounts }
+        let base = std.bytes.Bytes.new()
+        let good = n.walk(path, mut base, 0)
+        let b = own(b"f: ")
+        b.push_bytes(path)
+        b.push_byte('\n')
+        if n.code == 40 { let m = path.clone(); m.push_str(": exceeded limit of symlinks"); c.complain(m, 0) }
+        if !good || n.lost { c.status = 1 }
+        if owners { for s in n.steps { if s.look.code == 0 { let u = ls_owner(users, s.look.uid).0.len(); let g = ls_owner(groups, s.look.gid).0.len(); if u > wide[0] { wide[0] = u }; if g > wide[1] { wide[1] = g } } } }
+        for s in n.steps {
+            let gone = s.look.code != 0
+            if gone {
+                // The name stands where the others have theirs.
+                pads(mut b, if upright { 1 } else { 1 + s.deep * 2 })
+                pads(mut b, if modes { 10 } else { 1 })
+                b.push_byte(' ')
+                if owners { pads(mut b, wide[0] + wide[1] + 2) }
+                pads(mut b, if upright { s.deep * 2 } else { 0 })
+                b.push_str(if upright { "" } else { " " })
+                b.push_bytes(s.name)
+                b.push_str(" - ")
+                b.push_str(reason(s.look.code))
+                b.push_byte('\n')
+                continue
+            }
+            if !upright { pads(mut b, 1 + s.deep * 2) }
+            let bits = ls_mode(s.look.mode)
+            if s.mounted { bits.set(0, 'D') }
+            b.push_bytes(bits.view_range(0, if modes { 10 } else { 1 }))
+            b.push_byte(' ')
+            if owners { zip_pad(mut b, ls_owner(users, s.look.uid).0, wide[0], false); b.push_byte(' '); zip_pad(mut b, ls_owner(groups, s.look.gid).0, wide[1], false); b.push_byte(' ') }
+            if upright { pads(mut b, s.deep * 2) }
+            b.push_bytes(s.name)
+            if s.look.mode & 0xf000 == 0xa000 { b.push_str(" -> "); b.push_bytes(s.to) }
+            b.push_byte('\n')
+        }
+        c.put(b)
+    }
+    true
+}

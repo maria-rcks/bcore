@@ -1,0 +1,305 @@
+/// `dmesg`: what the kernel has to say.
+namespace bcore
+
+priv const DMESG_HELP: str = "Usage: dmesg [OPTION]...\nShow the messages of the kernel.\n\n  -T, --ctime  with the time of day; -e, --reltime; -d, --show-delta  since the one before; -t, --notime\n      --time-format=ctime|iso|reltime|delta|notime|raw; --since=TIME; --until=TIME\n  -l, --level=LIST  only these: emerg alert crit err warn notice info debug; err+ is err and worse, +err err and milder\n  -f, --facility=LIST  only these: kern user mail daemon auth syslog lpr news uucp cron authpriv ftp\n  -k, --kernel; -u, --userspace; -x, --decode  name both; -r, --raw; -J, --json; -H, --human; -L, --color[=WHEN]\n  -w, --follow  wait for more; -W, --follow-new  only for more; -F, --file=FILE  from there; --noescape\n  -C, --clear; -c, --read-clear; -D, --console-off; -E, --console-on; -n, --console-level=LEVEL; -s, --buffer-size=N; -S, --syslog\n"
+priv const DMESG_LEVELS: [str; 8] = ["emerg", "alert", "crit", "err", "warn", "notice", "info", "debug"]
+priv const DMESG_KINDS: [str; 12] = ["kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news", "uucp", "cron", "authpriv", "ftp"]
+
+priv struct Dmesg {
+    time: u8 = 'r', delta: bool = false, raw: bool = false, json: bool = false, decode: bool = false, color: bool = false, plain: bool = false, utf8: bool = false
+    levels: u64 = 0, kinds: u64 = 0, since: Option<i64> = .None, until: Option<i64> = .None
+    zone: Zone, boot: i64 = 0, last: u64 = 0, minute: i64 = std.i64.MIN, first: bool = true
+}
+
+/// One message: its level and facility as one number, microseconds since the start, and the text.
+priv struct DmesgLine { pri: u64 = 6, at: u64 = 0, timed: bool = true, text: std.bytes.Bytes, whole: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv fn dmesg_list(mut c: Ctx, v: [u8], names: [str], what: str, mut set: u64) -> bool needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    while at <= v.len() {
+        let end = std.bytes.find_byte(v, at, v.len(), ',')
+        let w = own(v[at..end])
+        at = end + 1
+        let worse = what.len() == 5 && w.len() > 1 && w.byte(w.len() - 1) == '+'
+        if worse { w.truncate(w.len() - 1) }
+        let milder = what.len() == 5 && !worse && w.len() > 1 && w.byte(0) == '+'
+        if milder { w.consume(1) }
+        let found: Option<u64> = .None
+        for k in 0..names.len() { if same_word(w, names[k]) { found = .Some(k) } }
+        let .Some(k) = found else { let m = own(b"unknown "); m.push_str(what); m.push_str(" '"); m.push_bytes(w); m.push_byte('\''); c.complain(m, 0); return false }
+        for j in 0..names.len() { if j == k || worse && j < k || milder && j > k { set |= 1u64 << j } }
+    }
+    true
+}
+
+priv fn dmesg_six(mut b: std.bytes.Bytes, us: u64, wide: u64) {
+    zip_pad(mut b, zip_count(us / 1_000_000), wide, true)
+    b.push_byte('.')
+    let n = us % 1_000_000
+    for d in [100000u64, 10000, 1000, 100, 10, 1] { b.push_byte('0' + (n / d % 10).to_u8()) }
+}
+
+priv fn Dmesg.show(mut g: Dmesg, mut c: Ctx, l: DmesgLine) needs { Sys, std.os.Libc } {
+    let level = l.pri & 7
+    let kind = l.pri >> 3
+    if g.levels != 0 && g.levels >> level & 1 == 0 || g.kinds != 0 && (kind > 63 || g.kinds >> kind & 1 == 0) { if l.text.len() > 0 { g.last = l.at }; return }
+    let whole = g.boot + (l.at & 0xff_ffff_ffff_ffff).to_i64()
+    let sec = whole / 1_000_000
+    if g.since is .Some(t) && sec < t || g.until is .Some(u) && sec > u { return }
+    let b = std.bytes.Bytes.new()
+    if g.raw { b.push_bytes(if g.plain { l.whole.clone() } else { dmesg_shown(l.whole, g.utf8) }); b.push_byte('\n'); c.put(b); return }
+    let level_name = DMESG_LEVELS[level]
+    let kind_name: str = if kind < 12 { DMESG_KINDS[kind] } else { "local" }
+    if g.json {
+        if l.text.len() == 0 { return }
+        b.push_str(if g.first { "{\n   \"dmesg\": [\n      {\n" } else { ",{\n" })
+        g.first = false
+        if g.decode { b.push_str("         \"fac\": \""); b.push_str(kind_name); b.push_str("\",\n         \"pri\": \""); b.push_str(level_name); b.push_str("\",\n") } else { b.push_str("         \"pri\": "); b.push_u64(l.pri); b.push_str(",\n") }
+        b.push_str("         \"time\": ")
+        dmesg_six(mut b, l.at, 5)
+        b.push_str(",\n         \"msg\": ")
+        json_text(mut b, l.text)
+        b.push_str("\n      }")
+        c.put(b)
+        return
+    }
+    if l.text.len() == 0 { c.put(b"\n"); return }
+    if g.decode { zip_pad(mut b, kind_name, 6, false); b.push_byte(':'); zip_pad(mut b, level_name, 6, false); b.push_str(": ") }
+    let colored: u64 = 0
+    let back = l.at < g.last
+    let step: u64 = if g.last == 0 { 0 } else if back { g.last - l.at } else { l.at - g.last }
+    let far = own(if back { "-" } else { "" })
+    dmesg_six(mut far, step, 1)
+    let gap = far.clone()
+    if g.time != 'n' || g.delta && g.time != 'n' {
+        if g.color { b.push_str("\x1b[32m"); colored += 5 }
+        if g.time == 'i' {
+            if zone_parts(g.zone, sec, 0) is .Some(p) { let _ = date_format(mut b, b"%Y-%m-%dT%H:%M:%S", p); b.push_byte(','); let n = (whole % 1_000_000).to_u64(); for d in [100000u64, 10000, 1000, 100, 10, 1] { b.push_byte('0' + (n / d % 10).to_u8()) }; let _ = date_format(mut b, b"%:z", p) }
+            b.push_byte(' ')
+        } else if g.time == 'e' {
+            // A minute that is new is named, and within it the distance from the line before counts.
+            if sec / 60 != g.minute { g.minute = sec / 60; if zone_parts(g.zone, sec, 0) is .Some(p) { let _ = date_format(mut b, b"[%b%e %H:%M] ", p) } } else { if !back { far = own(b"+"); dmesg_six(mut far, step, 1) }; b.push_byte('['); zip_pad(mut b, far, 11, true); b.push_str("] ") }
+            if g.delta { b.push_str("[<"); zip_pad(mut b, gap, 12, true); b.push_str(">] ") }
+        } else {
+            b.push_byte('[')
+            if g.time == 'T' { if zone_parts(g.zone, sec, 0) is .Some(p) { let _ = date_format(mut b, b"%a %b %e %H:%M:%S %Y", p) } } else if g.time == 'r' { dmesg_six(mut b, l.at, 5) }
+            if g.delta { if g.time != 'd' { b.push_byte(' ') }; b.push_byte('<'); zip_pad(mut b, far, 12, true); b.push_byte('>') }
+            b.push_str("] ")
+        }
+        if g.color { b.push_str("\x1b[0m"); colored += 4 }
+    }
+    g.last = l.at
+    g.first = false
+    let indent = b.len() - colored
+    let text = if g.plain { l.text.clone() } else { dmesg_shown(l.text, g.utf8) }
+    let mark: str = if !g.color { "" } else if level == 1 { "\x1b[7m\x1b[31m" } else if level == 2 { "\x1b[1m\x1b[31m" } else if level == 3 { "\x1b[31m" } else if level == 4 { "\x1b[1m" } else { "" }
+    let from: u64 = 0
+    if g.color && level != 3 {
+        // What comes before the first colon says who speaks.
+        let k = std.bytes.find(text, 0, text.len(), b": ")
+        if k < text.len() && std.bytes.find_byte(text, 0, k, '\n') == k { b.push_str("\x1b[33m"); b.push_bytes(text.view_range(0, k + 2)); b.push_str("\x1b[0m"); from = k + 2 }
+    }
+    b.push_str(mark)
+    // Further lines begin where the text of the first one does.
+    for x in text.view_range(from, text.len()) { b.push_byte(x); if x == '\n' { pads(mut b, indent) } }
+    if mark.len() > 0 { b.push_str("\x1b[0m") }
+    b.push_byte('\n')
+    c.put(b)
+}
+
+priv fn dmesg_shown(d: [u8], utf8: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        let n: u64 = if utf8 { utf8_len(d, i) } else { 1 }
+        if n > 1 { b.push_bytes(d[i..i + n]); i += n; continue }
+        let x = d[i]
+        i += 1
+        if x >= 32 && x < 127 || x == '\n' || x == '\t' { b.push_byte(x) } else { b.push_str("\\x"); b.push_byte(HEX_LOW.byte((x >> 4).to_u64())); b.push_byte(HEX_LOW.byte((x & 15).to_u64())) }
+    }
+    b
+}
+
+/// A record of /dev/kmsg: `pri,number,microseconds,flags;text`, with `\x0a` for what can't stand there, and facts in further lines.
+priv fn dmesg_record(d: [u8]) -> Option<DmesgLine> {
+    let semi = std.bytes.find_byte(d, 0, d.len(), ';')
+    if semi == d.len() { return .None }
+    let a = lines_digits(d, 0)
+    let pri = count_of(d[..a])?
+    let k = std.bytes.find_byte(d, 0, semi, ',')
+    let m = if k < semi { std.bytes.find_byte(d, k + 1, semi, ',') } else { semi }
+    let at = if m < semi { count_of(d[m + 1..lines_digits(d, m + 1)]) ?? 0 } else { 0 }
+    let end = std.bytes.find_byte(d, semi, d.len(), '\n')
+    let text = std.bytes.Bytes.new()
+    let i = semi + 1
+    while i < end {
+        if d[i] == '\\' && i + 3 < end && d[i + 1] == 'x' && say_hex(d[i + 2]) < 16 && say_hex(d[i + 3]) < 16 { text.push_byte((say_hex(d[i + 2]) << 4 | say_hex(d[i + 3])).to_u8()); i += 4 } else { text.push_byte(d[i]); i += 1 }
+    }
+    let whole = own(b"<")
+    whole.push_u64(pri)
+    whole.push_str(">[")
+    dmesg_six(mut whole, at, 5)
+    whole.push_str("] ")
+    whole.push_bytes(text)
+    .Some(DmesgLine { pri, at, text, whole })
+}
+
+/// The old form of a whole log: `<6>[    1.234567] text`. A line that doesn't begin so belongs to the one before.
+priv fn Dmesg.old(mut g: Dmesg, mut c: Ctx, d: [u8]) needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    let held: Option<DmesgLine> = .None
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = d[at..end]
+        at = end + 1
+        let close = if line.len() > 2 && line[0] == '<' { lines_digits(line, 1) } else { 0 }
+        if close < 2 || close >= line.len() || line[close] != '>' {
+            if held is .Some(h) { let n = h.clone(); n.text.push_byte('\n'); n.text.push_bytes(line); n.whole.push_byte('\n'); n.whole.push_bytes(line); held = .Some(move n) } else if line.len() > 0 { held = .Some(DmesgLine { text: own(line), whole: own(line) }) }
+            continue
+        }
+        if held is .Some(h) { g.show(mut c, h) }
+        let l = DmesgLine { pri: count_of(line[1..close]) ?? 6, text: std.bytes.Bytes.new(), whole: own(line), timed: false }
+        let from = close + 1
+        if from < line.len() && line[from] == '[' {
+            let i = from + 1
+            while i < line.len() && line[i] == ' ' { i += 1 }
+            let dot = lines_digits(line, i)
+            if dot > i && dot < line.len() && line[dot] == '.' {
+                let stop = lines_digits(line, dot + 1)
+                if stop < line.len() && line[stop] == ']' {
+                    l.at = (count_of(line[i..dot]) ?? 0).wrapping_mul(1_000_000).wrapping_add(count_of(line[dot + 1..stop]) ?? 0)
+                    l.timed = true
+                    from = stop + 1
+                    if from < line.len() && line[from] == ' ' { from += 1 }
+                }
+            }
+        }
+        l.text = own(line[from..])
+        held = .Some(move l)
+    }
+    if held is .Some(h) { g.show(mut c, h) }
+}
+
+pub fn dmesg(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "clear", takes: .Nothing, id: 'C' }, Long { name: "read-clear", takes: .Nothing, id: 'c' }, Long { name: "console-off", takes: .Nothing, id: 'D' }, Long { name: "console-on", takes: .Nothing, id: 'E' },
+        Long { name: "file", takes: .Value, id: 'F' }, Long { name: "kmsg-file", takes: .Value, id: 'K' }, Long { name: "facility", takes: .Value, id: 'f' }, Long { name: "human", takes: .Nothing, id: 'H' }, Long { name: "json", takes: .Nothing, id: 'J' },
+        Long { name: "kernel", takes: .Nothing, id: 'k' }, Long { name: "color", takes: .Maybe, id: 'L' }, Long { name: "level", takes: .Value, id: 'l' }, Long { name: "console-level", takes: .Value, id: 'n' }, Long { name: "nopager", takes: .Nothing, id: 'P' },
+        Long { name: "force-prefix", takes: .Nothing, id: 'p' }, Long { name: "raw", takes: .Nothing, id: 'r' }, Long { name: "noescape", takes: .Nothing, id: '1' }, Long { name: "syslog", takes: .Nothing, id: 'S' }, Long { name: "buffer-size", takes: .Value, id: 's' },
+        Long { name: "userspace", takes: .Nothing, id: 'u' }, Long { name: "follow", takes: .Nothing, id: 'w' }, Long { name: "follow-new", takes: .Nothing, id: 'W' }, Long { name: "decode", takes: .Nothing, id: 'x' }, Long { name: "show-delta", takes: .Nothing, id: 'd' },
+        Long { name: "reltime", takes: .Nothing, id: 'e' }, Long { name: "ctime", takes: .Nothing, id: 'T' }, Long { name: "notime", takes: .Nothing, id: 't' }, Long { name: "time-format", takes: .Value, id: '2' }, Long { name: "since", takes: .Value, id: '3' },
+        Long { name: "until", takes: .Value, id: '4' }, Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' },
+    ]
+    let shorts: [u8] = b"CcDEF:K:f:HJkL::l:n:PprSs:uwWxdeTthV"
+    let p = demand_part(c, 1, shorts, longs)
+    let g = Dmesg { zone: zone_load(env_get("TZ\0")), utf8: utf8_locale() ?? false }
+    let act: u8 = 0
+    let value: u64 = 0
+    let file: Option<std.bytes.Bytes> = .None
+    let records = false
+    let follow: u8 = 0
+    let old = false
+    let now = std.os.Timespec { sec: 0, nsec: 0 }
+    let up = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = clock_now(0, mut now)
+    let _ = clock_now(7, mut up)
+    g.boot = (now.sec - up.sec) * 1_000_000 + (now.nsec - up.nsec) / 1000
+    let when: u8 = 0
+    let bare = false
+    let timed = false
+    for h in p.hits {
+        let v = h.value.clone() ?? std.bytes.Bytes.new()
+        for x in b"dteTH2" { if h.id == x { timed = true } }
+        match h.id {
+            'C' | 'c' | 'D' | 'E' | 'n' => {
+                if act != 0 && act != h.id { c.complain("mutually exclusive arguments: --clear --console-off --console-on --read-clear --console-level", 0); return true }
+                act = h.id
+                if h.id == 'n' {
+                    let set: u64 = 0
+                    if lines_digits(v, 0) == v.len() && v.len() == 1 && v.byte(0) > '0' && v.byte(0) < '9' { value = (v.byte(0) - '0').to_u64() } else { if !dmesg_list(mut c, v, DMESG_LEVELS, "level", mut set) { return true }; for k in 0..8 { if set >> k & 1 == 1 { value = k + 1 } } }
+                }
+            }
+            'F' => { file = .Some(move v) }
+            'K' => { file = .Some(move v); records = true }
+            'f' => { let set = g.kinds; if !dmesg_list(mut c, v, DMESG_KINDS, "facility", mut set) { return true }; g.kinds = set }
+            'l' => { let set = g.levels; if !dmesg_list(mut c, v, DMESG_LEVELS, "level", mut set) { return true }; g.levels = set }
+            'k' => { g.kinds |= 1 }
+            'u' => { g.kinds |= std.u64.MAX - 1 }
+            'H' => { g.time = 'e'; if when == 0 { when = 'a' } }
+            'J' => { g.json = true }
+            'L' => { if v.len() > 0 && v.byte(0) == '=' { v.consume(1) }; if h.value is .None || std.bytes.eq(v, b"always") { when = 'y' } else if std.bytes.eq(v, b"never") { when = 'n' } else if std.bytes.eq(v, b"auto") { when = 'a' } else { let _ = step_no(mut c, "unsupported color mode: '", v, "'"); return true } }
+            'r' => { g.raw = true }
+            '1' => { g.plain = true }
+            'S' => { old = true }
+            'w' | 'W' => { follow = h.id }
+            'x' => { g.decode = true }
+            'd' => { g.delta = true }
+            'e' | 'T' => { g.time = h.id }
+            't' => { bare = true }
+            '2' => {
+                let k: u8 = if std.bytes.eq(v, b"ctime") { 'T' } else if std.bytes.eq(v, b"iso") { 'i' } else if std.bytes.eq(v, b"reltime") { 'e' } else if std.bytes.eq(v, b"notime") { 'n' } else if std.bytes.eq(v, b"raw") { 'r' } else if std.bytes.eq(v, b"delta") { 'd' } else { 0 }
+                if k == 0 { let _ = step_no(mut c, "unknown time format: ", v, ""); return true }
+                if k == 'd' { g.delta = true; if g.time == 'r' { g.time = 'd' } } else { g.time = k }
+            }
+            '3' | '4' => { let .Some(t) = date_read(v, g.zone, now) else { let _ = step_no(mut c, "invalid time value \"", v, "\""); return true }; if h.id == '3' { g.since = .Some(t.sec) } else { g.until = .Some(t.sec) } }
+            'P' | 'p' | 's' => {}
+            'h' => { c.put(DMESG_HELP); return true }
+            _ => { c.put(b"dmesg (bcore)\n"); return true }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, DMESG_HELP, 1) }
+    if p.rest.len() > 0 { return usage(mut c, "bad usage", 1) }
+    if g.raw && g.decode { c.complain("mutually exclusive arguments: --raw --decode", 0); return true }
+    if g.json { g.raw = false }
+    if g.raw && timed { c.complain("mutually exclusive arguments: --raw and a form of the time", 0); return true }
+    if bare { g.time = 'n' }
+    g.color = when == 'y' || when != 'n' && Sys.sys_isatty(1) == 1
+    if act == 'C' || act == 'D' || act == 'E' || act == 'n' {
+        // The numbers of syslog(2).
+        let got = ask(103, if act == 'C' { 5 } else if act == 'D' { 6 } else if act == 'E' { 7 } else { 8 }, 0, value, 0, 0)
+        if got < 0 { c.complain(if act == 'C' { "clear kernel buffer failed" } else { "klogctl failed" }, (0 - got).to_i32()) }
+        return true
+    }
+    if file is .Some(f) {
+        let fd = files_open(HERE, f, O_RDONLY, 0)
+        let d = std.bytes.Bytes.new()
+        let code: i32 = if fd < 0 { -fd } else { try { while fill_more(mut d, fd, 65536)? > 0 { continue() }; 0 } catch { std.os.Errno { code } => code } }
+        if code != 0 { c.out.clear(); let m = own(b"cannot open "); m.push_bytes(f); c.complain(m, code); return true }
+        if records {
+            let at: u64 = 0
+            while at < d.len() { let end = std.bytes.find_byte(d, at, d.len(), 0); if dmesg_record(d.view_range(at, end)) is .Some(l) { g.show(mut c, l) }; at = end + 1 }
+        } else { g.old(mut c, d) }
+    } else {
+        let fd = if old || act == 'c' { -1 } else { files_open(HERE, "/dev/kmsg", O_RDONLY | O_NONBLOCK, 0) }
+        if fd < 0 {
+            if follow != 0 { c.complain("cannot open /dev/kmsg", -fd); return true }
+            // The older way gives all at once.
+            let size = ask(103, 10, 0, 0, 0, 0)
+            let room: u64 = if size > 0 { size.to_u64() + 8 } else { 1 << 18 }
+            let d = std.bytes.Bytes.zeroed(room)
+            let got = try { Sys.sys_syslog(103, if act == 'c' { 4 } else { 3 }, mut d.slice_mut(0, room), room)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+            if got < 0 { c.out.clear(); c.complain("read kernel buffer failed", (0 - got).to_i32()); return true }
+            let e = own(d.view_range(0, got.to_u64()))
+            g.old(mut c, e)
+        } else {
+            if follow == 'W' { let _ = seek(fd, 0, 2) } else { let _ = seek(fd, 0, 3) }
+            let d = std.bytes.Bytes.new()
+            loop {
+                let n: i64 = try { fill(mut d, fd, 16384)?.to_i64() } catch { std.os.Errno { code } => -code.to_i64() }
+                if n > 0 { if dmesg_record(d) is .Some(l) { g.show(mut c, l) }; continue() }
+                // Some were overwritten before they could be read.
+                if n == -32 || n == -4 { continue() }
+                if n == -11 && follow != 0 {
+                    c.flush()
+                    let asks: [u64; 1] = [fd.to_u64() | 1 << 32]
+                    let _ = Sys.sys_poll_back(mut asks, 1, -1)
+                    continue()
+                }
+                if n < 0 && n != -11 { c.complain("read kernel buffer failed", (0 - n).to_i32()) }
+                break
+            }
+        }
+    }
+    if g.json && !g.first { c.put(b"\n   ]\n}\n") }
+    true
+}

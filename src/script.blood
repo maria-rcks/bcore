@@ -1,0 +1,262 @@
+/// `script`: runs a shell or a command on a terminal of its own and keeps what is seen there.
+namespace bcore
+
+priv const SCRIPT_HELP: str = "Usage: script [OPTION]... [FILE]\nKeep what a shell shows, until it ends, in FILE, or in typescript.\n\n  -c, --command=COMMAND  run this instead of a shell; -e, --return  end with its status\n  -a, --append; -f, --flush; -q, --quiet; --force  FILE may be a link\n  -O, --log-out=FILE; -I, --log-in=FILE  what is typed, passwords too; -B, --log-io=FILE  both\n  -T, --log-timing=FILE  when it came; -t[FILE]  the same in the old form; -m, --logging-format=classic|advanced\n  -o, --output-limit=SIZE  stop when the files are larger; -E, --echo=auto|always|never\n"
+
+priv struct ScriptLog { name: std.bytes.Bytes, fd: i32 = -1, out: bool, in_: bool }
+
+priv struct Script { logs: Vec<ScriptLog> = [], timing: i32 = -1, modern: bool = false, last: u64 = 0, before: u64 = 0, size: u64 = 0, most: u64 = 0, broken: i32 = 0 }
+
+priv fn Script.put(mut s: Script, fd: i32, d: [u8]) needs { Sys, std.os.Libc } {
+    let code: i32 = try { write_all(fd, d)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 && s.broken == 0 { s.broken = code }
+    s.size += d.len()
+}
+
+/// Seconds with six places.
+priv fn script_seconds(ns: u64) -> std.bytes.Bytes {
+    let b = zip_count(ns / SECOND)
+    b.push_byte('.')
+    let n = ns % SECOND / 1000
+    for d in [100000u64, 10000, 1000, 100, 10, 1] { b.push_byte('0' + (n / d % 10).to_u8()) }
+    b
+}
+
+/// A piece of what was typed or shown goes to the files that want it.
+priv fn Script.keep(mut s: Script, d: [u8], typed: bool) needs { Sys, std.os.Libc } {
+    let wanted = false
+    for k in 0..s.logs.len() { if if typed { s.logs[k].in_ } else { s.logs[k].out } { s.put(s.logs[k].fd, d); wanted = true } }
+    if s.timing < 0 || !wanted { return }
+    let now = time_now()
+    let b = std.bytes.Bytes.new()
+    if s.modern { b.push_str(if typed { "I " } else { "O " }) }
+    b.push_bytes(script_seconds(now - s.last))
+    b.push_byte(' ')
+    b.push_u64(d.len())
+    b.push_byte('\n')
+    s.last = now
+    s.put(s.timing, b)
+}
+
+priv fn script_date(zone: Zone) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let t = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = clock_now(0, mut t)
+    let b = std.bytes.Bytes.new()
+    if zone_parts(zone, t.sec, 0) is .Some(p) { let _ = date_format(mut b, b"%Y-%m-%d %H:%M:%S%:z", p) }
+    b
+}
+
+priv fn Script.fact(mut s: Script, name: str, value: [u8]) needs { Sys, std.os.Libc } {
+    let b = own(b"H 0.000000 ")
+    b.push_str(name)
+    b.push_byte(' ')
+    b.push_bytes(value)
+    b.push_byte('\n')
+    s.put(s.timing, b)
+}
+
+pub fn script(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "log-in", takes: .Value, id: 'I' }, Long { name: "log-out", takes: .Value, id: 'O' }, Long { name: "log-io", takes: .Value, id: 'B' }, Long { name: "log-timing", takes: .Value, id: 'T' },
+        Long { name: "timing", takes: .Maybe, id: 't' }, Long { name: "logging-format", takes: .Value, id: 'm' }, Long { name: "append", takes: .Nothing, id: 'a' }, Long { name: "command", takes: .Value, id: 'c' },
+        Long { name: "return", takes: .Nothing, id: 'e' }, Long { name: "flush", takes: .Nothing, id: 'f' }, Long { name: "force", takes: .Nothing, id: '1' }, Long { name: "echo", takes: .Value, id: 'E' },
+        Long { name: "output-limit", takes: .Value, id: 'o' }, Long { name: "quiet", takes: .Nothing, id: 'q' }, Long { name: "help", takes: .Nothing, id: 'h' }, Long { name: "version", takes: .Nothing, id: 'V' },
+    ]
+    let shorts: [u8] = b"I:O:B:T:t::m:ac:efE:o:qhV"
+    let p = demand_part(c, 1, shorts, longs)
+    let s = Script {}
+    let command: Option<std.bytes.Bytes> = .None
+    let timing: Option<std.bytes.Bytes> = .None
+    let classic: Option<bool> = .None
+    let add = false
+    let back = false
+    let quiet = false
+    let force = false
+    let echo = true
+    for h in p.hits {
+        let v = h.value.clone() ?? std.bytes.Bytes.new()
+        match h.id {
+            'I' => { s.logs.push(ScriptLog { name: move v, out: false, in_: true }) }
+            'O' => { s.logs.push(ScriptLog { name: move v, out: true, in_: false }) }
+            'B' => { s.logs.push(ScriptLog { name: move v, out: true, in_: true }) }
+            'T' => { timing = .Some(move v) }
+            't' => { timing = .Some(move v); if classic is .None { classic = .Some(true) } }
+            'm' => { if std.bytes.eq(v, b"classic") { classic = .Some(true) } else if std.bytes.eq(v, b"advanced") { classic = .Some(false) } else { let _ = step_no(mut c, "unsupported logging format: '", v, "'"); return true } }
+            'a' => { add = true }
+            'c' => { command = .Some(move v) }
+            'e' => { back = true }
+            'f' => {}
+            '1' => { force = true }
+            'E' => { if std.bytes.eq(v, b"never") { echo = false } else if !std.bytes.eq(v, b"always") && !std.bytes.eq(v, b"auto") { let _ = step_no(mut c, "unsupported echo mode: '", v, "'"); return true } }
+            'o' => { let a = amount_of(v, "EGKMPTYZk"); if !a.good || a.minus || a.far { let _ = step_no(mut c, "failed to parse output limit size: '", v, "'"); return true }; s.most = a.n }
+            'q' => { quiet = true }
+            'h' => { c.put(SCRIPT_HELP); return true }
+            _ => { c.put(b"script (bcore)\n"); return true }
+        }
+    }
+    if p.broken { return refuse(mut c, 1, shorts, longs, SCRIPT_HELP, 1) }
+    if p.rest.len() > 1 || p.rest.len() == 1 && s.logs.len() > 0 { return usage(mut c, "unexpected number of arguments", 1) }
+    if s.logs.len() == 0 {
+        let name = if p.rest.len() == 1 { p.rest[0].clone() } else { own(b"typescript") }
+        // A link could lead to a file that somebody else wants to lose.
+        if p.rest.len() == 0 && !force && cp_look(HERE, cpath(name), NO_FOLLOW).mode & 0xf000 == 0xa000 { c.complain("output file `typescript' is a link\nUse --force if you really want to use it.\nProgram not started.", 0); return true }
+        s.logs.push(ScriptLog { name: move name, out: true, in_: false })
+    }
+    let typed = false
+    for l in s.logs { if l.in_ { typed = true } }
+    s.modern = !(classic ?? !typed)
+    if !s.modern && typed && timing.is_some() { c.complain("classic timing format doesn't know what is typed", 0); return true }
+
+    let tty = Sys.sys_isatty(0) == 1
+    let had: [u32; 16] = [0; 16]
+    let size: [u16; 4] = [0; 4]
+    if tty { let _ = try Sys.sys_termios(0, 0x5401, mut had); let _ = Sys.sys_winsize(0, 0x5413, mut size) }
+    let master = files_open(HERE, "/dev/ptmx", O_RDWR | O_NOCTTY, 0)
+    let number: [u32; 1] = [0]
+    let name = own(b"/dev/pts/")
+    let code: i32 = if master < 0 { -master } else { try { let _ = Sys.sys_pty_number(master, 0x8004_5430, mut number)?; number[0] = number[0]; let zero: [u32; 1] = [0]; let _ = Sys.sys_pty_number(master, 0x4004_5431, mut zero)?; 0 } catch { std.os.Errno { code } => code } }
+    name.push_u64(number[0].to_u64())
+    let slave = if code == 0 { files_open(HERE, name, O_RDWR | O_NOCTTY, 0) } else { -code }
+    if slave < 0 { c.complain("failed to create pseudo-terminal", -slave); return true }
+    let mode: [u32; 16] = [0; 16]
+    let _ = try Sys.sys_termios(slave, 0x5401, mut mode)
+    if tty { mode = had; let _ = Sys.sys_winsize(slave, 0x5414, mut size) }
+    if echo { mode[3] |= 8 } else { mode[3] &= 0xffff_fff7 }
+    let _ = try Sys.sys_termios(slave, 0x5402, mut mode)
+
+    for k in 0..s.logs.len() {
+        let f = s.logs[k].name.clone()
+        let fd = files_open(HERE, f, O_WRONLY | O_CREAT | (if add { O_APPEND } else { O_TRUNC }), 0x1b6)
+        if fd < 0 { let m = own(b"cannot open "); m.push_bytes(f); c.complain(m, -fd); return true }
+        s.logs[k].fd = fd
+    }
+    if timing is .Some(t) {
+        s.timing = if t.len() == 0 { 2 } else { files_open(HERE, t, O_WRONLY | O_CREAT | (if add { O_APPEND } else { O_TRUNC }), 0x1b6) }
+        if s.timing < 0 { let m = own(b"cannot open "); m.push_bytes(t); c.complain(m, -s.timing); return true }
+    }
+    if !quiet {
+        let m = own(b"Script started")
+        for l in s.logs { m.push_str(if l.out && l.in_ { ", log file is '" } else if l.out { ", output log file is '" } else { ", input log file is '" }); m.push_bytes(l.name); m.push_byte('\'') }
+        if timing is .Some(t) && t.len() > 0 { m.push_str(", timing file is '"); m.push_bytes(t); m.push_byte('\'') }
+        m.push_str(".\n")
+        c.put(m)
+    }
+    c.flush()
+    let zone = zone_load(env_get("TZ\0"))
+    let shell = env_get("SHELL\0") ?? own(b"/bin/sh")
+    if shell.len() == 0 { shell = own(b"/bin/sh") }
+    let head = own(b"Script started on ")
+    let date = script_date(zone)
+    head.push_bytes(date)
+    head.push_str(" [")
+    if command is .Some(w) { head.push_str("COMMAND=\""); head.push_bytes(w); head.push_str("\" ") }
+    let term = env_get("TERM\0") ?? std.bytes.Bytes.new()
+    if tty {
+        head.push_str("TERM=\"")
+        head.push_bytes(term)
+        head.push_byte('"')
+        if tty_name(0) is .Some(n) { head.push_str(" TTY=\""); head.push_bytes(n); head.push_byte('"') }
+        head.push_str(" COLUMNS=\"")
+        head.push_u64(size[1].to_u64())
+        head.push_str("\" LINES=\"")
+        head.push_u64(size[0].to_u64())
+        head.push_byte('"')
+    } else { head.push_str("<not executed on terminal>") }
+    head.push_str("]\n")
+    for k in 0..s.logs.len() { s.put(s.logs[k].fd, head) }
+    if s.timing >= 0 && s.modern {
+        s.fact("START_TIME", date)
+        if tty { s.fact("TERM", term); if tty_name(0) is .Some(n) { s.fact("TTY", n) }; s.fact("COLUMNS", zip_count(size[1].to_u64())); s.fact("LINES", zip_count(size[0].to_u64())) }
+        s.fact("SHELL", shell)
+        if command is .Some(w) { s.fact("COMMAND", w) }
+        if timing is .Some(t) { s.fact("TIMING_LOG", t) }
+        for k in [1u64, 0] { for l in s.logs { if l.out && (k == 1) { s.fact("OUTPUT_LOG", l.name) } else if l.in_ && k == 0 { s.fact("INPUT_LOG", l.name) } } }
+    }
+    s.size = 0
+
+    // What would end us is only noticed between two pieces, so that the terminal is always given back.
+    let ends = sig_bit(SIGHUP) | sig_bit(SIGINT) | sig_bit(SIGQUIT) | sig_bit(SIGTERM)
+    let old = sig_set(0)
+    let _ = Sys.sys_sigprocmask(0, sig_set(ends), mut old)
+    let _ = Sys.sys_signal(SIGCHLD, 0)
+    let start = time_now()
+    s.last = start
+    let pid: i32 = try { Sys.sys_fork()? } catch { std.os.Errno { code } => -code }
+    if pid < 0 { c.complain("cannot create child process", -pid); return true }
+    if pid == 0 {
+        let none = sig_set(0)
+        let _ = Sys.sys_sigprocmask(2, old, mut none)
+        let _ = ask(112, 0, 0, 0, 0, 0)
+        let _ = ask(16, slave.to_u64(), 0x540e, 1, 0, 0)
+        for k in 0..3i32 { let code: i32 = try { let _ = Sys.sys_dup2(slave, k)?; 0 } catch { std.os.Errno { code } => code }; if code != 0 { Sys.sys_exit(1) } }
+        if slave > 2 { let _ = Sys.sys_close(slave) }
+        let _ = Sys.sys_close(master)
+        let last = if std.bytes.rfind_byte(shell, '/') is .Some(k) { own(shell.view_range(k + 1, shell.len())) } else { shell.clone() }
+        let words: Vec<std.bytes.Bytes> = [move last]
+        if command is .Some(w) { words.push(own(b"-c")); words.push(w.clone()) } else { words.push(own(b"-i")) }
+        let code = launch_exec(shell, CWords.new(words, 0), .None)
+        launch_failed(mut c, "failed to execute ", shell, code)
+        Sys.sys_exit(c.status.to_i32())
+    }
+    let _ = Sys.sys_close(slave)
+    if tty {
+        // Every key goes through as it is, and the other terminal makes of it what it should.
+        let raw = had
+        raw[0] &= 0xffff_fa14
+        raw[1] &= 0xffff_fffe
+        raw[2] = raw[2] & 0xffff_fecf | 0x30
+        raw[3] &= 0xffff_7fb4
+        let _ = try Sys.sys_termios(0, 0x5402, mut raw)
+    }
+    let status: i32 = 0
+    let gone = false
+    let input = true
+    let over = false
+    let why: str = ""
+    let d = std.bytes.Bytes.new()
+    loop {
+        let asks: [u64; 2] = [master.to_u64() | 1 << 32, (if input { 0 } else { 0xffff_ffff }) | 1 << 32]
+        let got = Sys.sys_poll_back(mut asks, 2, if gone { 10 } else { 100 })
+        if got > 0 && asks[0] >> 48 != 0 {
+            let n: i64 = try { fill(mut d, master, 65536)?.to_i64() } catch { std.os.Errno { code } => if code == EINTR { 1 } else { -1 } }
+            if n <= 0 { over = true } else if d.len() > 0 {
+                s.keep(d, false)
+                let _ = try write_all(1, d)
+                if s.most > 0 && s.size > s.most { why = "max output size exceeded"; break }
+            }
+        } else if gone { break }
+        if over { break }
+        if got > 0 && asks[1] >> 48 != 0 {
+            let n: u64 = try { fill(mut d, 0, 4096)? } catch { std.os.Errno { .. } => 0 }
+            if n == 0 {
+                // The end of the input is a key on a terminal.
+                input = false
+                let _ = try write_all(master, b"\x04")
+            } else { let _ = try write_all(master, d); s.keep(d, true) }
+        }
+        if tty { let now: [u16; 4] = [0; 4]; if Sys.sys_winsize(0, 0x5413, mut now) == 0 && (now[0] != size[0] || now[1] != size[1]) { size = now; let _ = Sys.sys_winsize(master, 0x5414, mut size); if s.timing >= 0 && s.modern { let b = own(b"S "); b.push_bytes(script_seconds(time_now() - s.last)); b.push_str(" SIGWINCH ROWS="); b.push_u64(size[0].to_u64()); b.push_str(" COLS="); b.push_u64(size[1].to_u64()); b.push_byte('\n'); s.last = time_now(); s.put(s.timing, b) } } }
+        if !gone && Sys.sys_waitpid(pid, mut status, 1) == pid { gone = true }
+        if Sys.sys_sigtimedwait(sig_set(ends), 0, time_spec(0)) > 0 { why = "session ended by a signal"; break }
+        if s.broken != 0 { break }
+        continue()
+    }
+    if !gone {
+        if why.len() > 0 || s.broken != 0 { let _ = Sys.sys_kill(pid, SIGHUP); let _ = Sys.sys_kill(pid, SIGTERM) }
+        let _ = Sys.sys_close(master)
+        status = step_wait(mut c, pid, false)
+    }
+    if tty { let _ = try Sys.sys_termios(0, 0x5404, mut had) }
+    let died = status & 0x7f
+    let result: i32 = if died != 0 { 128 + died } else { status >> 8 & 0xff }
+    let foot = own(b"\nScript done on ")
+    foot.push_bytes(script_date(zone))
+    foot.push_str(" [")
+    if why.len() > 0 { foot.push_byte('<'); foot.push_str(why); foot.push_byte('>') } else { foot.push_str("COMMAND_EXIT_CODE=\""); foot.push_i64(result.to_i64()); foot.push_byte('"') }
+    foot.push_str("]\n")
+    for k in 0..s.logs.len() { s.put(s.logs[k].fd, foot) }
+    if s.timing >= 0 && s.modern { s.fact("DURATION", script_seconds(time_now() - start)); s.fact("EXIT_CODE", zip_count(result.to_u64())) }
+    if s.broken != 0 { c.complain("cannot write script file", s.broken); return true }
+    if !quiet { c.put(b"Script done.\n") }
+    c.status = if why.len() > 0 { 1 } else if back { result.to_u8() } else { 0 }
+    true
+}

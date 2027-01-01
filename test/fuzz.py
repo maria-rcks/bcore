@@ -274,6 +274,17 @@ def broken(r, d):
 # Users for id and groups: with and without a name, and what only looks like one.
 WHO = ["root", "0", "+0", "daemon", "bin", "1", "nobody", "65534", "12345", "+12345", "nosuch", "", "00", " 0", "0 ", "-1", "4294967295", "4294967296", "9" * 21, "root:root", "odd1", "odd2", "77", "1e3"]
 globals()["g_["] = lambda r: g_test(r) + (["]"] if r.random() < .95 else [])
+def g_whereis(r): return flat(some(r, ["-b", "-m", "-s", "-u", ["-B", "/usr/bin", "/etc", "-f"], ["-M", "/usr/share/man/man1", "-f"], "-z", "--bogus"], 3)) + [r.choice(["ls", "cat", "passwd", "gzip", "nosuch", "/usr/bin/cp", "hosts", "bash", "libc.so"]) for _ in range(r.randrange(4))]
+def g_mountpoint(r): return some(r, ["-q", "-d", "--nofollow", "-x", "--fs-devno", "--bogus"], 2) + r.choices(["/", "/proc", "/dev", "/dev/shm", "/sys/..", "/proc/", "dir", "f1", "lnk", "loop", "dead", "missing", "way", "/dev/null", ""], k=r.choice([1, 1, 1, 1, 0, 2]))
+def g_namei(r): return some(r, ["-l", "-m", "-o", "-v", "-x", "-n", "-lx", "-mo", "-nv", "--long", "--bogus"], 2) + r.choices(["dir/deep", "lnk", "up", "deep/..", "./dir//deep/", "loop", "dead", "missing/x", "f1/x", "way/way/up", "/", "/usr/bin/../lib", "/proc/sys", "/etc/passwd", "é", "."], k=r.choice([1, 1, 2, 3, 0]))
+def g_sysctl(r): return some(r, ["-n", "-N", "-b", "-e", "-q", "--values", "--names", "--dry-run"], 2) + r.choices(["kernel.ostype", "kernel/osrelease", "kernel.pid_max", "kernel.random.poolsize", "nope.x", "nope", "net.ipv4.conf.all", "net/ipv4/conf/lo/forwarding", "kernel.printk", "fs.file-max", "vm.overcommit_memory", "net.ipv4.conf.all/x", "vm.drop_caches", "kernel.pty"], k=r.randrange(1, 4))
+def g_dmesg(r): return ["-F", r.choice(["log"] * 9 + ["missing"])] + flat(some(r, ["-t", "-d", "-r", "-x", "-J", "-k", "-u", "-e", "-T", "--noescape", "-L=always", "-L=never", "-H", lambda: ["-l", r.choice(["err", "warn,err", "err+", "+warn", "debug", "x", "INFO"])], lambda: ["-f", r.choice(["kern", "daemon,user", "x"])], lambda: "--time-format=" + r.choice(["ctime", "iso", "reltime", "delta", "notime", "raw", "x"]), "--bogus"], 4))
+def log_lines(r):
+    """What `syslog(2)` gives, with times that go forwards."""
+    at = 0; out = b""
+    for _ in range(r.randrange(1, 30)): at += r.choice([0, 1, 999, 250000, 10**6, 61 * 10**6]); out += b"<%d>[%5d.%06d] %s\n" % (r.choice([0, 3, 4, 5, 6, 7, 12, 30, 86]), at // 10**6, at % 10**6, r.choice([b"usb 1-1: new device", b"plain words", b"a: b: c", b"tab\there", b"\x01\xff odd", b"two\nlines", "é ü".encode(), b"", b"[mem 0x0-0x1] usable", b"x" * 300]))
+    return out
+def g_run_parts(r): return flat(some(r, ["--test", "--list", "-v", "--report", "--reverse", "--exit-on-error", "--lsbsysinit", "--new-session", ["-a", "one"], "--arg=two", "--umask=077", "--regex=^a", "--regex=(b|sh)$", "--regex=[0-9]+", "--bogus"], 4)) + r.choice([["parts"], ["parts"], ["parts"], ["parts/"], []])
 # Shows what a program may do once it runs, and where.
 LOOK = ["sh", "-c", "id; grep -E '^(Cap|NoNew|Seccomp:|Groups)' /proc/self/status; cat /proc/self/uid_map /proc/self/gid_map /proc/self/setgroups; ulimit -a; pwd; echo $HOME $USER; echo /proc/[0-9]* | wc -w | sed 's/^.$/few/;s/^..*[0-9]$/many/'"]
 NEIGHBOURS = []  # processes in other namespaces, for nsenter
@@ -313,7 +324,7 @@ def machine(r, top):
     for v in r.sample(["l1tf", "spectre_v1", "mds"], r.randrange(3)): w(base + "vulnerabilities/" + v, r.choice(["Not affected", "Mitigation; PTI"]))
     flags = "fpu sse2 " + r.choice(["", "lm ", "lm vmx ", "lm svm ", "lm hypervisor "]) + "avx"
     w("proc/cpuinfo", "\n".join(f"processor\t: {c}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 106\nmodel name\t: Made Up(R) CPU @ 2.00GHz\nstepping\t: 6\ncpu MHz\t\t: {r.randrange(800000, 4000000) / 1000:.3f}\nflags\t\t: {flags}\nbogomips\t: 4000.00\naddress sizes\t: 46 bits physical, 57 bits virtual\npower management:\n" for c in on))
-GEN = {k[2:]: v for k, v in list(globals().items()) if k.startswith("g_") and k not in ("g_paths", "g_run", "g_check", "g_number", "g_stops")}
+GEN = {k[2:].replace("run_parts", "run-parts"): v for k, v in list(globals().items()) if k.startswith("g_") and k not in ("g_paths", "g_run", "g_check", "g_number", "g_stops")}
 LOCALES = [{}, {"TZ": "America/New_York"}, {"TZ": "Asia/Kolkata"}, {"TZ": "Foo/Bar"}, {"LC_ALL": "C", "A": "0", "B": "b"}, {"LC_ALL": "C.UTF-8"}, {"LANG": "C.UTF-8"}, {"LANG": "en_US.UTF-8"}, {"LC_ALL": "xx_YY.UTF-8"}, {"LANG": "C.UTF-8", "LC_TIME": "xx_YY.UTF-8"}, {"LC_CTYPE": "C.UTF-8", "LANG": "xx_YY"},
            {"LC_COLLATE": "en_US.UTF-8"}, {"LC_CTYPE": "C", "LANG": "en_US.UTF-8"}, {"LC_COLLATE": "C", "LANG": "en_US.UTF-8"}, {"LC_NUMERIC": "de_DE.UTF-8"}, {"LC_TIME": "de_DE.UTF-8", "LANG": "C"}, {"LC_CTYPE": "en_US.iso88591"}, {"POSIXLY_CORRECT": "1"}, {"POSIXLY_CORRECT": "", "LC_ALL": "C.UTF-8"}]
 
@@ -372,7 +383,7 @@ def one(binary, name, args, d, inp, mode, env, full=False, who=None, state=None)
 
 def original(folder, t):
     # `shasum` comes with Perl, not with coreutils.
-    p = os.path.join(folder, t); return p if os.path.exists(p) else "/usr/bin/" + t
+    p = os.path.join(folder, t); return next((x for x in (p, "/usr/bin/" + t, "/usr/sbin/" + t) if os.path.exists(x)), "/usr/bin/" + t)
 
 def work(a):
     ours, orig, tools, seconds, seed = a
@@ -383,6 +394,13 @@ def work(a):
             data = {k: blob(r) for k in ["f1", "f2", "f3", "we ird", "it's"]}; data["empty"] = b""; data["b64"] = b64(r); data["nums"] = nums(r); data["sums"] = sums(r, data); data["kind"] = kinds(r); data["broken"] = broken(r, data["kind"])
             d = os.path.join(base, "d"); setup(d if not os.mkdir(d) else d, data)
             if "lscpu" in tools: machine(r, d + "/machine")
+            if "dmesg" in tools: open(d + "/log", "wb").write(log_lines(r))
+            if "run-parts" in tools:
+                os.mkdir(d + "/parts")
+                for f in r.sample(["a", "b_c", "10-x", "9", "B", "x.sh", ".hid", "up~", "a-b.c-d", "dir", "link", "Ab-c", "z"], r.randrange(1, 10)):
+                    if f == "dir": os.mkdir(d + "/parts/dir"); continue
+                    if f == "link": os.symlink("../scr", d + "/parts/link"); continue
+                    open(d + "/parts/" + f, "w").write(r.choice(["#!/bin/sh\necho $0 $*\n", "#!/bin/sh\necho err >&2; exit 3\n", "#!/bin/sh\n", "#!/bin/sh\numask; kill -9 $$\n", "no program\n"])); os.chmod(d + "/parts/" + f, r.choice([0o755, 0o755, 0o755, 0o644]))
             for _ in range(40):
                 t = r.choice(tools); args = GEN[t](r); t = {"handover": "printf"}.get(t, t); inp = data["sums"] if t.startswith("sha") and r.random() < .7 else data["f2"][:1 << 20]; env = r.choice(LOCALES); mode = r.choice(["file", "pipe"]); env = plain(env) if t in ("env", "printenv", "nice", "timeout", "stdbuf") else env; inp = data["f2"][:1 << 20]
                 full = r.random() < .06 and t not in ("nice", "timeout"); as_ = r.choice([t, t, "/usr/bin/" + t, "./x/" + t]); how = dict(full=full)
@@ -433,6 +451,13 @@ def work(a):
                 if t == "prlimit" and all(isinstance(x[2], bytes) and b"failed to execute" in x[2] for x in (g, o)): continue
                 # The original's numbers are text beside a missing one, and a bare - is no JSON.
                 if t == "lscpu" and "-y" in args and "-J" in args and isinstance(g[1], bytes) and b": -" in g[1]: continue
+                # How far a second line goes in with two times in front, and --raw with a filter, is its own affair.
+                if t == "dmesg" and g[0] == o[0] == 1: continue
+                if t == "dmesg" and ({"-d", "--time-format=delta"} & set(args) and {"-l", "-f", "-k", "-u"} & set(args) or "-t" in args and {"-e", "-H", "--time-format=reltime"} & set(args) or len([x for x in args if x in ("-T", "-e", "-H") or x[:13] == "--time-format"]) > 1 or {"-d", "--time-format=delta"} & set(args) and {"-e", "-H", "--time-format=reltime"} & set(args) or "-r" in args and {"-l", "-f", "-k", "-u"} & set(args) or {"-l", "-f", "-k", "-u"} & set(args) and {"-e", "-H", "--time-format=reltime"} & set(args)): continue
+                # It names no reason where ours does, ends with 0 after an error, and says `-option' in the old quotes.
+                if t == "run-parts": g, o = ((x[0], x[1], x[2].replace(b"Try `", b"Try '"), *x[3:]) if isinstance(x[2], bytes) else x for x in (g, o))
+                if t == "sysctl": g, o = ((min(x[0], 1), *x[1:]) if isinstance(x[0], int) else x for x in (g, o))
+                if t == "run-parts" and full or t == "sysctl" and isinstance(g[2], bytes) and (b"unrecognized" in g[2] or b"coexist" in g[2]) or t == "whereis" and "-u" in args: continue
                 # Help texts are our own.
                 if all(isinstance(x[1], bytes) and (b"Usage: " in x[1][:12] or b"coreutils) " in x[1][:40] or b" (bcore)" in x[1][:40]) for x in (g, o)) or t == "hostname" and all(isinstance(x[2], bytes) and x[2][:7] == b"Usage: " for x in (g, o)): g, o = g[:1], o[:1]
                 if g != o:

@@ -158,6 +158,8 @@ pub shareable extern service Sys {
     @target(os: "linux") fn sys_zip_key(@ptr mut key: [u32], word: [u8]) = "zip_key";
     @target(os: "linux") fn sys_zip_hide(@ptr mut key: [u32], @ptr mut text: [u8], size: u64, back: i32) = "zip_hide";
     @target(os: "linux") fn sys_zip_crc(crc: u32, text: [u8]) -> u32 = "zip_crc";
+    @target(os: "linux") fn sys_pty_number(fd: i32, op: u64, ...@ptr mut n: [u32]) -> i32 fails { std.os.Errno } = "ioctl";
+    @target(os: "linux") fn sys_syslog(nr: i64, ...what: i64, @ptr mut buf: [u8], size: u64) -> i64 fails { std.os.Errno } = "syscall";
     @target(os: "linux") fn sys_cpu_leaf(leaf: u32, @ptr mut out: [u32]) = "cpu_leaf";
     @target(os: "linux") fn sys_sum_wide() -> i32 = "sum_wide";
     @target(os: "linux") fn sys_sha512_start(@ptr mut m: [u64], short: i32) = "sha512_start";

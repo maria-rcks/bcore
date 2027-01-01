@@ -512,7 +512,7 @@ priv fn lscpu_caches(mut c: Ctx, l: Lscpu, list: Option<std.bytes.Bytes>, every:
 priv fn json_text(mut b: std.bytes.Bytes, text: [u8]) {
     b.push_byte('"')
     for x in text {
-        if x == '"' || x == '\\' { b.push_byte('\\'); b.push_byte(x) } else if x < 32 { b.push_str("\\u00"); b.push_byte(HEX_LOW.byte((x >> 4).to_u64())); b.push_byte(HEX_LOW.byte((x & 15).to_u64())) } else { b.push_byte(x) }
+        if x == '"' || x == '\\' { b.push_byte('\\'); b.push_byte(x) } else if x == '\n' { b.push_str("\\n") } else if x == '\t' { b.push_str("\\t") } else if x == '\r' { b.push_str("\\r") } else if x == 8 { b.push_str("\\b") } else if x == 12 { b.push_str("\\f") } else if x < 32 { b.push_str("\\u00"); b.push_byte(HEX_LOW.byte((x >> 4).to_u64())); b.push_byte(HEX_LOW.byte((x & 15).to_u64())) } else { b.push_byte(x) }
     }
     b.push_byte('"')
 }
