@@ -279,8 +279,10 @@ long gzip_unpack(int in, const u8 *had, u64 n, int out, u64 *told) {
 enum { HASH = 32768, SYMBOLS = 16384, NEAR = 258 };
 struct pk {
     int out; long fail; u64 written; u32 *key;
-    u64 bits; int have; u32 n; u8 buf[ROOM];
-    u32 head[HASH], prev[WINDOW]; u8 win[2 * WINDOW + NEAR + 8 + WINDOW];
+    u64 bits; int have; u32 n; u8 buf[ROOM + 16];
+    /* The last place of each four bytes by their hash, and how far before a place the one before it lies, 0 for none. Of three bytes
+     * only the last place, for a copy so short has to be near. */
+    u32 head[HASH], three[HASH]; u16 back[WINDOW]; u8 win[2 * WINDOW + NEAR + 8 + WINDOW];
     u32 lits[SYMBOLS]; u32 count; u32 lf[286], df[30];
 };
 
@@ -289,9 +291,11 @@ static void pk_flush(struct pk *p) {
     if (!p->fail) p->fail = put_all(p->out, p->buf, p->n);
     p->written += p->n; p->n = 0;
 }
-static void pk_bits(struct pk *p, u32 v, int n) {
-    p->bits |= (u64)v << p->have; p->have += n;
-    while (p->have >= 8) { p->buf[p->n++] = p->bits; p->bits >>= 8; p->have -= 8; if (p->n == ROOM) pk_flush(p); }
+/* Fewer than 8 bits are left from the call before, so up to 56 have room. */
+static inline void pk_bits(struct pk *p, u64 v, int n) {
+    p->bits |= v << p->have; p->have += n;
+    memcpy(p->buf + p->n, &p->bits, 8); p->n += p->have >> 3; p->bits >>= p->have & ~7; p->have &= 7;
+    if (p->n >= ROOM) pk_flush(p);
 }
 
 /* Lengths of codes for how often each symbol comes, none longer than `most`. */
@@ -327,8 +331,13 @@ static void pk_codes(const u8 *len, int n, u16 *code) {
     count[0] = 0; for (int l = 1; l < 16; l++) next[l + 1] = (next[l] + count[l]) << 1;
     for (int i = 0; i < n; i++) { u16 c = len[i] ? next[len[i]]++ : 0, r = 0; for (int b = 0; b < len[i]; b++) r |= (c >> b & 1) << (len[i] - 1 - b); code[i] = r; }
 }
-static int len_of(u32 n) { int s = 28; while (len_base[s] > n) s--; return s; }
-static int dist_of(u32 d) { int a = 0, b = 29; while (a < b) { int m = (a + b + 1) / 2; if (dist_base[m] <= d) a = m; else b = m - 1; } return a; }
+/* The code of each length, and of each distance: up to 256 by itself, above that by its 128s. */
+static u8 len_code[NEAR + 1], dist_code[512];
+static int dist_of(u32 d) { return d <= 256 ? dist_code[d - 1] : dist_code[256 + ((d - 1) >> 7)]; }
+static void pk_tables(void) {
+    for (int c = 0; c < 29; c++) for (u32 n = len_base[c]; n <= NEAR && n < len_base[c] + (1u << len_more[c]); n++) len_code[n] = c;
+    for (int c = 0; c < 30; c++) for (u32 d = dist_base[c]; d < dist_base[c] + (1u << dist_more[c]); d++) if (d <= 256) dist_code[d - 1] = c; else dist_code[256 + ((d - 1) >> 7)] = c;
+}
 
 static void pk_block(struct pk *p, const u8 *from, u64 size, int last) {
     u8 ll[288], dl[32], cl[19], run[320], fl[288], fd[30]; u16 lc[288], dc[32], cc[19], seq[320]; u8 more[320]; u32 cf[19] = {0};
@@ -355,7 +364,7 @@ static void pk_block(struct pk *p, const u8 *from, u64 size, int last) {
     for (int i = 0; i < 30; i++) { own += (u64)p->df[i] * dl[i]; fixed += p->df[i] * 5ull; extra += (u64)p->df[i] * dist_more[i]; }
     own += extra; fixed += extra;
     u64 plain = size * 8 + (size / 65535 + 1) * 40;
-    if (plain <= own && plain <= fixed) {
+    if (from && plain <= own && plain <= fixed) {
         do {
             u32 n = size > 65535 ? 65535 : size; size -= n;
             pk_bits(p, last && !size, 1); pk_bits(p, 0, 2); if (p->have) pk_bits(p, 0, 8 - p->have);
@@ -374,34 +383,61 @@ static void pk_block(struct pk *p, const u8 *from, u64 size, int last) {
         for (u32 i = 0; i < p->count; i++) {
             u32 v = p->lits[i], d = v >> 9, n = v & 511;
             if (!d) { pk_bits(p, lc[n], ll[n]); continue; }
-            int s = len_of(n), t = dist_of(d);
-            pk_bits(p, lc[257 + s], ll[257 + s]); pk_bits(p, n - len_base[s], len_more[s]); pk_bits(p, dc[t], dl[t]); pk_bits(p, d - dist_base[t], dist_more[t]);
+            int s = len_code[n], t = dist_of(d), a = ll[257 + s], b = a + len_more[s], c = b + dl[t];
+            pk_bits(p, lc[257 + s] | (u64)(n - len_base[s]) << a | (u64)dc[t] << b | (u64)(d - dist_base[t]) << c, c + dist_more[t]);
         }
         pk_bits(p, lc[256], ll[256]);
     }
     p->count = 0; memset(p->lf, 0, sizeof p->lf); memset(p->df, 0, sizeof p->df);
 }
 
+static inline u32 four(const u8 *d) { u32 v; memcpy(&v, d, 4); return v; }
+/* Takes the place `here` with this text into the tables. Answers the ones before. */
+struct before { u32 four, three; };
+static inline struct before pk_enter(struct pk *p, u32 here, u32 v) {
+    u32 h = v * 0x9e3779b1u >> 17, k = (v & 0xffffff) * 0x9e3779b1u >> 17; struct before c = {p->head[h], p->three[k]};
+    u32 far = here - c.four; p->back[here & (WINDOW - 1)] = far < WINDOW ? far : 0; p->head[h] = here; p->three[k] = here;
+    return c;
+}
+/* How many bytes are the same, up to `most`. */
+static inline u32 pk_same(const u8 *a, const u8 *b, u32 most) {
+    u32 n = 0;
+    while (n + 8 <= most) { u64 x, y; memcpy(&x, a + n, 8); memcpy(&y, b + n, 8); if (x != y) return n + (__builtin_ctzll(x ^ y) >> 3); n += 8; }
+    while (n < most && a[n] == b[n]) n++;
+    return n;
+}
+static inline void pk_lit(struct pk *p, u8 c) { p->lits[p->count++] = c; p->lf[c]++; }
+static inline void pk_copy(struct pk *p, u32 n, u32 far) { p->lits[p->count++] = far << 9 | n; p->lf[257 + len_code[n]]++; p->df[dist_of(far)]++; }
+
+/* How many places are looked at, from which length on it is long enough, up to which one the next place is tried as well, and from which
+ * one on with a quarter of the tries. */
+static const struct { u16 tries, good, lazy, less; } pace[10] = {{0, 0, 0, 0}, {4, 32, 0, 0}, {6, 32, 0, 0}, {10, 64, 0, 0}, {10, 64, 8, 8}, {24, 64, 24, 16}, {96, 128, 32, 16}, {192, 128, 48, 24}, {1024, 258, 128, 258}, {4096, 258, 258, 258}};
+
 /* Packs what `in` gives up to its end at a level from 0 to 9. told: the checksum, how much was read and how much written, and
  * whether it looks like text. 0 or an error of the system; told[4] says whether it came from `in`. */
 long zip_pack(int in, int out, int level, u32 *key, u64 *told) {
-    static const u16 chain[10] = {0, 4, 6, 12, 16, 32, 128, 256, 1024, 4096}, good[10] = {0, 8, 16, 32, 16, 32, 128, 128, 258, 258};
     static struct pk *p; static u32 last;
-    if (!p) { p = malloc(sizeof *p); if (!p) return -ENOMEM; memset(p->head, 0, sizeof p->head); }
+    if (!p) { p = malloc(sizeof *p); if (!p) return -ENOMEM; memset(p->head, 0, sizeof p->head); memset(p->three, 0, sizeof p->three); pk_tables(); }
     if (key && !key[3]) key = 0;
     p->fail = 0; p->written = 0; p->bits = 0; p->have = 0; p->n = 0; p->count = 0; memset(p->lf, 0, sizeof p->lf); memset(p->df, 0, sizeof p->df);
     p->out = out; p->key = key;
-    u64 total = 0; u32 crc = 0, at = 0, end = 0, start = 0; int over = 0, odd = 0; u8 *w = p->win; told[4] = 0;
+    u64 total = 0, size = 0; u32 crc = 0, at = 0, end = 0, start = 0; int over = 0, odd = 0, gone = 0; u8 *w = p->win; told[4] = 0;
+    const int worth = level < 8 ? 7 : 8, most = pace[level].tries, good = pace[level].good, lazy = pace[level].lazy, less = pace[level].less;
     /* Places count from 1, so that 0 means none. base is the place of w[0]. */
-    if (last > 0xe0000000u) { memset(p->head, 0, sizeof p->head); last = 0; }
+    if (last > 0xe0000000u) { memset(p->head, 0, sizeof p->head); memset(p->three, 0, sizeof p->three); last = 0; }
     /* What the file before left in the tables lies before this, so nobody looks at it. */
-    u32 base = last + 1; u32 had = 0, hadd = 0; int waits = 0;
+    u32 base = last + 1; u32 had = 0, hadd = 0, dry = 0; int waits = 0;
     for (;;) {
         while (!over && end - at < WINDOW) {
             if (end > 2 * WINDOW + NEAR) {
-                /* The block isn't over, but its text is needed only if it is to be stored. So it ends first. */
-                if (start < at - WINDOW && level) { u32 to = at - waits; if (waits) { p->lits[p->count++] = w[to]; p->lf[w[to]]++; waits = 0; to = at; } pk_block(p, w + start, to - start, 0); start = to; had = 0; }
-                u32 cut = (at > WINDOW ? at - WINDOW : 0); if (cut > start) cut = start; 
+                /* The text of a block is needed only if it is to be stored. One that gets much smaller won't be. */
+                if (start < at - WINDOW && level) {
+                    u32 to = at - waits;
+                    if (p->count > (to - start) / 4) { pk_block(p, gone ? 0 : w + start, size + (to - start), 0); gone = 0; size = 0; }
+                    else { gone = 1; size += to - start; }
+                    start = to;
+                }
+                u32 cut = at > WINDOW ? at - WINDOW : 0; if (cut > start) cut = start;
                 if (!cut) break;
                 memmove(w, w + cut, end - cut); at -= cut; end -= cut; start -= cut; base += cut;
             }
@@ -421,43 +457,53 @@ long zip_pack(int in, int out, int level, u32 *key, u64 *told) {
         u32 stop = over ? end : end - NEAR - 4;
         while (at < stop) {
             u32 best = 0, far = 0, left = end - at; if (left > NEAR) left = NEAR;
+            const u8 *a = w + at;
             if (left >= 4) {
-                u32 h, v; memcpy(&v, w + at, 4); h = (v & 0xffffff) * 0x9e3779b1u >> 17;
-                u32 c = p->head[h], here = base + at; p->prev[here & (WINDOW - 1)] = c; p->head[h] = here;
-                int tries = chain[level]; if (waits && had >= 32) tries = tries / 4 + 1;
-                u32 least = waits ? had : 2; best = least;
-                while (c && here - c <= WINDOW - 1 && c >= base && tries-- && best < left) {
-                    const u8 *a = w + at, *b = w + (c - base);
-                    if (b[best] == a[best] && b[0] == a[0] && b[1] == a[1]) {
-                        u32 n = 0; while (n + 8 <= left) { u64 x, y; memcpy(&x, a + n, 8); memcpy(&y, b + n, 8); if (x != y) { n += __builtin_ctzll(x ^ y) >> 3; goto met; } n += 8; }
-                        while (n < left && a[n] == b[n]) n++;
-                    met:
-                        if (n > best) { best = n; far = here - c; if (n >= good[level]) break; }
+                u32 v = four(a), here = base + at; struct before c = pk_enter(p, here, v);
+                if (had <= (u32)lazy) {
+                    int tries = had >= (u32)less ? most / 4 + 1 : most;
+                    u32 gap = here - c.three; best = had > 3 ? had : 3;
+                    if (had < 3 && c.three >= base && gap <= 4096 && !((four(a - gap) ^ v) & 0xffffff)) { best = pk_same(a, a - gap, left); far = gap; }
+                    gap = here - c.four;
+                    if (c.four >= base && gap < WINDOW && best < (u32)good && best < left) for (u32 tail = four(a + best - 3);;) {
+                        const u8 *b = a - gap;
+                        if (four(b + best - 3) == tail && four(b) == v) {
+                            u32 n = pk_same(a, b, left);
+                            /* One byte more isn't worth a much larger distance. */
+                            if (n > best && !(n == best + 1 && gap >> worth > (far ? far : had >= 3 ? hadd : gap))) { best = n; far = gap; if (n >= (u32)good || n >= left) break; tail = four(a + best - 3); }
+                        }
+                        u32 more = p->back[(here - gap) & (WINDOW - 1)]; gap += more;
+                        if (!more || gap >= WINDOW || here - gap < base || !--tries) break;
                     }
-                    u32 next = p->prev[c & (WINDOW - 1)]; if (next >= c) break; c = next;
+                    if (!far) best = 0;
                 }
-                if (!far || (best == 3 && far > 4096)) { best = 0; far = 0; }
             }
-            u32 done = 1;
-            if (waits && had >= 3 && had >= best) {
+            u32 done = 1, skip = 0;
+            if (had >= 3 && had >= best) {
                 /* The one before was better. */
-                p->lits[p->count++] = hadd << 9 | had; p->lf[257 + len_of(had)]++; p->df[dist_of(hadd)]++; done = had - 1; waits = 0; had = 0;
+                pk_copy(p, had, hadd); done = had - 1; waits = 0; had = 0; dry = 0;
             } else {
-                if (waits) { p->lits[p->count++] = w[at - 1]; p->lf[w[at - 1]]++; waits = 0; had = 0; }
-                if (level < 4 && best >= 3) { p->lits[p->count++] = far << 9 | best; p->lf[257 + len_of(best)]++; p->df[dist_of(far)]++; done = best; }
+                if (waits) { pk_lit(p, w[at - 1]); waits = 0; had = 0; }
+                if (!lazy && best >= 3) { pk_copy(p, best, far); done = best; dry = 0; }
+                else if (!best && ++dry > 2048) {
+                    /* What is packed already won't get smaller, so not every place is looked at. */
+                    skip = dry / 2048 < 8 ? dry / 2048 : 7; if (skip > stop - at - 1) skip = stop - at - 1;
+                    done = skip + 1; for (u32 i = 0; i < done; i++) pk_lit(p, a[i]);
+                } else if (!lazy) pk_lit(p, *a);
                 else { waits = 1; had = best; hadd = far; }
             }
-            for (u32 i = 1; i < done; i++) if (at + i + 4 <= end) { u32 v, h; memcpy(&v, w + at + i, 4); h = (v & 0xffffff) * 0x9e3779b1u >> 17; p->prev[(base + at + i) & (WINDOW - 1)] = p->head[h]; p->head[h] = base + at + i; }
-            at += done;
-            if (p->count >= SYMBOLS - 2) { u32 to = at - waits; pk_block(p, w + start, to - start, 0); start = to; }
+            u32 to = at + done, enter = end < to + 3 ? (end > 3 ? end - 3 : 0) : to;
+            if (!skip) for (u32 i = at + 1; i < enter; i++) pk_enter(p, base + i, four(w + i));
+            at = to;
+            if (p->count >= SYMBOLS - 10) { to = at - waits; pk_block(p, gone ? 0 : w + start, size + (to - start), 0); start = to; gone = 0; size = 0; }
         }
         /* Long before the places come to their end, all begins anew. */
-        if (base > 0xf0000000u) { memset(p->head, 0, sizeof p->head); memset(p->prev, 0, sizeof p->prev); base = 1; }
+        if (base > 0xf0000000u) { memset(p->head, 0, sizeof p->head); memset(p->three, 0, sizeof p->three); base = 1; }
         if (p->fail) break;
     }
     if (level && !p->fail) {
-        if (waits) { p->lits[p->count++] = w[at - 1]; p->lf[w[at - 1]]++; }
-        pk_block(p, w + start, at - start, 1);
+        if (waits) pk_lit(p, w[at - 1]);
+        pk_block(p, gone ? 0 : w + start, size + (at - start), 1);
         if (p->have) pk_bits(p, 0, 8 - p->have);
         pk_flush(p);
     }
