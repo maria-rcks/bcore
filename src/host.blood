@@ -22,13 +22,13 @@ pub fn hostname(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             'b' => { boot = true }
             'F' => { file = h.value.clone() }
             'V' => { c.put(b"hostname (bcore)\n"); return true }
-            'h' | '?' => { c.put(HOST_HELP); c.status = 255; return true }
+            'h' | '?' => { c.put(HOST_HELP); c.status = 255; return host_done(mut c) }
             _ => what = h.id
         }
     }
     if p.broken {
         let _ = refuse(mut c, 1, shorts, longs, HOST_HELP, 255)
-        return true
+        return host_done(mut c)
     }
     let nis = what == 'y'
     if p.rest.len() > 0 && file.is_some() { let _ = try write_all(2, HOST_HELP); c.status = 255; return true }

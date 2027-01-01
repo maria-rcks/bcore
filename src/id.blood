@@ -70,6 +70,8 @@ pub fn id_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             list.push(egid.to_u64())
             for i in 0..got.to_u64() {
                 let g = gids[i].to_u64()
+                // The kernel has them in order. One that is there twice is told once.
+                if i > 0 && gids[i] == gids[i - 1] { continue }
                 if g != egid.to_u64() && (mode.only == 0 || g != gid.to_u64()) { list.push(g) }
             }
         }
@@ -218,7 +220,7 @@ pub fn groups(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         if egid != list[0] { list.push(egid) }
         let gids: Vec<u32> = Vec.filled(65536, 0)
         let got = Sys.sys_groups(115, 65536, mut gids.items.slice_mut(0, 65536))
-        for i in 0..(if got > 0 { got.to_u64() } else { 0 }) { let g = gids[i].to_u64(); if g != list[0] && g != egid { list.push(g) } }
+        for i in 0..(if got > 0 { got.to_u64() } else { 0 }) { let g = gids[i].to_u64(); if g != list[0] && g != egid && !(i > 0 && gids[i] == gids[i - 1]) { list.push(g) } }
         id_print(mut c, mode, users, groups, 0, 0, 0, 0, list)
         return true
     }

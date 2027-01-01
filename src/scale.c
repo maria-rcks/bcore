@@ -113,7 +113,9 @@ long scale_number(struct scale *s, const char *text, char *out, word room) {
     }
     long n = snprintf(out, room, "%.*Lf", (int)show, v);
     if (power > 0) {
-        out[n++] = power == 1 && s->to != 3 && s->to != 4 ? 'k' : "KMGTPEZYRQ"[power - 1];
+        // Rounding can lead past the last letter.
+        if (power > 10) n += snprintf(out + n, room - n, "(error)");
+        else out[n++] = power == 1 && s->to != 3 && s->to != 4 ? 'k' : "KMGTPEZYRQ"[power - 1];
         if (s->to == 4) out[n++] = 'i';
     }
     return n;

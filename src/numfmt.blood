@@ -12,6 +12,8 @@ priv struct Numfmt {
     delim: Option<u8> = .None, fields: Vec<CutRange> = [], eol: u8 = '\n', header: u64 = 0
     /// 0 to stop at a wrong number, 1 to go on and end with status 2, 2 to only warn, 3 to say nothing.
     wrong: u64 = 0, bad: bool = false, missed: bool = false, form: Option<std.bytes.Bytes> = .None, group: bool = false
+    /// How much was read behind the line at hand.
+    unread: u64 = 0
 }
 
 pub fn numfmt(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
@@ -80,8 +82,14 @@ pub fn numfmt(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             while r.line(mut c, n.eol)? is .Some(l) {
                 seen += 1
                 let d = r.buf.view_range(l.from, l.to)
-                if seen <= n.header { c.put(d) } else { numfmt_line(mut c, mut n, d) }
-                if l.closed { c.out.push_byte(n.eol) }
+                n.unread = r.buf.len() - r.next
+                // A NUL ends a line for the original, and what is behind it is lost.
+                let cut = if n.eol != 0 { std.bytes.find_byte(r.buf, l.from, l.to, 0) } else { l.to }
+                d = r.buf.view_range(l.from, cut)
+                // In a header even its end.
+                if seen <= n.header { c.put(d); if cut < l.to { continue } } else { numfmt_line(mut c, mut n, d) }
+                // The original loses the NUL behind a header.
+                if l.closed && (n.eol != 0 || seen > n.header) { c.out.push_byte(n.eol) }
                 c.room()
             }
             0
@@ -211,7 +219,7 @@ priv fn numfmt_field(mut c: Ctx, mut n: Numfmt, all: [u8], later: bool) needs { 
     if n.suffix.len() > 0 && all.len() > n.suffix.len() && text.len() >= n.suffix.len() && std.bytes.eq(text.view_range(text.len() - n.suffix.len(), text.len()), n.suffix) { text.truncate(text.len() - n.suffix.len()); whole -= n.suffix.len() }
     let out = std.bytes.Bytes.zeroed(512)
     let size = Sys.sys_scale_number(mut n.how, cpath(text), mut out.slice_mut(0, 512), 512)
-    if n.debug && n.how[8] != 0 && size != -1 && size != -3 { let m = named_text("large input value ", text); m.push_str(": possible precision loss"); c.warn(m) }
+    if n.debug && n.how[8] != 0 && size != -1 && size != -3 && size != -4 { let m = named_text("large input value ", text); m.push_str(": possible precision loss"); c.warn(m) }
     if size < 0 {
         if n.wrong < 3 {
             let m = std.bytes.Bytes.new()
@@ -222,7 +230,14 @@ priv fn numfmt_field(mut c: Ctx, mut n: Numfmt, all: [u8], later: bool) needs { 
             else if size == -5 { m = named_text("missing 'i' suffix in input: ", text); m.push_str(" (e.g Ki/Mi/Gi)") }
             else if size == -6 { m = named_text("invalid suffix in input ", text); m.push_str(": "); m.push_bytes(said(text.view_range(n.how[7].to_u64(), text.len()))) }
             else { m.push_bytes(out.view_range(0, std.bytes.find_byte(out, 0, 512, 0))); if size == -7 { m.push_str(" (consider using --to)") } }
-            if n.wrong == 0 { c.complain(m, 0); c.finish(); Sys.sys_exit(2) }
+            if n.wrong == 0 {
+                // The lines behind this one are left for the next program.
+                if n.unread > 0 { let _ = seek(0, 0 - n.unread.to_i64(), std.os.SEEK_CUR) }
+                c.complain(m, 0)
+                c.status = 2
+                c.finish()
+                Sys.sys_exit(c.status.to_i32())
+            }
             c.warn(m)
         }
         n.missed = true
@@ -236,6 +251,7 @@ priv fn numfmt_field(mut c: Ctx, mut n: Numfmt, all: [u8], later: bool) needs { 
     let minus = number.len() > 0 && number[0] == '-'
     // The letter of the scale comes on top.
     let digits = number.len()
+    if std.bytes.ends_with(number, b"(error)") { digits -= 7 }
     while digits > 0 && number[digits - 1] > '9' { digits -= 1 }
     if n.zeros > digits {
         if minus { shown.push_byte('-') }

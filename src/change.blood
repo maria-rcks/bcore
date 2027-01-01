@@ -295,7 +295,7 @@ pub fn mktemp(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     let from = to
     while from > 0 && form.byte(from - 1) == 'X' { from -= 1 }
-    if to - from < 3 { return misread(mut c, "too few X's in template ", form, 0) }
+    if to - from < 3 { return misread(mut c, "too few X's in template ", if p.rest.len() == 1 { p.rest[0].clone() } else { form.clone() }, 0) }
     if inside {
         let home: Option<std.bytes.Bytes> = .None
         if env_get("TMPDIR\0") is .Some(d) && d.len() > 0 { home = .Some(d.clone()) }
@@ -333,7 +333,7 @@ pub fn mktemp(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         name.push_bytes(form.view_range(0, from))
         if !files_random(mut name, to - from) { failed = 5; break }
         name.push_bytes(form.view_range(to, form.len()))
-        if dry { failed = if files_look(HERE, name, NO_FOLLOW).code == 0 { EEXIST } else { 0 } }
+        if dry { let there = files_look(HERE, name, NO_FOLLOW).code; failed = if there == 0 { EEXIST } else if there == ENOENT { 0 } else { there } }
         else if folder { failed = files_mkdir(name, 0x1c0) } else {
             let fd = files_open(HERE, name, O_RDWR | O_CREAT | O_EXCL, 0x180)
             if fd >= 0 { let _ = Sys.sys_close(fd) }

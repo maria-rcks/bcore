@@ -52,7 +52,7 @@ priv fn nodes_mode(mut c: Ctx, text: Option<std.bytes.Bytes>) -> Option<u32> nee
 }
 
 /// The options of both. `None` after a complaint.
-priv fn nodes_options(mut c: Ctx, help: str, mut text: Option<std.bytes.Bytes>) -> Option<Vec<std.bytes.Bytes>> needs { Sys, std.os.Libc } {
+priv fn nodes_options(mut c: Ctx, help: str, mut text: Option<std.bytes.Bytes>, some: bool) -> Option<Vec<std.bytes.Bytes>> needs { Sys, std.os.Libc } {
     let longs = [Long { name: "context", takes: .Maybe, id: 1 }, Long { name: "mode", takes: .Value, id: 'm' }]
     let p = demand_part(c, 1, b"m:Z", longs)
     for h in p.hits {
@@ -60,13 +60,13 @@ priv fn nodes_options(mut c: Ctx, help: str, mut text: Option<std.bytes.Bytes>) 
         if h.id == 1 && h.value.is_some() { c.warn("warning: ignoring --context; it requires an SELinux/SMACK-enabled kernel") }
     }
     if p.broken { let _ = refuse(mut c, 1, b"m:Z", longs, help, 1); return .None }
-    if p.rest.len() == 0 { let _ = usage(mut c, "missing operand", 1); return .None }
+    if some && p.rest.len() == 0 { let _ = usage(mut c, "missing operand", 1); return .None }
     .Some(p.rest.clone())
 }
 
 pub fn mkfifo(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let text: Option<std.bytes.Bytes> = .None
-    let .Some(names) = nodes_options(mut c, MKFIFO_HELP, mut text) else { return true }
+    let .Some(names) = nodes_options(mut c, MKFIFO_HELP, mut text, true) else { return true }
     let .Some(mode) = nodes_mode(mut c, text) else { return true }
     for name in names {
         let code = nodes_make(name, 0x1000 | mode, 0)
@@ -81,8 +81,9 @@ priv fn nodes_make(name: [u8], mode: u32, dev: u64) -> i32 needs { Sys, std.os.L
 
 pub fn mknod(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let text: Option<std.bytes.Bytes> = .None
-    let .Some(w) = nodes_options(mut c, MKNOD_HELP, mut text) else { return true }
+    let .Some(w) = nodes_options(mut c, MKNOD_HELP, mut text, false) else { return true }
     let .Some(mode) = nodes_mode(mut c, text) else { return true }
+    if w.len() == 0 { return usage(mut c, "missing operand", 1) }
     let pipe = w.len() > 1 && w[1].len() > 0 && w[1].byte(0) == 'p'
     let want: u64 = if pipe { 2 } else { 4 }
     if w.len() < want {

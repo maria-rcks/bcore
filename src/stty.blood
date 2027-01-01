@@ -112,7 +112,8 @@ priv fn stty_show(mut c: Ctx, t: Stty, all: bool, size: [u16; 4], sized: bool, w
 priv fn stty_number(mut c: Ctx, w: [u8], most: u64) -> Option<u64> needs { Sys, std.os.Libc } {
     let unit: u64 = 1
     let part = w
-    if w.len() > 1 && (w[w.len() - 1] == 'b' || w[w.len() - 1] == 'B') && nodes_number(w[..w.len() - 1]) is .Some(_) { unit = if w[w.len() - 1] == 'b' { 512 } else { 1024 }; part = w[..w.len() - 1] }
+    // Behind 0x a b is a digit.
+    if nodes_number(w) is .None && w.len() > 1 && (w[w.len() - 1] == 'b' || w[w.len() - 1] == 'B') && nodes_number(w[..w.len() - 1]) is .Some(_) { unit = if w[w.len() - 1] == 'b' { 512 } else { 1024 }; part = w[..w.len() - 1] }
     if nodes_number(part) is .Some(n) && n * unit <= most { return .Some(n * unit) }
     let m = own(b"invalid integer argument: ")
     m.push_bytes(said(w))
@@ -261,7 +262,8 @@ pub fn stty(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     // The C library says so where the bits of a letter, or that it is read at all, were to change and no other flag did.
     let same = now.line == had.line
     for f in 0..4 { if now.flags[f] != had.flags[f] { same = false } }
-    if same && (now.flags[2] ^ t.flags[2]) & 0x1b0 != 0 { c.complain(name, 22); return true }
+    // That it has 5 bits it never misses.
+    if same && (now.flags[2] ^ t.flags[2]) & (if t.flags[2] & 48 == 0 { 0x180 } else { 0x1b0 }) != 0 { c.complain(name, 22); return true }
     if zero || !stty_like(now, t) { name.push_str(": unable to perform all requested operations"); c.complain(name, 0) }
     true
 }
@@ -315,7 +317,7 @@ priv fn stty_words(mut c: Ctx, words: Vec<std.bytes.Bytes>, fd: i32, mut t: Stty
             if screen && fd < 0 { continue }
             if name[0] == 'l' {
                 let .Some(n) = stty_number(mut c, v, 0xffff_ffff) else { return false }
-                if n > 255 { c.warn(ending(named("invalid line discipline ", v), ": Value too large for defined data type")) }
+                if n > 255 { c.warn(ending(named_text("invalid line discipline ", v), ": Value too large for defined data type")) }
                 t.line = (n & 255).to_u8()
                 continue
             }
@@ -341,7 +343,9 @@ priv fn stty_words(mut c: Ctx, words: Vec<std.bytes.Bytes>, fd: i32, mut t: Stty
         }
         if std.bytes.eq(name, b"speed") { if fd >= 0 { c.out.push_u64(stty_speed(t)); c.out.push_byte('\n') }; continue }
         for s in STTY_SPEEDS { if w.len() > 0 && lines_digits(w, 0) == w.len() && count_of(w) == .Some(s.0) { known = true; t.flags[2] = t.flags[2] & ~0x100f | s.1; into = .Some(s.0); from = .Some(s.0); zero = s.0 == 0 } }
-        if known || stty_saved(mut t, w) { continue }
+        if known { continue }
+        // What was saved has speeds of its own.
+        if stty_saved(mut t, w) { into = .None; from = .None; zero = false; continue }
         let _ = usage(mut c, named_text("invalid argument ", w), 1)
         return false
     }
