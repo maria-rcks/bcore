@@ -213,6 +213,7 @@ pub fn script(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let input = true
     let over = false
     let why: str = ""
+    let signal = false
     let d = std.bytes.Bytes.new()
     loop {
         let asks: [u64; 2] = [master.to_u64() | 1 << 32, (if input { 0 } else { 0xffff_ffff }) | 1 << 32]
@@ -236,14 +237,23 @@ pub fn script(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         }
         if tty { let now: [u16; 4] = [0; 4]; if Sys.sys_winsize(0, 0x5413, mut now) == 0 && (now[0] != size[0] || now[1] != size[1]) { size = now; let _ = Sys.sys_winsize(master, 0x5414, mut size); if s.timing >= 0 && s.modern { let b = own(b"S "); b.push_bytes(script_seconds(time_now() - s.last)); b.push_str(" SIGWINCH ROWS="); b.push_u64(size[0].to_u64()); b.push_str(" COLS="); b.push_u64(size[1].to_u64()); b.push_byte('\n'); s.last = time_now(); s.put(s.timing, b) } } }
         if !gone && Sys.sys_waitpid(pid, mut status, 1) == pid { gone = true }
-        if Sys.sys_sigtimedwait(sig_set(ends), 0, time_spec(0)) > 0 { why = "session ended by a signal"; break }
+        if Sys.sys_sigtimedwait(sig_set(ends), 0, time_spec(0)) > 0 { why = "session ended by a signal"; signal = true; break }
         if s.broken != 0 { break }
         continue()
     }
     if !gone {
-        if why.len() > 0 || s.broken != 0 { let _ = Sys.sys_kill(pid, SIGHUP); let _ = Sys.sys_kill(pid, SIGTERM) }
+        let ended = why.len() > 0 || s.broken != 0
+        if signal { let _ = try write_all(2, b"\nSession terminated, killing shell...") }
+        if ended { let _ = Sys.sys_kill(pid, SIGHUP); let _ = Sys.sys_kill(pid, SIGTERM) }
         let _ = Sys.sys_close(master)
-        status = step_wait(mut c, pid, false)
+        // One that doesn't listen gets two seconds.
+        for _k in 0..100 {
+            if !ended || gone { break }
+            if Sys.sys_waitpid(pid, mut status, 1) == pid { gone = true } else { let none: [u64; 1] = [0xffff_ffff]; let _ = Sys.sys_poll_back(mut none, 1, 20) }
+        }
+        if ended && !gone { let _ = Sys.sys_kill(pid, 9) }
+        if !gone { status = step_wait(mut c, pid, false) }
+        if signal { let _ = try write_all(2, b" ...killed.\n") }
     }
     if tty { let _ = try Sys.sys_termios(0, 0x5404, mut had) }
     let died = status & 0x7f
