@@ -183,6 +183,9 @@ pub shareable extern service Sys {
     @target(os: "linux") fn sys_pager_take(tty: i32, @ptr had: [u32], @ptr raw: [u32], @ptr begin: [u8], nb: i64, @ptr end: [u8], ne: i64, quits: i32) = "pager_take";
     @target(os: "linux") fn sys_pager_leave() = "pager_leave";
     @target(os: "linux") fn sys_pager_quit_on_int(quits: i32) = "pager_quit_on_int";
+    /// Ours, in `signals.c`: has USR1 and USR2 change how many `xargs` runs at a time, and says how many that is.
+    @target(os: "linux") fn sys_xargs_signals(most: i32) = "xargs_signals";
+    @target(os: "linux") fn sys_xargs_limit() -> i32 = "xargs_limit";
     @target(os: "linux") fn sys_pager_came() -> i32 = "pager_came";
     @target(os: "linux") fn sys_pager_wait(a: i32, b: i32, ms: i64) -> i32 = "pager_wait";
     @target(os: "linux") fn sys_dd_signals() = "dd_signals";

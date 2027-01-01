@@ -36,6 +36,8 @@ A blank behind a number that `numfmt` may not scale makes GNU's read on past the
 
 `column -t` agrees with Debian's on all options, but where several columns have to become narrower to fit into the line, it can share out the room a few letters differently. `xxd -e -R always` keeps its lines whole where `-c` is no multiple of `-g`; the original's run into each other there. `xxd` prints its own words for `-h` and `-v`.
 
+`xargs` passes on every argument as it got it, and splits long lists as GNU's does. Where the system refuses a list that `-s` allowed, both try again with fewer, and a batch can then have one argument more or less than with GNU's. Different on purpose: `-t` shows each command as it is run, where GNU's shows the whole list at every try. An item for `-I` that is too long for the system ends it, where GNU's first runs the command without the item. `-I ''` is an error, where GNU's can go on for ever. With `-I` and a tiny `-s`, "argument list too long" can stand for "command too long".
+
 `less` and `more` show text on a terminal as less 668 and Debian's `more` do, checked by the screen after each key. What is different on purpose:
 
 - `less` starts no other program: no `!`, `|`, `v` or `s`, no tags, no `LESSOPEN`, no log file and no lesskey file. Asked for one, it says so. `-r` does the same as `-R`: colors go through, everything else that could steer the terminal is shown as text or left out.

@@ -57,7 +57,7 @@ def random_calls(original, seconds):
     seed = int(time.time()) * 100 + os.getpid() % 100; r = random.Random(seed); print("seed", seed); end = time.time() + seconds; count = 0; bad = {}
     piece = [b"a", b"b c", b"dd", b" ", b"  ", b"\t", b"\n", b"\n", b"\n\n", b" \n", b"'q r'", b'"s t"', b"\\ ", b"\\\\", b"x:y", b",", b"\0", b"\0", b"EOF", b"_", b"{}", b"\xc3\xa9", b"-n", b"$v", b"long" * 9, b"\v", b"\r", b"e=f", b"#", b"~"]
     rare = [b"'", b'"', b"\\"]
-    options = "-0 -0 -r -t -x -n1 -n2 -n3 -L1 -L2 -l -l2 -I{} -I{} -I{} -IX -i --replace --replace=X -P1 -P2 -P0 -P4 -d, -d\\n -d\\0 -d\\t -d\\x2c -d\\054 -dab -d\\q -EEOF -eEOF -e --eof=_ -s20 -s30 -s60 -s5 -s0 -s9999999 -aargs --arg-file=gone --max-args=2 --max-lines=1 --max-procs=2 --no-run-if-empty --null --delimiter=, --exit --verbose -n0 -nx -P-1 --bogus -y --max --process-slot-var=SLOT --rep".split()
+    options = "-0 -0 -r -t -x -n1 -n2 -n3 -L1 -L2 -l -l2 -I{} -I{} -I{} -IX -i --replace --replace=X -P1 -P2 -P0 -P4 -d, -d\\n -d\\0 -d\\t -d\\x2c -d\\054 -dab -d\\q -EEOF -eEOF -e --eof=_ -s20 -s30 -s60 -s5 -s0 -s9999999 -aargs --arg-file=gone --max-args=2 --max-lines=1 --max-procs=2 --no-run-if-empty --null --delimiter=, --exit --verbose -n0 -nx -P-1 --bogus -y --max --process-slot-var=SLOT --process-slot-var= --process-slot-var=PATH -L1 -n3 -s12 -s4294967297 -P99999999999 -n+1 -s0099999999 --rep".split()
     with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
         open(temp + "/args", "w").write("one two\nthree\n"); open(temp + "/show", "w").write("#!/bin/sh\nprintf '%s;' \"$#\" \"$@\" | { IFS= read -r x || :; cat >/dev/null; printf '<%s>\\n' \"$x\"; }\n"); os.chmod(temp + "/show", 0o755)
         while time.time() < end:
@@ -182,4 +182,40 @@ with tempfile.TemporaryDirectory(prefix="bt-xargs-") as temp:
                  ["--max-procs"], ["--max-chars"], ["--unknown", "-0rn"]):
         # What earlier versions left to the original.
         check(args, b"one,two\nthree\n")
+    # Names with everything a file name can have, in one call and in many, and lists that the system takes only in parts.
+    odd = [bytes([a]) + b for a in range(1, 256) if a != 47 for b in (b"", b"\n", b" -rf", b"'")]
+    for flags in (["-0"], ["-0", "-n7"], ["-0", "-s", "200"], ["-0", "-P1", "-n1000"], ["-0", "-I{}"]):
+        rc, out, err = check(flags + (printer if "-I{}" not in flags else printer + ["{}"]), b"\0".join(odd) + b"\0")
+        assert rc == 0 and [x for x in out.replace(b"\0", b"\0\0").split(b"\0") if x][-1:] and sum(out.count(x + b"\0") > 0 for x in odd) == len(odd), (flags, rc, err)
+    for data in (b"a\0" * 600000, b"".join(b"%d\0" % i for i in range(300000)), b"".join(b"%d\0" % i * (i % 7) for i in range(90000)), b"x" * 131071 + b"\0y\0"):
+        for size in ("1000000", "1900000", "2000000"):
+            check(["-0", "-s", size, "/bin/sh", "-c", 'echo "$# $1"', "_"], data)
+    check(["-0", "-s", "300000", "/bin/sh", "-c", 'echo "$# $1"', "_"], b"c\0" + b"x" * 131072 + b"\0d\0")
+    for flags in (["-L1", "-n3"], ["-x", "-L1", "-n3"], ["-L1", "-x", "-n3"], ["-L1", "-I{}", "-n2"], ["-l", "-n3", "-s50"]):
+        for data in (b"1b c\"\n", b"a b c d 'e\n", b"aaaaaaa bbbbbbb\nccc\n", b"aaa\nbbb ccc ddd\n"): check(flags + printer[:1] + ["-c", 'echo "$@"', "_"], data)
+    # The word for -E: where it counts, and where the input is left.
+    for data in (b"1\n0\nEND\nx\ny\n", b"1\nEND\nx\n", b"0\nEND\nx\n", b"a \nEND", b"a\nEND", b"a \n\nEND", b" \nEND", b"a END", b"'END'", b"255\nEND\nx\n"):
+        for flags in (["-E", "END", "-n1"], ["-eEND", "-L1"], ["-E", "END"]): check(flags + ["/bin/sh", "-c", 'echo "$1"; exit $1', "_"], data)
+    for args in (["-I", "", "echo"], ["-I", "", "echo", "a"], ["-I", "", "echo", ""], ["-a", "."], ["--process-slot-var="], ["--process-slot-var=PATH", "echo"], ["-s99999999999"], ["-s-0"], ["-P2147483648"], ["-n-99999999999999999999"]):
+        check(args, b"x\ny\n")
+    # USR1 and USR2 change how many run, and one that exits with 255 stops what has not begun.
+    import signal, time
+    for flags, sent in (([], ""), (["-P2"], "+"), (["-P2"], "-"), (["-P1"], "++"), (["-P3"], "----+"), (["-P0"], "-")):
+        seen = []
+        for exe in ("/usr/bin/xargs", str(binary)):
+            p = subprocess.Popen(["xargs", *flags, "-n1", "sleep"], executable=exe, stdin=subprocess.PIPE); p.stdin.write(b".4\n" * 12); p.stdin.close(); time.sleep(.15)
+            for x in sent: p.send_signal(signal.SIGUSR1 if x == "+" else signal.SIGUSR2); time.sleep(.02)
+            time.sleep(.45); seen.append(len(open(f"/proc/{p.pid}/task/{p.pid}/children").read().split())); p.terminate(); p.wait(); time.sleep(.4)
+        assert seen[0] == seen[1], (flags, sent, seen); counts["signals"] += 1
+    for flags in (["-P4"], ["-P1"]):
+        seen = []
+        for exe in ("/usr/bin/xargs", str(binary)):
+            p = subprocess.Popen(["xargs", *flags, "-n1", "sh", "-c", "echo $1; [ $1 != 1 ] || exit 255; sleep .3", "_"], executable=exe, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                for k in range(1, 6): p.stdin.write(b"%d\n" % k); p.stdin.flush(); time.sleep(.15)
+                p.stdin.close()
+            except BrokenPipeError:
+                with contextlib.suppress(OSError): p.stdin.close()
+            seen.append((p.stdout.read(), p.stderr.read(), p.wait()))
+        assert seen[0] == seen[1], (flags, seen); counts["stops"] += 1
 print(dict(counts))

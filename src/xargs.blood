@@ -2,6 +2,8 @@
 namespace bcore
 
 priv const XARGS_BYTES: u64 = 131072
+/// The arguments are too long for the system.
+priv const E2BIG: i32 = 7
 
 priv struct XargsJob {
     /// The command and its first arguments, and behind them the words of the batch at hand.
@@ -12,7 +14,11 @@ priv struct XargsJob {
     path: Option<std.bytes.Bytes>, vars: CWords, env: Vec<std.bytes.Bytes> = [], slot: Option<std.bytes.Bytes> = .None
     actions: u64, attr: std.bytes.Bytes
     /// The processes that run, each with its place, and how many may.
-    pids: Vec<(i32, u64)> = [], most: u64 = 1
+    pids: Vec<(i32, u64)> = [], most: u64 = 1, hears: bool = false
+    /// How many words the system took at most for one command, and how many it refused. 0 for not yet.
+    took: u64 = 0, refused: u64 = 0, near: bool = false
+    /// The most words for one command: as many as there is room for their places. And the name that messages tell.
+    places: u64, called: std.bytes.Bytes
     ran: bool = false, over: bool = false, stopped: bool = false, tty_in: i32 = -1
 }
 
@@ -47,12 +53,15 @@ pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     if Sys.sys_actions_init(mut actions.slice_mut(0, 128)) != 0 || Sys.sys_spawnattr_init(mut attr.slice_mut(0, 512)) != 0 { c.complain("cannot start a command", 12); return true }
     defer { let _ = Sys.sys_actions_destroy(mut actions.slice_mut(0, 128)) }
     let fixed = words.len()
+    let called = words[0].clone()
     let j = XargsJob {
-        words: move words, fixed, base, size: base, path: env_get("PATH\0"), vars: CWords.new(env, 0)
+        words: move words, fixed, base, size: base, places: most / 8 - 2, called: move called, bytes: if most < XARGS_BYTES { most } else { XARGS_BYTES }, path: env_get("PATH\0"), vars: CWords.new(env, 0)
         actions: Sys.sys_address(actions.view_of(), 0, 0), attr: move attr
     }
     let file: Option<std.bytes.Bytes> = .None
     let limits = false
+    // Names for --process-slot-var: none of them keeps its old value.
+    let gone: Vec<std.bytes.Bytes> = []
     let counted = false
     for h in p.hits {
         let v = if h.value is .Some(v) { v.clone() } else { std.bytes.Bytes.new() }
@@ -74,7 +83,6 @@ pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
                 if counted { xargs_rivals(mut c, "--max-args", by); counted = false; j.count = 0xffff_ffff_ffff }
                 if j.replace.is_some() { xargs_rivals(mut c, "--replace", by); j.replace = .None }
                 j.lines = n
-                j.exact = true
             }
             'n' => {
                 let .Some(n) = xargs_number(mut c, v, "n", 1) else { return true }
@@ -94,7 +102,9 @@ pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             }
             'P' => {
                 let .Some(n) = xargs_number(mut c, v, "P", 0) else { return true }
+                if n > 0x7fff_ffff { let m = xargs_bound(v, "P", "<=", 0x7fff_ffff); let _ = info_try(mut c, mut m); return true }
                 j.most = if n == 0 { 0x7fff_ffff } else { n }
+                j.hears = true
             }
             'o' => j.tty = true
             'p' => { j.asks = true; j.loud = true }
@@ -104,22 +114,27 @@ pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             1 => limits = true
             2 => {
                 if std.bytes.find_byte(v, 0, v.len(), '=') < v.len() { c.complain("option --process-slot-var may not be set to a value which includes `='", 0); return true }
+                gone.push(v.clone())
+                if v.len() == 0 { c.complain("failed to unset environment variable ", 22); return true }
                 j.slot = .Some(move v)
             }
             _ => {}
         }
     }
+    if j.lines > 0 { j.exact = true }
     if p.broken { return refuse(mut c, 1, shorts, longs, XARGS_HELP, 1) }
     if j.end.is_some() {
         if j.stop.is_some() { c.warn("warning: the -E option has no effect if -0 or -d is used.\n") }
         j.stop = .None
     }
-    if j.slot is .Some(name) {
-        // The variable is set anew for each command.
-        let key = name.clone()
-        key.push_byte('=')
+    if gone.len() > 0 {
         j.env = env.clone()
-        j.env.retain({ e => !env_sets(e, key) })
+        for name in gone {
+            let key = name.clone()
+            key.push_byte('=')
+            j.env.retain({ e => !env_sets(e, key) })
+            if std.bytes.eq(name, b"PATH") { j.path = .None }
+        }
     }
     let fd: i32 = 0
     if file is .Some(name) {
@@ -138,6 +153,7 @@ pub fn xargs(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     else if fd == 0 { let _ = Sys.sys_actions_open(mut actions.slice_mut(0, 128), 0, b"/dev/null\0", O_RDONLY, 0) }
     if limits { xargs_limits(env_size, most, j.bytes) }
     let _ = Sys.sys_signal(SIGCHLD, 0)
+    if j.hears { Sys.sys_xargs_signals(j.most.to_i32()) }
     if j.base > j.bytes && j.replace.is_none() { c.complain("cannot fit single argument within argument list size limit", 0); return true }
     xargs_read(mut j, mut c, fd)
     let _ = actions.len().black_box()
@@ -211,9 +227,9 @@ priv fn xargs_value(mut c: Ctx, d: [u8], option: str) -> Option<i64> needs { Sys
     .None
 }
 
-priv fn xargs_bound(v: i64, option: str, sign: str, bound: u64) -> std.bytes.Bytes {
+priv fn xargs_bound(v: [u8], option: str, sign: str, bound: u64) -> std.bytes.Bytes {
     let m = own(b"value ")
-    m.push_i64(v)
+    m.push_bytes(v)
     m.push_str(" for -")
     m.push_str(option)
     m.push_str(" option should be ")
@@ -226,7 +242,7 @@ priv fn xargs_bound(v: i64, option: str, sign: str, bound: u64) -> std.bytes.Byt
 priv fn xargs_number(mut c: Ctx, d: [u8], option: str, least: i64) -> Option<u64> needs { Sys, std.os.Libc } {
     let v = xargs_value(mut c, d, option)?
     if v >= least { return .Some(v.to_u64()) }
-    let m = xargs_bound(v, option, ">=", least.to_u64())
+    let m = xargs_bound(d, option, ">=", least.to_u64())
     let _ = info_try(mut c, mut m)
     .None
 }
@@ -234,8 +250,8 @@ priv fn xargs_number(mut c: Ctx, d: [u8], option: str, least: i64) -> Option<u64
 /// `-s`. One that is out of range is told and brought back into it.
 priv fn xargs_size(mut c: Ctx, d: [u8], most: u64) -> Option<u64> needs { Sys, std.os.Libc } {
     let v = xargs_value(mut c, d, "s")?
-    if v < 1 { c.warn(xargs_bound(v, "s", ">=", 1)); return .Some(1) }
-    if v.to_u64() > most { c.warn(xargs_bound(v, "s", "<=", most)); return .Some(most) }
+    if v < 1 { c.warn(xargs_bound(d, "s", ">=", 1)); return .Some(1) }
+    if v.to_u64() > most { c.warn(xargs_bound(d, "s", "<=", most)); return .Some(most) }
     .Some(v.to_u64())
 }
 
@@ -252,14 +268,15 @@ priv fn xargs_limits(env: u64, most: u64, bytes: u64) needs { Sys, std.os.Libc }
     let _ = try write_all(2, m)
 }
 
-/// Collects one process. False if none is left.
-priv fn XargsJob.wait(mut j: XargsJob, mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+/// Collects one process. False if none is left, or with `now` if none has ended yet.
+priv fn XargsJob.wait(mut j: XargsJob, mut c: Ctx, now: bool) -> bool needs { Sys, std.os.Libc } {
     if j.pids.len() == 0 { return false }
     let status: i32 = 0
     let pid: i32 = 0
     loop {
         // One of its own if there is only one, for a process that came along with this one isn't ours to collect.
-        pid = try { Sys.sys_waitpid_try(if j.pids.len() == 1 { j.pids[0].0 } else { -1 }, mut status, 0)? } catch { std.os.Errno { code } => -code }
+        pid = try { Sys.sys_waitpid_try(if j.pids.len() == 1 { j.pids[0].0 } else { -1 }, mut status, if now { 1 } else { 0 })? } catch { std.os.Errno { code } => -code }
+        if pid == 0 { return false }
         // A signal came in between. The process is still there to be asked about.
         if pid == -4 { continue() }
         if pid < 0 { j.pids.clear(); return false }
@@ -274,7 +291,7 @@ priv fn XargsJob.wait(mut j: XargsJob, mut c: Ctx) -> bool needs { Sys, std.os.L
         if exit != 0 && c.status < 124 { c.status = 123 }
         return true
     }
-    let msg = j.words[0].clone()
+    let msg = j.called.clone()
     if sig == 0 { msg.push_str(": exited with status 255; aborting") } else { msg.push_str(": terminated by signal "); msg.push_u64(sig.to_u64()) }
     c.complain(msg, 0)
     c.status = if sig == 0 { 124 } else { 125 }
@@ -282,34 +299,97 @@ priv fn XargsJob.wait(mut j: XargsJob, mut c: Ctx) -> bool needs { Sys, std.os.L
     true
 }
 
+/// Waits until one more may run. Those that have ended are looked at first: one of them may have said to stop.
+priv fn XargsJob.room(mut j: XargsJob, mut c: Ctx) needs { Sys, std.os.Libc } {
+    if j.hears { j.most = Sys.sys_xargs_limit().to_u64() }
+    if j.most > 1 { while !j.over && j.pids.len() > 0 && j.wait(mut c, true) {} }
+    while !j.over && j.pids.len() >= j.most { let _ = j.wait(mut c, false); if j.hears { j.most = Sys.sys_xargs_limit().to_u64() } }
+}
+
+/// How many words to try after `n` were too many for the system, `again` if that wasn't the first try. Also how many come after those, 0 for
+/// all that are left. The steps are those of the original as far as its tries show them: half at first, and later ever closer to what
+/// went well before.
+priv fn XargsJob.fewer(mut j: XargsJob, n: u64, again: bool) -> (u64, u64) {
+    let at = if again { n - 1 } else { n }
+    let half = (if at < 2 { 1 } else { at / 2 }, (n + 1) / 2)
+    if j.near || j.took == 0 || j.refused <= j.took { return half }
+    let gap = j.refused - j.took
+    let middle = if at >= j.refused { at - (gap + 1) / 2 } else { j.refused - gap / 2 }
+    if at < middle { j.near = true; return half }
+    let step = (at - middle + 1) / 2
+    let to = at + 1 - (if step > 1 { step } else { 1 })
+    (if to >= n { n - 1 } else { to }, 0)
+}
+
+/// Starts one command.
+priv fn XargsJob.start(mut j: XargsJob, words: Vec<std.bytes.Bytes>) -> i32 needs { Sys, std.os.Libc } {
+    let place: u64 = 0
+    let pid: i32 = 0
+    let path = j.path.clone()
+    if j.slot is .Some(name) {
+        loop {
+            let taken = false
+            for x in j.pids { if x.1 == place { taken = true } }
+            if !taken { break }
+            place += 1
+            continue()
+        }
+        let entry = name.clone()
+        entry.push_byte('=')
+        entry.push_u64(place)
+        // The command is looked for with what it will see.
+        if std.bytes.eq(name, b"PATH") { path = .Some(own(entry.view_range(5, entry.len()))) }
+        j.env.push(move entry)
+        j.vars = CWords.new(j.env, 0)
+        j.env.truncate(j.env.len() - 1)
+    }
+    let code = launch_spawn(words, 0, j.vars, path, j.actions, j.attr, mut pid)
+    if code == 0 { j.pids.push((pid, place)) }
+    code
+}
+
 /// Runs the batch at hand, or `words` instead. False if that was the last one.
 priv fn XargsJob.run(mut j: XargsJob, mut c: Ctx, instead: Option<Vec<std.bytes.Bytes>>) -> bool needs { Sys, std.os.Libc } {
-    while j.pids.len() >= j.most && !j.over { let _ = j.wait(mut c) }
+    j.room(mut c)
     if j.over { return false }
     j.ran = true
     let words = if instead is .Some(w) { w.clone() } else { std.mem.take(mut j.words) }
-    let go = !j.loud || xargs_shown(mut j, mut c, words)
+    let asked = !j.asks || xargs_shown(mut j, mut c, words)
     let code: i32 = 0
-    let pid: i32 = 0
-    if go {
-        let place: u64 = 0
-        if j.slot is .Some(name) {
-            loop {
-                let taken = false
-                for x in j.pids { if x.1 == place { taken = true } }
-                if !taken { break }
-                place += 1
-                continue()
-            }
-            let entry = name.clone()
-            entry.push_byte('=')
-            entry.push_u64(place)
-            j.env.push(move entry)
-            j.vars = CWords.new(j.env, 0)
-            j.env.truncate(j.env.len() - 1)
+    // The words from `from` on are still to be given to a command. What the system refuses as too much goes in parts.
+    let from: u64 = if instead is .None { j.fixed } else { words.len() }
+    let next: u64 = 0
+    while asked {
+        let n = if next > 0 && next < words.len() - from { next } else { words.len() - from }
+        next = 0
+        let again = false
+        let last: u64 = 0
+        loop {
+            let whole = from == j.fixed && n == words.len() - from || instead.is_some()
+            let part: Vec<std.bytes.Bytes> = []
+            if !whole { for k in 0..j.fixed { part.push(words[k].clone()) }; for k in from..from + n { part.push(words[k].clone()) } }
+            if j.loud && !j.asks { let _ = if whole { xargs_shown(mut j, mut c, words) } else { xargs_shown(mut j, mut c, part) } }
+            code = if whole { j.start(words) } else { j.start(part) }
+            if code != E2BIG { break }
+            // The words that the command begins with count as well.
+            let own_words = j.fixed - 1
+            last = n + own_words - (if again { 1 } else { 0 })
+            if instead.is_some() || n <= 1 { break }
+            let less = j.fewer(n + own_words, again)
+            n = if less.0 > own_words + 1 && less.0 - own_words < n { less.0 - own_words } else if n > 2 && less.0 > own_words { n - 1 } else { 1 }
+            next = less.1
+            again = true
+            continue()
         }
-        code = launch_spawn(words, 0, j.vars, j.path, j.actions, j.attr, mut pid)
-        if code == 0 { j.pids.push((pid, place)) }
+        if code != 0 { break }
+        // What was refused counts from the next batch on.
+        if last > 0 && (j.refused == 0 || last < j.refused) { j.refused = last }
+        if instead is .None && n + j.fixed - 1 > j.took { j.took = n + j.fixed - 1 }
+        from += n
+        if from >= words.len() { break }
+        j.room(mut c)
+        if j.over { return false }
+        continue()
     }
     if instead is .None {
         while words.len() > j.fixed { words.truncate(j.fixed) }
@@ -317,6 +397,7 @@ priv fn XargsJob.run(mut j: XargsJob, mut c: Ctx, instead: Option<Vec<std.bytes.
         j.size = j.base
         j.seen = 0
     }
+    if code == E2BIG { ctx_say(c, "can't call exec() due to argument size restrictions", 0, '\n'); c.status = 1; j.over = true; return false }
     if code != 0 {
         if j.tty && files_open(HERE, b"/dev/tty", O_RDONLY, 0) < 0 { c.complain(said(b"/dev/tty"), code); c.status = 125 } else {
             c.complain(if instead is .Some(w) { w[0].clone() } else { j.words[0].clone() }, code)
@@ -353,7 +434,15 @@ priv fn xargs_shown(mut j: XargsJob, mut c: Ctx, words: Vec<std.bytes.Bytes>) ->
     let line = std.bytes.Bytes.new()
     loop {
         let got = try { fill_more(mut line, j.tty_in, 1)? } catch { std.os.Errno { .. } => 0 }
-        if got == 0 || line.byte(line.len() - 1) == '\n' { break }
+        if got == 0 {
+            // The terminal gives no answer any more.
+            c.complain("Failed to read from stdin", ENOENT)
+            while j.wait(mut c, false) {}
+            c.status = 1
+            c.finish()
+            Sys.sys_exit(1)
+        }
+        if line.byte(line.len() - 1) == '\n' { break }
         continue()
     }
     line.len() > 0 && (line.byte(0) == 'y' || line.byte(0) == 'Y')
@@ -368,7 +457,9 @@ priv fn XargsJob.item(mut j: XargsJob, mut c: Ctx, word: [u8], last: bool, open:
         let size = words[0].len() + 1
         let wrong: str = if size > j.bytes { "cannot fit single argument within argument list size limit" } else { "" }
         for k in 1..j.words.len() {
-            let w = xargs_put(j.words[k], mark, word)
+            // In front of every letter there is room for an empty mark, without end.
+            if mark.len() == 0 && j.words[k].len() > 0 { if wrong.len() == 0 { wrong = "command too long" }; continue }
+            let w = if mark.len() == 0 { own(word) } else { xargs_put(j.words[k], mark, word) }
             size += w.len() + 1
             // What comes first is told: one word that is too long, or all of them together.
             if wrong.len() == 0 { if w.len() + 1 > j.bytes { wrong = "command too long" } else if size > j.bytes { wrong = "argument list too long" } }
@@ -386,7 +477,7 @@ priv fn XargsJob.item(mut j: XargsJob, mut c: Ctx, word: [u8], last: bool, open:
     j.words.push(own(word))
     j.size += n
     if last { j.seen += 1 }
-    if j.words.len() - j.fixed >= j.count || j.lines > 0 && j.seen >= j.lines { return j.run(mut c, .None) }
+    if j.words.len() - j.fixed >= j.count || j.words.len() >= j.places || j.lines > 0 && j.seen >= j.lines { return j.run(mut c, .None) }
     true
 }
 
@@ -412,6 +503,7 @@ priv fn xargs_read(mut b: XargsJob, mut c: Ctx, fd: i32) needs { Sys, std.os.Lib
     let quote: u8 = 0
     let warned = false
     let last: u8 = 0
+    // Whether the word before ended with its line, so that no blank stood behind it.
     let alone = true
     let at: u64 = 0
     let error: str = ""
@@ -420,21 +512,22 @@ priv fn xargs_read(mut b: XargsJob, mut c: Ctx, fd: i32) needs { Sys, std.os.Lib
     let end: Option<u8> = b.end
     let begun = false
     defer {
-        // GNU leaves read-ahead consumed if a child stopped the loop, or
-        // if any child failed with an ordinary exit code (final status 123).
-        // A stop first discovered during cleanup still returns unread bytes.
+        // What was read ahead is given back, but not if a command ended everything, and not after a failure.
+        // Where the word for -E ended it, only a failure that is first seen now counts.
         let stopped = c.status == 124 || c.status == 125
-        while b.wait(mut c) {}
-        if at < buf.len() && !stopped && c.status != 123 { let _ = seek(fd, at.to_i64() - buf.len().to_i64(), 1) }
+        let before = c.status
+        while b.wait(mut c, false) {}
+        let failed = c.status == 123 && !(b.stopped && before == 123)
+        if at < buf.len() && !stopped && !failed { let _ = seek(fd, at.to_i64() - buf.len().to_i64(), 1) }
     }
-    if lines && (b.replace ?? own(b"")).len() == 0 { ctx_say(c, "command too long", 0, '\n'); c.status = 1; return }
     loop {
         if at == buf.len() {
             if at > 0 { last = buf.byte(at - 1) }
             at = 0
             let n = try { fill(mut buf, fd, 4096)?.to_i64() } catch { std.os.Errno { .. } => -1 }
             if n <= 0 {
-                read_failed = n < 0
+                // That standard input could not be read is told when it is closed, and nothing is said of another file.
+                read_failed = n < 0 && fd == 0
                 break
             }
         }
@@ -457,7 +550,7 @@ priv fn xargs_read(mut b: XargsJob, mut c: Ctx, fd: i32) needs { Sys, std.os.Lib
             if ch == '\n' { break }
             if ch == quote { quote = 0; continue() }
         } else {
-            if !started && std.bytes.is_space(ch) { if ch == '\n' { alone = true }; continue() }
+            if !started && std.bytes.is_space(ch) { continue() }
             if ch == '\n' || !lines && (ch == ' ' || ch == '\t') {
                 // A blank before the end of a line lets it go on in the next one, even if it belongs to a word.
                 let goes_on = at > 1 && (buf.byte(at - 2) == ' ' || buf.byte(at - 2) == '\t') || at == 1 && (last == ' ' || last == '\t')
