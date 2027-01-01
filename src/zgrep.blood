@@ -1,0 +1,290 @@
+/// `zgrep`, `zcmp`, `zdiff`, `zless` and `zmore`: tools that look into files packed by gzip or xz, and into others as they are.
+namespace bcore
+
+/// Gives the file on, unpacked if it is packed. 0, or a number as `packed_xz` answers, or 9 for a kind that nobody here unpacks.
+priv fn packed_out(from: i32, to: i32) -> i32 needs { Sys, std.os.Libc } {
+    let d = std.bytes.Bytes.new()
+    let read: i32 = try { while d.len() < 6 { if fill_more(mut d, from, 6 - d.len())? == 0 { break } }; 0 } catch { std.os.Errno { code } => code }
+    if read != 0 { return 1000 + read }
+    if d.len() > 1 && d.byte(0) == 0x1f && d.byte(1) == 0x8b {
+        let told: [u64; 1] = [0]
+        let got = Sys.sys_gzip_unpack(from, d, to, mut told)
+        // Garbage behind the last member is passed over, as gzip does.
+        return if got < 0 { got.to_i32() } else if got == 3 { 0 } else if got == 2 { 1 } else if got == 1 { 2 } else { 0 }
+    }
+    if std.bytes.starts_with(d, b"\xfd7zXZ\0") { let told: [u64; 2] = [0, 0]; return packed_xz(from, mut d, to, false, false, .None, mut told) }
+    if d.len() > 2 && d.byte(0) == 0x1f && d.byte(1) == 0x9d { return 9 }
+    loop {
+        let bad: i32 = try { write_all(to, d)?; 0 } catch { std.os.Errno { code } => code }
+        if bad != 0 { return -bad }
+        d.clear()
+        let n: i64 = try { fill_more(mut d, from, 65536)?.to_i64() } catch { std.os.Errno { code } => -code.to_i64() }
+        if n < 0 { return 1000 + (0 - n).to_i32() }
+        if n == 0 { return 0 }
+        continue()
+    }
+}
+
+priv fn packed_reason(why: i32) -> std.bytes.Bytes {
+    if why < 0 { own(reason(-why)) } else if why > 1000 { own(reason(why - 1000)) } else if why == 9 { own(b"packed by compress, which isn't there") } else { own(PACKED_WHY[why.to_u64()]) }
+}
+
+/// Opens a file, or the one of that name with `.gz` or `.xz` behind.
+priv fn packed_open(name: [u8]) -> i32 needs { Sys, std.os.Libc } {
+    if std.bytes.eq(name, b"-") { return 0 }
+    let first = files_open(HERE, name, O_RDONLY | O_NOCTTY, 0)
+    if first != -ENOENT { return first }
+    for end in [".gz", ".xz"] { let n = own(name); n.push_str(end); let fd = files_open(HERE, n, O_RDONLY | O_NOCTTY, 0); if fd >= 0 { return fd } }
+    first
+}
+
+/// Starts a child that writes the unpacked file into a pipe. Answers the end to read from, or a negative error.
+priv fn packed_pipe(mut c: Ctx, name: [u8], fd: i32, mut pid: i32) -> i32 needs { Sys, std.os.Libc } {
+    c.flush()
+    let ends: [i32; 2] = [0, 0]
+    let code: i32 = try { let _ = Sys.sys_pipe(mut ends, O_CLOEXEC)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 { return -code }
+    pid = try { Sys.sys_fork()? } catch { std.os.Errno { code } => -code }
+    if pid < 0 { return pid }
+    if pid == 0 {
+        let _ = Sys.sys_close(ends[0])
+        let why = packed_out(fd, ends[1])
+        if why == 0 { Sys.sys_exit(0) }
+        // Who reads has enough, and that is no error.
+        if why == -32 { Sys.sys_exit(0) }
+        let m = own(name)
+        m.push_str(": ")
+        m.push_bytes(packed_reason(why))
+        c.complain(m, 0)
+        Sys.sys_exit(2)
+    }
+    let _ = Sys.sys_close(ends[1])
+    ends[0]
+}
+
+priv fn packed_end(pid: i32) -> i32 needs { Sys, std.os.Libc } {
+    let status: i32 = 0
+    while Sys.sys_waitpid(pid, mut status, 0) < 0 { if date_errno() != EINTR { return 2 } }
+    // A writer that nobody listened to any more isn't wrong.
+    if status & 0x7f == 13 { 0 } else if status & 0x7f != 0 { 2 } else { status >> 8 & 0xff }
+}
+
+// zgrep
+
+priv const ZGREP_HELP: str = "Usage: zgrep [OPTION]... PATTERN [FILE]...\nSearch files that may be packed by gzip or xz, with the grep in PATH and its options.\nNo FILE, or -, is standard input. -r and -Z aren't there.\n"
+
+pub fn zgrep(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let opts: Vec<std.bytes.Bytes> = [own(b"grep")]
+    if std.bytes.eq(c.tool, b"zegrep") { opts.push(own(b"-E")) } else if std.bytes.eq(c.tool, b"zfgrep") { opts.push(own(b"-F")) }
+    let files: Vec<std.bytes.Bytes> = []
+    let pattern = false
+    let heads: u8 = 0
+    let lists: u8 = 0
+    let over = false
+    let first: Option<std.bytes.Bytes> = .None
+    let k: u64 = 1
+    while k < c.words.len() {
+        let w = c.words[k].clone()
+        k += 1
+        if over || w.len() < 2 || w.byte(0) != '-' { if first is .None { first = .Some(move w) } else { files.push(move w) }; continue }
+        if std.bytes.eq(w, b"--") { over = true; continue }
+        if std.bytes.eq(w, b"--help") { c.put(ZGREP_HELP); return true }
+        if std.bytes.eq(w, b"--version") || std.bytes.eq(w, b"-V") { c.put(b"zgrep (bcore)\n"); return true }
+        if w.byte(1) == '-' {
+            let eq = std.bytes.find_byte(w, 0, w.len(), '=')
+            let n = own(w.view_range(2, eq))
+            for bad in ["recursive", "dereference-recursive", "null", "null-data", "directories", "exclude", "exclude-from", "exclude-dir", "include"] { if std.bytes.eq(n, bad) { let m = own(w.view_range(0, eq)); m.push_str(": option not supported"); c.complain(m, 0); c.status = 2; return true } }
+            if std.bytes.eq(n, b"regexp") || std.bytes.eq(n, b"file") { pattern = true }
+            if std.bytes.eq(n, b"no-filename") { heads = 'h'; continue }
+            if std.bytes.eq(n, b"with-filename") { heads = 'H'; continue }
+            if std.bytes.eq(n, b"files-with-matches") { lists = 'l' }
+            if std.bytes.eq(n, b"files-without-match") { lists = 'L' }
+            let takes = false
+            for v in ["regexp", "file", "max-count", "after-context", "before-context", "context", "label", "binary-files"] { if std.bytes.eq(n, v) { takes = true } }
+            opts.push(w.clone())
+            if takes && eq == w.len() && k < c.words.len() { opts.push(c.words[k].clone()); k += 1 }
+            continue
+        }
+        let i: u64 = 1
+        let keep = own(b"-")
+        while i < w.len() {
+            let b = w.byte(i)
+            i += 1
+            match b {
+                'r' | 'R' | 'Z' | 'z' | 'd' | 'D' => { let m = own(b"-"); m.push_byte(b); m.push_str(": option not supported"); c.complain(m, 0); c.status = 2; return true }
+                'h' | 'H' => { heads = b }
+                'e' | 'f' | 'm' | 'A' | 'B' | 'C' => {
+                    if b == 'e' || b == 'f' { pattern = true }
+                    keep.push_byte(b)
+                    if i == w.len() { if k < c.words.len() { opts.push(move keep); keep = c.words[k].clone(); k += 1; opts.push(move keep); keep = own(b"-") } } else { keep.push_bytes(w.view_range(i, w.len())); i = w.len() }
+                }
+                _ => { if b == 'l' || b == 'L' { lists = b }; keep.push_byte(b) }
+            }
+        }
+        if keep.len() > 1 { opts.push(move keep) }
+    }
+    if first is .Some(p) { if pattern { let _ = files.insert(0, p.clone()) ?? () } else { opts.push(own(b"-e")); opts.push(p.clone()); pattern = true } }
+    if !pattern { c.complain("missing pattern; try `zgrep --help' for help", 0); c.status = 2; return true }
+    if files.len() == 0 { files.push(own(b"-")) }
+    let many = heads == 'H' || heads == 0 && files.len() > 1
+    let hit = false
+    let bad: u8 = 0
+    for f in files {
+        let fd = packed_open(f)
+        if fd < 0 { c.complain(f, -fd); bad = 2; continue }
+        let child: i32 = 0
+        let from = packed_pipe(mut c, f, fd, mut child)
+        if fd > 0 { let _ = Sys.sys_close(fd) }
+        if from < 0 { c.complain(f, -from); bad = 2; continue }
+        let words: Vec<std.bytes.Bytes> = []
+        for o in opts { words.push(o.clone()) }
+        let label = own(b"--label=")
+        if std.bytes.eq(f, b"-") { label.push_str("(standard input)") } else { label.push_bytes(f) }
+        let _ = words.insert(1, move label) ?? ()
+        let _ = words.insert(2, own(if many { b"-H" } else { b"-h" })) ?? ()
+        let pid: i32 = try { Sys.sys_fork()? } catch { std.os.Errno { code } => -code }
+        if pid < 0 { c.complain("fork failed", -pid); c.status = 2; return true }
+        if pid == 0 {
+            files_onto(mut c, from, 0, f)
+            let code = launch_become(words[0], words, 0, .None, env_get("PATH\0"))
+            launch_failed(mut c, "cannot run ", words[0], code)
+            Sys.sys_exit(2)
+        }
+        let _ = Sys.sys_close(from)
+        let got = packed_end(pid)
+        let other = packed_end(child)
+        if got == 0 { hit = true } else if got > 1 { bad = got.to_u8() }
+        if other != 0 { bad = 2 }
+        // Nobody reads on.
+        if got > 128 { break }
+    }
+    c.status = if bad != 0 { bad } else if hit { 0 } else { 1 }
+    true
+}
+
+// zcmp and zdiff
+
+pub fn zcmp(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let inside = std.bytes.eq(c.tool, b"zcmp")
+    let opts: Vec<std.bytes.Bytes> = []
+    let files: Vec<std.bytes.Bytes> = []
+    let over = false
+    for k in 1..c.words.len() {
+        let w = c.words[k].clone()
+        if std.bytes.eq(w, b"--help") { c.put(if inside { "Usage: zcmp [OPTION]... FILE1 [FILE2]\nCompare two files byte by byte as cmp does, unpacked if gzip or xz packed them. Without FILE2, FILE1.gz is compared with FILE1.\n" } else { "Usage: zdiff [OPTION]... FILE1 [FILE2]\nShow what differs with the diff in PATH and its options, in files unpacked if gzip or xz packed them. Without FILE2, FILE1.gz is compared with FILE1.\n" }); return true }
+        if std.bytes.eq(w, b"--version") { let m = c.tool.clone(); m.push_str(" (bcore)\n"); c.put(m); return true }
+        if !over && std.bytes.eq(w, b"--") { over = true; continue }
+        if !over && w.len() > 1 && w.byte(0) == '-' { opts.push(move w) } else { files.push(move w) }
+    }
+    if files.len() == 0 { c.complain("missing operand", 0); c.status = 2; return true }
+    if files.len() > 2 { c.complain("extra operand", 0); c.status = 2; return true }
+    let plain = files.len() == 1
+    if plain {
+        let n = files[0].clone()
+        let cut: u64 = if n.len() > 3 && (std.bytes.ends_with(n, b".gz") || std.bytes.ends_with(n, b".xz")) { 3 } else { 0 }
+        if cut == 0 { c.complain(unshare_about("unknown compressed extension: '", n), 0); c.status = 2; return true }
+        n.truncate(n.len() - cut)
+        files.push(move n)
+    }
+    let pids: [i32; 2] = [0, 0]
+    let fds: [i32; 2] = [-1, -1]
+    for k in 0..2 {
+        let fd = if k == 1 && std.bytes.eq(files[0], b"-") && std.bytes.eq(files[1], b"-") { 0 } else if plain && k == 1 { files_open(HERE, files[k], O_RDONLY | O_NOCTTY, 0) } else { packed_open(files[k]) }
+        if fd < 0 { c.complain(files[k], -fd); c.status = 2; return true }
+        let pid: i32 = 0
+        fds[k] = packed_pipe(mut c, files[k], fd, mut pid)
+        pids[k] = pid
+        if fd > 0 { let _ = Sys.sys_close(fd) }
+        if fds[k] < 0 { c.complain(files[k], -fds[k]); c.status = 2; return true }
+    }
+    let got: i32 = 0
+    if inside {
+        c.tool = own(b"cmp")
+        let words: Vec<std.bytes.Bytes> = [own(b"cmp")]
+        for o in opts { words.push(o.clone()) }
+        words.push(own(b"--"))
+        for f in files { words.push(f.clone()) }
+        c.words = move words
+        c.handed = fds
+        let _ = cmp_run(mut c)
+        c.flush()
+        got = c.status.to_i32()
+        for f in fds { let _ = Sys.sys_close(f) }
+    } else {
+        let pid: i32 = try { Sys.sys_fork()? } catch { std.os.Errno { code } => -code }
+        if pid < 0 { c.complain("fork failed", -pid); c.status = 2; return true }
+        if pid == 0 {
+            let words: Vec<std.bytes.Bytes> = [own(b"diff")]
+            for o in opts { words.push(o.clone()) }
+            words.push(own(b"--"))
+            // The first stays open under its number, the second is standard input.
+            files_onto(mut c, fds[1], 0, files[1])
+            let _ = ask(72, fds[0].to_u64(), 2, 0, 0, 0)
+            let n = own(b"/dev/fd/")
+            n.push_i64(fds[0].to_i64())
+            words.push(move n)
+            words.push(own(b"-"))
+            let code = launch_become(words[0], words, 0, .None, env_get("PATH\0"))
+            launch_failed(mut c, "cannot run ", words[0], code)
+            Sys.sys_exit(2)
+        }
+        for f in fds { let _ = Sys.sys_close(f) }
+        got = packed_end(pid)
+    }
+    for p in pids { if packed_end(p) != 0 { got = 2 } }
+    c.status = got.to_u8()
+    true
+}
+
+// zless and zmore
+
+pub fn zless(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let fewer = std.bytes.eq(c.tool, b"zless")
+    let words: Vec<std.bytes.Bytes> = [own(if fewer { b"less" } else { b"more" })]
+    let files: Vec<std.bytes.Bytes> = []
+    let over = false
+    for k in 1..c.words.len() {
+        let w = c.words[k].clone()
+        if std.bytes.eq(w, b"--help") { c.put(if fewer { "Usage: zless [OPTION]... [FILE]...\nShow files on the screen as less does, unpacked if gzip or xz packed them.\n" } else { "Usage: zmore [OPTION]... [FILE]...\nShow files on the screen as more does, unpacked if gzip or xz packed them.\n" }); return true }
+        if std.bytes.eq(w, b"--version") { let m = c.tool.clone(); m.push_str(" (bcore)\n"); c.put(m); return true }
+        if !over && std.bytes.eq(w, b"--") { over = true; continue }
+        if !over && w.len() > 1 && (w.byte(0) == '-' || w.byte(0) == '+') { words.push(move w) } else { files.push(move w) }
+    }
+    if files.len() == 0 { files.push(own(b"-")) }
+    if files.len() == 1 && std.bytes.eq(files[0], b"-") && Sys.sys_isatty(0) == 1 { c.complain("missing filename", 0); return true }
+    // All of them one after the other through one pipe, with their names above where there are several.
+    let open: Vec<i32> = []
+    for f in files { let fd = packed_open(f); if fd < 0 { c.complain(f, -fd) }; open.push(fd) }
+    let any = false
+    for o in open { if o >= 0 { any = true } }
+    c.status = if any { 0 } else { 1 }
+    if !any { return true }
+    let ends: [i32; 2] = [0, 0]
+    let code: i32 = try { let _ = Sys.sys_pipe(mut ends, O_CLOEXEC)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 { c.complain("pipe failed", code); return true }
+    let pid: i32 = try { Sys.sys_fork()? } catch { std.os.Errno { code } => -code }
+    if pid < 0 { c.complain("fork failed", -pid); return true }
+    if pid == 0 {
+        let _ = Sys.sys_close(ends[0])
+        for k in 0..files.len() {
+            if open[k] < 0 { continue }
+            if files.len() > 1 { let m = own(b"::::::::::::::\n"); m.push_bytes(files[k]); m.push_str("\n::::::::::::::\n"); let _ = try write_all(ends[1], m) }
+            let why = packed_out(open[k], ends[1])
+            if why == 0 || why == -32 { continue }
+            let m = own(b"\n[")
+            m.push_bytes(files[k])
+            m.push_str(": ")
+            m.push_bytes(packed_reason(why))
+            m.push_str("]\n")
+            let _ = try write_all(ends[1], m)
+        }
+        Sys.sys_exit(0)
+    }
+    let _ = Sys.sys_close(ends[1])
+    for o in open { if o > 0 { let _ = Sys.sys_close(o) } }
+    files_onto(mut c, ends[0], 0, b"-")
+    c.tool = words[0].clone()
+    if fewer { words.push(own(b"-")) }
+    c.words = move words
+    if fewer { less(mut c) } else { more(mut c) }
+}

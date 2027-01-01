@@ -94,10 +94,10 @@ pub fn cmp_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let b = p.rest[1].view_of()
     c.werr = "standard output"
     c.werr_status = 2
-    let left = cmp_open(a)
+    let left = if c.handed[0] >= 0 { c.handed[0] } else { cmp_open(a) }
     if left < 0 { return cmp_error(mut c, a, -left, opt.quiet) }
     if std.bytes.eq(a, b) && skips[0] == skips[1] { return true }
-    let right = cmp_open(b)
+    let right = if c.handed[1] >= 0 { c.handed[1] } else { cmp_open(b) }
     if right < 0 { return cmp_error(mut c, b, -right, opt.quiet) }
     let .Some(x) = file_info(left) else { return cmp_error(mut c, a, 9, opt.quiet) }
     let .Some(y) = file_info(right) else { return cmp_error(mut c, b, 9, opt.quiet) }

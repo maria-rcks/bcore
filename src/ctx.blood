@@ -19,6 +19,8 @@ priv const PIPE_BLOCK: u64 = 65536
 pub struct Ctx {
     /// The command line, the name first.
     words: Vec<std.bytes.Bytes>
+    /// Files that are open already and stand for the two operands of `cmp`.
+    handed: [i32; 2] = [-1, -1]
     /// Which tool runs, whatever name it was started by.
     tool: std.bytes.Bytes
     /// Output not yet written.

@@ -245,6 +245,35 @@ long zip_unpack(int in, u64 size, int out, int packed, u64 most, int text, u32 *
     return fail;
 }
 
+/* A gzip file from behind its first bytes `had`, which were read to see what it is, with all its members. told: the bytes that came
+ * out. 0, or BAD_ as above; what follows the last member and isn't one is BAD_SIZE. */
+long gzip_unpack(int in, const u8 *had, u64 n, int out, u64 *told) {
+    static struct un *u;
+    if (!u) u = malloc(sizeof *u);
+    if (!u) return -ENOMEM;
+    memset(u, 0, offsetof(struct un, buf));
+    u->in = in; u->out = out; u->left = u->most = ~0ull; memcpy(u->buf, had, n); u->end = n; told[0] = 0;
+    for (int first = 1;; first = 0) {
+        /* Zeros may fill up the end, as on a tape. */
+        if (!first) for (;;) { if (u->at == u->end && !un_fill(u)) return u->fail; if (u->buf[u->at]) break; u->at++; }
+        u32 a = un_bits(u, 16); if (a != 0x8b1f && !u->fail) return first ? BAD_DATA : BAD_SIZE;
+        u32 m = un_bits(u, 8), f = un_bits(u, 8); un_bits(u, 32); un_bits(u, 16);
+        if (!u->fail && (m != 8 || f & 0xe0)) return BAD_DATA;
+        if (f & 4) for (u32 k = un_bits(u, 16); k-- && !u->fail;) un_bits(u, 8);
+        for (int k = 8; k < 32; k *= 2) if (f & k) while (!u->fail && un_bits(u, 8)) { }
+        if (f & 2) un_bits(u, 16);
+        u->crc = 0; u->done = 0; u->back = 0;
+        if (!u->fail) un_all(u);
+        long fail = u->fail; if (fail > 0) u->fail = 0;
+        if (u->back & (WINDOW - 1)) un_flush(u);
+        told[0] += u->done; if (fail) return fail; if (u->fail) return u->fail;
+        u->bits >>= u->have & 7; u->have &= ~7;
+        u32 crc = un_bits(u, 32), size = un_bits(u, 32);
+        if (u->fail) return u->fail;
+        if (crc != u->crc || size != (u32)u->done) return BAD_DATA;
+    }
+}
+
 /* Packing. */
 
 enum { HASH = 32768, SYMBOLS = 16384, NEAR = 258 };
