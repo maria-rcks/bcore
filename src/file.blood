@@ -73,10 +73,11 @@ pub fn file(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             c.out.push_byte(' ')
             if w.pad { for _k in text_width(shown, utf8)..wide { c.out.push_byte(' ') } }
         }
-        if w.mime == 0 || lost { c.out.push_bytes(k.text) } else {
+        // What can't be read has no type, and that is said whatever was asked for.
+        if w.mime == 0 || k.mime.len() == 0 { c.out.push_bytes(k.text) } else {
             if w.mime != 3 { c.out.push_str(k.mime) }
-            if w.mime == 1 { c.out.push_str("; charset=") }
-            if w.mime != 2 { c.out.push_str(k.charset) }
+            if w.mime == 1 && k.charset.len() > 0 { c.out.push_str("; charset=") }
+            if w.mime != 2 { c.out.push_str(if w.mime == 3 && k.charset.len() == 0 { "binary" } else { k.charset }) }
         }
         c.out.push_byte('\n')
         c.room()
@@ -119,9 +120,10 @@ priv fn kind_named(w: KindWay, name: [u8], mut lost: bool) -> Kind needs { Sys, 
         10 => {
             let room = std.bytes.Bytes.zeroed(4097)
             let got: i64 = try { Sys.sys_readlinkat(HERE, cpath(name), mut room.slice_mut(0, 4096))? } catch { std.os.Errno { .. } => 0 }
-            kind_say(mut t, if cp_look(HERE, cpath(name), 0).code == 0 { "symbolic link to " } else { "broken symbolic link to " })
+            let whole = cp_look(HERE, cpath(name), 0).code == 0
+            kind_say(mut t, if whole { "symbolic link to " } else { "broken symbolic link to " })
             t.push_bytes(room.view_range(0, if got > 0 { got.to_u64() } else { 0 }))
-            return kind_of(t, "inode/symlink")
+            return Kind { text: move t, mime: "inode/symlink", charset: if whole { "binary" } else { "" } }
         }
         1 => { kind_say(mut t, "fifo (named pipe)"); return kind_of(t, "inode/fifo") }
         12 => { kind_say(mut t, "socket"); return kind_of(t, "inode/socket") }
@@ -144,7 +146,7 @@ priv fn kind_named(w: KindWay, name: [u8], mut lost: bool) -> Kind needs { Sys, 
         kind_say(mut t, if a.mode & 0x92 != 0 { "writable, " } else { "" })
         kind_say(mut t, if a.mode & 0x49 != 0 { "executable, " } else { "" })
         kind_say(mut t, "regular file, no read permission")
-        return kind_of(t, "application/octet-stream")
+        return kind_of(t, "")
     }
     let k = kind_read(fd, a.i.size)
     let _ = Sys.sys_close(fd)
@@ -162,7 +164,7 @@ priv fn kind_read(fd: i32, size: u64) -> Kind needs { Sys, std.os.Libc } {
         let m = own(b"ERROR: cannot read (")
         m.push_str(reason(failed))
         m.push_byte(')')
-        return kind_of(m, "application/octet-stream")
+        return kind_of(m, "")
     }
     if f.size < f.head.len() { f.size = f.head.len() }
     if f.head.len() == 0 { return kind_of(b"empty", "application/x-empty") }
@@ -296,6 +298,56 @@ priv const KIND_SIGNS: [KindSign; 60] = [
 priv fn kind_set(mut k: Kind, text: [u8], mime: str) -> bool { k.text = own(text); k.mime = mime.clone(); true }
 
 /// Everything that isn't told by its words.
+/// The kind of an OpenPGP packet, where the next one begins, and where its content does. `None` if there is none.
+priv fn kind_packet(d: [u8], at: u64) -> Option<(u64, u64, u64)> {
+    let b = kind_u(d, at, 1, true)
+    if b & 0x80 == 0 { return .None }
+    if b & 0x40 == 0 {
+        let wide: u64 = 1 << (b & 3)
+        if wide == 8 { return .None }
+        return .Some((b >> 2 & 15, at + 1 + wide + kind_u(d, at + 1, wide, true), at + 1 + wide))
+    }
+    let n = kind_u(d, at + 1, 1, true)
+    if n < 192 { .Some((b & 63, at + 2 + n, at + 2)) } else if n < 224 { .Some((b & 63, at + 3 + (n - 192 << 8) + kind_u(d, at + 2, 1, true) + 192, at + 3)) }
+    else if n == 255 { .Some((b & 63, at + 6 + kind_u(d, at + 2, 4, true), at + 6)) } else { .None }
+}
+
+/// A key as OpenPGP keeps it, and the first two things behind it.
+priv fn kind_pgp(d: [u8], mut k: Kind) -> bool needs { Sys, std.os.Libc } {
+    let .Some(first) = kind_packet(d, 0) else { return false }
+    let (tag, next, at) = first
+    let version = kind_u(d, at, 1, true)
+    if tag != 5 && tag != 6 || version < 2 || version > 6 || next - at < 8 || at + 8 > d.len() { return false }
+    let skip: u64 = if version < 4 { 7 } else if version > 4 { 9 } else { 5 }
+    let way = kind_u(d, at + skip, 1, true)
+    let known = match way { 1 => "RSA (Encrypt or Sign", 2 => "RSA (Encrypt", 3 => "RSA (Sign", 16 => "El Gamal (Encrypt", 17 => "DSA (", 18 => "ECDH", 19 => "ECDSA", 20 => "El Gamal (Encrypt or Sign", 22 => "EdDSA", 25 => "X25519", 26 => "X448", 27 => "Ed25519", 28 => "Ed448", _ => "" }
+    let t = own(if tag == 6 { "OpenPGP Public Key Version " } else { "OpenPGP Secret Key Version " })
+    t.push_u64(version)
+    kind_say(mut t, ", Created ")
+    kind_when(mut t, kind_u(d, at + 1, 4, true), b"%a %b %e %H:%M:%S %Y")
+    kind_say(mut t, ", ")
+    if known.len() == 0 { kind_say(mut t, "Unknown Algorithm ("); if way > 0 { kind_say(mut t, "0x"); for s in [4u64, 0] { let n = way >> s & 15; if s == 0 || n > 0 { t.push_byte("0123456789abcdef".byte(n)) } } } else { t.push_byte('0') }; t.push_byte(')') } else { kind_say(mut t, known) }
+    if way > 0 && way < 4 || way == 16 || way == 17 || way == 20 {
+        if way != 17 { kind_say(mut t, ", ") }
+        t.push_u64(kind_u(d, at + skip + 1, 2, true))
+        kind_say(mut t, " bits)")
+    }
+    let found: u64 = 0
+    let place = next
+    while found < 2 {
+        let .Some(p) = kind_packet(d, place) else { break }
+        let name = match p.0 { 2 => "; Signature", 13 => "; User ID", 14 => "; Public Subkey", 7 => "; Secret Subkey", 17 => "; User Attribute", _ => "" }
+        if name.len() == 0 { break }
+        kind_say(mut t, name)
+        place = p.1
+        found += 1
+    }
+    // A few bytes of anything can look like the start of a key.
+    if found == 0 && (known.len() == 0 || next > d.len()) { return false }
+    if found == 2 { kind_say(mut t, "; OpenPGP Certificate") }
+    kind_set(mut k, t, if found == 2 { "application/pgp-keys" } else { "application/octet-stream" })
+}
+
 priv fn kind_binary(f: KindFile, mut k: Kind) -> bool needs { Sys, std.os.Libc } {
     let d: [u8] = f.head
     let first = kind_u(d, 0, 4, true)
@@ -470,7 +522,14 @@ priv fn kind_binary(f: KindFile, mut k: Kind) -> bool needs { Sys, std.os.Libc }
     if kind_u(d, 1080, 2, false) == 0xef53 { k = kind_ext(d); return true }
     if kind_u(d, 510, 2, false) == 0xaa55 && (first >> 24 == 0xeb || first >> 24 == 0xe9 || first >> 24 == 0x33 || first >> 24 == 0xfa) { return kind_set(mut k, b"DOS/MBR boot sector", "application/octet-stream") }
     if kind_tar(d) { return kind_set(mut k, b"tar archive", "application/x-tar") }
-    false
+    if kind_has(d, 8, b"KBXf") && d[4] == 1 {
+        kind_num(mut t, "GPG keybox database version ", d[5].to_u64(), ", created-at ")
+        kind_when(mut t, kind_u(d, 16, 4, true), b"%a %b %e %H:%M:%S %Y")
+        kind_say(mut t, ", last-maintained ")
+        kind_when(mut t, kind_u(d, 20, 4, true), b"%a %b %e %H:%M:%S %Y")
+        return kind_set(mut k, t, "application/octet-stream")
+    }
+    kind_pgp(d, mut k)
 }
 
 /// A header of the old form of `tar`, which has nothing but its sum to know it by.

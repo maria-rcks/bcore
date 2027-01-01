@@ -6,7 +6,7 @@ found.py OURS ORIGINALS [--only WORDS] [-v]      Needs strace, bash and room in 
 import argparse, fcntl, os, resource, shutil, signal, subprocess, sys, tempfile, time
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument("ours"); ap.add_argument("originals"); ap.add_argument("--only"); ap.add_argument("-v", action="store_true"); a = ap.parse_args()
 top = tempfile.mkdtemp(prefix="bt-found-", dir="/dev/shm"); os.chdir(top); WHO = {"gnu": os.path.abspath(a.originals), "ours": top + "/bin"}; os.mkdir("bin")
-for t in "cat cp mv ln du df ls shred split rmdir head tail seq sort uniq expr md5sum sha1sum sha256sum sha384sum sha512sum b2sum true".split(): os.symlink(os.path.abspath(a.ours), "bin/" + t)
+for t in "cat cp mv ln du df ls shred split rmdir file head tail seq sort uniq expr md5sum sha1sum sha256sum sha384sum sha512sum b2sum true".split(): os.symlink(os.path.abspath(a.ours), "bin/" + t)
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}; EXAMPLES = []; LOCALES = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.lower().replace("-", "").split()
 def example(name): return lambda f: EXAMPLES.append((name, f))
 def limits(**k):
@@ -82,6 +82,17 @@ def _(w):
     """)
     if os.geteuid() == 0: got += scenes(w, "mkdir -p a/b/c; mount --bind a a/b/c || exit 9; du a > /dev/null; echo $?; umount a/b/c")
     return got
+
+@example("file says what it can't read, and knows keys")
+def _(w):
+    if not os.path.exists(WHO["gnu"] + "/file"): return []
+    key = lambda way, tag=0x99: bytes([tag, 1, 13, 4, 0x65, 0x53, 0xf1, 0, way, 8, 0]) + b"\x91" * 256 + b"\0\x11\1\0\1"; user = b"\xb4\5t <t>"; sign = b"\x88\4\4\x13\1\x08"
+    for name, data in {"rsa": key(1) + user + sign, "dsa": key(17) + sign + sign, "ec": key(22) + user + sign, "secret": key(1, 0x95) + user + sign, "sub": key(1) + b"\xb8\1\4" + user, "user": key(1) + user, "alone": key(1)}.items(): write("key-" + name, data)
+    got = [run(w, ["file", *o, "key-" + n]) for o in ([], ["-i"], ["--mime-type"]) for n in ("rsa", "dsa", "ec", "secret", "sub", "user", "alone")]
+    write("closed", b"text\n"); os.chmod("closed", 0)
+    if not os.path.lexists("nowhere"): os.symlink("gone", "nowhere")
+    drop = (lambda: os.setuid(65534)) if os.geteuid() == 0 else None; os.chmod(top, 0o755)
+    return got + [run(w, ["file", *o, n], drop) for o in ([], ["-i"], ["--mime-type"], ["--mime-encoding"], ["-L", "-i"]) for n in ("closed", "nowhere") if (o, n) != (["--mime-encoding"], "nowhere")]
 
 @example("head and tail find the last 20 lines across an 8 KiB boundary")
 def _(w):
