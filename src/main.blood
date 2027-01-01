@@ -10,7 +10,7 @@ priv fn truth(mut c: Ctx, status: u8) -> bool needs { Sys, std.os.Libc } {
 }
 
 /// Every name this program answers to, with a space around each.
-priv const MAIN_NAMES: str = " [ arch b2sum base32 base64 basename basenc cat chcon chgrp chmod chown chroot cksum cmp column comm cp csplit cut date dd df dir dircolors dirname dnsdomainname domainname du echo env expand expr factor false fmt fold groups head hostid hostname id install join less link ln logname ls md5sum mkdir mkfifo mknod mktemp more mv nice nisdomainname nl nohup nproc numfmt od paste pathchk pinky pr printenv printf ptx pwd readlink realpath rev rm rmdir runcon seq sha1sum sha224sum sha256sum sha384sum sha512sum shasum shred shuf sleep sort split stat stdbuf stty sum sync tac tail tee test timeout touch tr true truncate tsort tty uname unexpand uniq unlink users vdir wc which who whoami xargs xxd yes ypdomainname "
+priv const MAIN_NAMES: str = " [ arch b2sum base32 base64 basename basenc cat chcon chgrp chmod chown chroot cksum cmp column comm cp csplit cut date dd df dir dircolors dirname dnsdomainname domainname du echo env expand expr factor false fmt fold getopt groups head hostid hostname id install join less link ln logname ls md5sum mkdir mkfifo mknod mktemp more mv nice nisdomainname nl nohup nproc numfmt od paste pathchk pinky pr printenv printf ptx pwd readlink realpath rev rm rmdir runcon seq sha1sum sha224sum sha256sum sha384sum sha512sum shasum shred shuf sleep sort split stat stdbuf stty sum sync tac tail tee test timeout touch tr tree true truncate tsort tty uname unexpand uniq unlink users vdir wc which who whoami xargs xxd yes ypdomainname "
 
 pub fn main() -> u8 {
     provide { std.sys.Host, Sys, std.os.Libc } {
@@ -131,6 +131,7 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "false" => truth(mut c, 1)
         "fmt" => fmt(mut c)
         "fold" => fold(mut c)
+        "getopt" => getopt(mut c)
         "groups" => groups(mut c)
         "head" => head(mut c)
         "hostid" => hostid(mut c)
@@ -195,6 +196,7 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "timeout" => timeout(mut c)
         "touch" => touch(mut c)
         "tr" => tr(mut c)
+        "tree" => tree(mut c)
         "true" => truth(mut c, 0)
         "truncate" => truncate(mut c)
         "tsort" => tsort(mut c)

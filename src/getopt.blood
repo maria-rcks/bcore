@@ -1,0 +1,247 @@
+/// `getopt`: takes a command line apart for a shell script.
+namespace bcore
+
+priv const GETOPT_HELP: str = "Usage: getopt OPTSTRING [WORD]...\n       getopt [OPTION]... [--] OPTSTRING [WORD]...\n       getopt [OPTION]... -o OPTSTRING [OPTION]... [--] [WORD]...\nPut the options in the WORDs first, each on its own, and quote them for a shell.\n\n  -a, --alternative  long options may begin with a single -\n  -l, --longoptions=NAMES  the long options, with commas between; a : behind one means that it has a value, :: that it may have one\n  -n, --name=NAME  who complains about the WORDs\n  -o, --options=OPTSTRING  the letters, with the same colons; a + in front stops at the first other word, a - keeps the order\n  -q, --quiet  no complaints about the WORDs; -Q, --quiet-output  nothing else either\n  -s, --shell=SHELL  quote for sh, bash, csh or tcsh\n  -T, --test  only end with status 4; -u, --unquoted  no quotes\n  -h, --help; -V, --version\n"
+
+priv struct GetoptLong { name: std.bytes.Bytes, takes: u8 }
+
+priv struct Getopt {
+    shorts: std.bytes.Bytes = std.bytes.Bytes.new(), longs: Vec<GetoptLong> = [], name: std.bytes.Bytes
+    single: bool = false, quiet: bool = false, silent: bool = false, quotes: bool = true, csh: bool = false
+    status: u8 = 0, out: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn getopt(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "options", takes: .Value, id: 'o' },
+        Long { name: "longoptions", takes: .Value, id: 'l' },
+        Long { name: "quiet", takes: .Nothing, id: 'q' },
+        Long { name: "quiet-output", takes: .Nothing, id: 'Q' },
+        Long { name: "shell", takes: .Value, id: 's' },
+        Long { name: "test", takes: .Nothing, id: 'T' },
+        Long { name: "unquoted", takes: .Nothing, id: 'u' },
+        Long { name: "help", takes: .Nothing, id: 'h' },
+        Long { name: "alternative", takes: .Nothing, id: 'a' },
+        Long { name: "name", takes: .Value, id: 'n' },
+        Long { name: "version", takes: .Nothing, id: 'V' },
+    ]
+    let g = Getopt { name: c.words[0].clone() }
+    c.werr_status = 3
+    let old = env_get("GETOPT_COMPATIBLE\0") is .Some(_)
+    if c.words.len() < 2 {
+        if old { c.put(b" --\n"); return true }
+        return usage(mut c, "missing optstring argument", 2)
+    }
+    let rest: Vec<std.bytes.Bytes> = []
+    let first = c.words[1].clone()
+    let given = false
+    let modern = !old && first.len() > 0 && first.byte(0) == '-'
+    if !modern {
+        g.quotes = false
+        rest = c.words[1..].to_vec()
+    } else {
+        let shorts: [u8] = b"+ao:l:n:qQs:TuhV"
+        let p = demand_part(c, 1, shorts, longs)
+        for h in p.hits {
+            let v = h.value.clone() ?? std.bytes.Bytes.new()
+            match h.id {
+                'a' => { g.single = true }
+                'o' => { g.shorts = move v; given = true }
+                'l' => { getopt_longs(mut g, v) }
+                'n' => { g.name = move v }
+                'q' => { g.quiet = true }
+                'Q' => { g.silent = true }
+                's' => {
+                    g.csh = std.bytes.eq(v, b"csh") || std.bytes.eq(v, b"tcsh")
+                    if !g.csh && !std.bytes.eq(v, b"sh") && !std.bytes.eq(v, b"bash") { return usage(mut c, "unknown shell after -s or --shell argument", 2) }
+                }
+                'T' => { c.status = 4; return true }
+                'u' => { g.quotes = false }
+                'V' => { c.put(b"getopt (bcore), the enhanced one\n"); return true }
+                _ => { c.put(GETOPT_HELP); return true }
+            }
+        }
+        if p.broken { return refuse(mut c, 1, shorts, longs, GETOPT_HELP, 2) }
+        rest = p.rest.clone()
+    }
+    if !given {
+        if rest.len() == 0 { return usage(mut c, "missing optstring argument", 2) }
+        let t = rest[0].clone()
+        rest = rest[1..].to_vec()
+        let k: u64 = 0
+        while !modern && k < t.len() && (t.byte(k) == '-' || t.byte(k) == '+') { k += 1 }
+        g.shorts = own(t.view_range(k, t.len()))
+    }
+    getopt_sort(mut g, rest)
+    c.status = g.status
+    if !g.silent { c.put(g.out); c.put(b"\n") }
+    true
+}
+
+/// Names with commas or blanks between.
+priv fn getopt_longs(mut g: Getopt, v: [u8]) {
+    let i: u64 = 0
+    while i < v.len() {
+        let end = i
+        while end < v.len() && v[end] != ',' && v[end] != ' ' && v[end] != '\t' && v[end] != '\n' { end += 1 }
+        let to = end
+        let takes: u8 = 0
+        while to > i && takes < 2 && v[to - 1] == ':' { to -= 1; takes += 1 }
+        if end > i { g.longs.push(GetoptLong { name: own(v[i..to]), takes }) }
+        i = end + 1
+    }
+}
+
+priv fn getopt_wrong(mut g: Getopt, text: [u8]) needs { Sys, std.os.Libc } {
+    g.status = 1
+    if g.quiet { return }
+    let m = g.name.clone()
+    m.push_str(": ")
+    m.push_bytes(text)
+    m.push_byte('\n')
+    let _ = try write_all(2, m)
+}
+
+/// How a letter is listed: 0 without a value, 1 with one, 2 with one that may be missing, 3 for `W;`, and 9 if it isn't.
+priv fn getopt_takes(shorts: [u8], id: u8) -> u8 {
+    if id == ':' || id == ';' { return 9 }
+    let from: u64 = if shorts.len() > 0 && (shorts[0] == '+' || shorts[0] == '-') { 1 } else { 0 }
+    for i in from..shorts.len() {
+        if shorts[i] != id { continue }
+        if id == 'W' && i + 1 < shorts.len() && shorts[i + 1] == ';' { return 3 }
+        if i + 1 < shorts.len() && shorts[i + 1] == ':' { return if i + 2 < shorts.len() && shorts[i + 2] == ':' { 2 } else { 1 } }
+        return 0
+    }
+    9
+}
+
+/// Whether a sign is anywhere in the list, even as a colon.
+priv fn getopt_has(shorts: [u8], id: u8) -> bool {
+    let from: u64 = if shorts.len() > 0 && (shorts[0] == '+' || shorts[0] == '-') { 1 } else { 0 }
+    std.bytes.find_byte(shorts, from, shorts.len(), id) < shorts.len()
+}
+
+priv fn getopt_sort(mut g: Getopt, words: Vec<std.bytes.Bytes>) needs { Sys, std.os.Libc } {
+    let shorts = g.shorts.clone()
+    if env_get("POSIXLY_CORRECT\0") is .Some(_) && !std.bytes.starts_with(shorts, b"+") { shorts = own(b"+"); shorts.push_bytes(g.shorts) }
+    let way: u8 = if shorts.len() > 0 && (shorts.byte(0) == '+' || shorts.byte(0) == '-') { shorts.byte(0) } else { 0 }
+    // A colon in front means that the script complains itself.
+    if shorts.len() > (if way == 0 { 0 } else { 1 }) && shorts.byte(if way == 0 { 0 } else { 1 }) == ':' { g.quiet = true }
+    let others: Vec<std.bytes.Bytes> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if w.len() < 2 || w.byte(0) != '-' {
+            if way == '-' { getopt_value(mut g, w); continue }
+            others.push(move w)
+            if way == '+' { break }
+            continue
+        }
+        if std.bytes.eq(w, b"--") { break }
+        let double = w.byte(1) == '-'
+        // With one dash it is a long name only if it can't be a single letter.
+        if double || g.single && (w.len() > 2 || !getopt_has(shorts, w.byte(1))) {
+            let from: u64 = if double { 2 } else { 1 }
+            if getopt_long(mut g, w.view_range(0, from), w.view_range(from, w.len()), words, mut i, double || !getopt_has(shorts, w.byte(1))) { continue }
+        }
+        let k: u64 = 1
+        while k < w.len() {
+            let id = w.byte(k)
+            k += 1
+            let takes = getopt_takes(shorts, id)
+            // The library's sign for a wrong letter.
+            if id == '?' && takes == 0 { g.status = 1; continue }
+            if takes == 9 {
+                let m = own(b"invalid option -- '")
+                m.push_byte(id)
+                m.push_byte('\'')
+                getopt_wrong(mut g, m)
+                continue
+            }
+            let value = std.bytes.Bytes.new()
+            if takes > 0 {
+                value = own(w.view_range(k, w.len()))
+                if value.len() == 0 && takes != 2 {
+                    if i >= words.len() {
+                        let m = own(b"option requires an argument -- '")
+                        m.push_byte(id)
+                        m.push_byte('\'')
+                        getopt_wrong(mut g, m)
+                        break
+                    }
+                    value = words[i].clone()
+                    i += 1
+                }
+                k = w.len()
+            }
+            if takes == 3 { let _ = getopt_long(mut g, b"-W ", value, words, mut i, true); continue }
+            g.out.push_str(" -")
+            g.out.push_byte(id)
+            if takes > 0 { getopt_value(mut g, value) }
+        }
+    }
+    g.out.push_str(" --")
+    for o in others { getopt_value(mut g, o) }
+    for k in i..words.len() { getopt_value(mut g, words[k]) }
+}
+
+/// A long option. False if it is none and may still be letters, which is only so if `must` is false.
+priv fn getopt_long(mut g: Getopt, dashes: [u8], text: [u8], words: Vec<std.bytes.Bytes>, mut i: u64, must: bool) -> bool needs { Sys, std.os.Libc } {
+    let eq = std.bytes.find_byte(text, 0, text.len(), '=')
+    let name: [u8] = text[..eq]
+    let found: Option<u64> = .None
+    let many = false
+    for k in 0..g.longs.len() {
+        if !std.bytes.starts_with(g.longs[k].name, name) { continue }
+        if g.longs[k].name.len() == name.len() { found = .Some(k); many = false; break }
+        if found.is_some() { many = true } else { found = .Some(k) }
+    }
+    let m = own(b"option '")
+    if many {
+        m.push_bytes(dashes)
+        m.push_bytes(text)
+        m.push_str("' is ambiguous; possibilities:")
+        for l in g.longs { if std.bytes.starts_with(l.name, name) { m.push_str(" '"); m.push_bytes(dashes); m.push_bytes(l.name); m.push_byte('\'') } }
+        getopt_wrong(mut g, m)
+        return true
+    }
+    let .Some(k) = found else {
+        if !must { return false }
+        m = own(b"unrecognized option '")
+        m.push_bytes(dashes)
+        m.push_bytes(text)
+        m.push_byte('\'')
+        getopt_wrong(mut g, m)
+        return true
+    }
+    let l = g.longs[k].name.clone()
+    let takes = g.longs[k].takes
+    let value: Option<std.bytes.Bytes> = if eq < text.len() { .Some(own(text[eq + 1..])) } else { .None }
+    m.push_bytes(dashes)
+    m.push_bytes(l)
+    if takes == 0 && value.is_some() { m.push_str("' doesn't allow an argument"); getopt_wrong(mut g, m); return true }
+    if takes == 1 && value.is_none() {
+        if i >= words.len() { m.push_str("' requires an argument"); getopt_wrong(mut g, m); return true }
+        value = .Some(words[i].clone())
+        i += 1
+    }
+    g.out.push_str(" --")
+    g.out.push_bytes(l)
+    if takes > 0 { getopt_value(mut g, value ?? std.bytes.Bytes.new()) }
+    true
+}
+
+priv fn getopt_value(mut g: Getopt, v: [u8]) {
+    g.out.push_byte(' ')
+    if !g.quotes { g.out.push_bytes(v); return }
+    g.out.push_byte('\'')
+    for b in v {
+        if b == '\'' { g.out.push_str("'\\''") }
+        else if g.csh && b == '\\' { g.out.push_str("\\\\") }
+        else if g.csh && b == '\n' { g.out.push_str("\\n") }
+        else if g.csh && (b == '!' || std.bytes.is_space(b)) { g.out.push_str("'\\"); g.out.push_byte(b); g.out.push_byte('\'') }
+        else { g.out.push_byte(b) }
+    }
+    g.out.push_byte('\'')
+}

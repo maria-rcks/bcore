@@ -1,0 +1,812 @@
+/// `tree`: folders and what is in them, drawn as a tree, or as JSON or XML.
+namespace bcore
+
+priv const TREE_HELP: str = "Usage: tree [OPTION]... [DIRECTORY]...\nDraw what is in each DIRECTORY, or in the one at hand, and below it.\n\n  -a  hidden files too; -d  only folders; -f  whole paths; -i  no lines; -l  follow links to folders\n  -L N  at most N levels; -x  stay on one disk; --filelimit N  don't open folders with more entries\n  -P PATTERN  only files that fit it, -I PATTERN  none that fit it; * ? [...] ** and | between two; a / at the end is for folders\n  --matchdirs  -P counts for folders too; --ignore-case; --prune  no empty folders\n  --gitignore, --gitfile FILE  leave out what git ignores\n  -p -u -g -s  rights, owner, group and size; -h, --si  short sizes; --du  folders with all in them\n  -D  last change, --timefmt FORMAT; --inodes, --device; --metafirst  these in front\n  -F  a mark for the kind; -q  ? for odd letters, -N  odd letters as they are, -Q  quotes\n  -t -c -v -U -r, --sort NAME  order: mtime, ctime, version, none, backwards; size, name\n  --dirsfirst, --filesfirst\n  -n, -C  without or with color; -A, -S, --charset NAME  other lines\n  -J, -X  JSON or XML; -o FILE  write there; --noreport  no count at the end\n  --fromfile  read paths from the files named instead, . for standard input\n"
+
+@derive(Copy, Eq)
+priv enum TreeForm { Text, Json, Xml }
+
+@derive(Copy, Eq)
+priv enum TreeOrder { Name, Version, Size, Changed, Status, Off }
+
+priv struct TreeRule { text: std.bytes.Bytes, base: std.bytes.Bytes, not: bool = false, folders: bool = false, rooted: bool = false }
+
+priv struct TreeNode {
+    name: std.bytes.Bytes, a: CpLook, to: CpLook, link: std.bytes.Bytes = std.bytes.Bytes.new()
+    kids: Vec<TreeNode> = [], read: bool = false, trouble: std.bytes.Bytes = std.bytes.Bytes.new(), size: u64 = 0, free: bool = false, status: i64 = 0, top: bool = false
+}
+
+priv fn TreeNode.folder(n: TreeNode) -> bool { n.a.folder() || n.a.link() && n.to.folder() }
+
+/// A kind or a pattern, and its color.
+priv struct TreeShade { key: std.bytes.Bytes, code: std.bytes.Bytes }
+
+priv const TREE_USUAL: str = "no=00:fi=00:di=01;34:ln=01;36:pi=40;33:so=01;35:bd=40;33;01:cd=40;33;01:or=40;31;01:ex=01;32"
+
+priv struct Tree {
+    all: bool = false, only: bool = false, full: bool = false, flat: bool = false, follow: bool = false, depth: u64 = std.u64.MAX, one: bool = false, limit: u64 = std.u64.MAX
+    want: Vec<std.bytes.Bytes> = [], without: Vec<std.bytes.Bytes> = [], dirs: bool = false, loose: bool = false, prune: bool = false
+    git: bool = false, rules: Vec<TreeRule> = []
+    rights: bool = false, user: bool = false, group: bool = false, sizes: bool = false, human: u64 = 0, sum: bool = false, dates: bool = false, shape: std.bytes.Bytes = std.bytes.Bytes.new()
+    inodes: bool = false, device: bool = false, early: bool = false, marks: bool = false, odd: u8 = 0, quote: bool = false
+    order: TreeOrder = .Name, back: bool = false, first: u8 = 0, color: u8 = 0, lines: u8 = 0, form: TreeForm = .Text, out: Option<std.bytes.Bytes> = .None
+    charset: std.bytes.Bytes = std.bytes.Bytes.new(), report: bool = true, listed: bool = false, utf8: bool = false, status: bool = false
+    users: Vec<IdEntry> = [], groups: Vec<IdEntry> = [], zone: Zone, now: i64 = 0, shades: Vec<TreeShade> = []
+    seen: Set<FileId> = Set.new(), disk: u64 = 0, folders: u64 = 0, files: u64 = 0, bytes: u64 = 0
+}
+
+pub fn tree(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let t = Tree { zone: zone_load(env_get("TZ\0")), utf8: utf8_locale() ?? false }
+    t.lines = if t.utf8 { 'u' } else { 'a' }
+    let longs = [
+        Long { name: "filelimit", takes: .Value, id: 1 }, Long { name: "charset", takes: .Value, id: 2 }, Long { name: "timefmt", takes: .Value, id: 3 }, Long { name: "sort", takes: .Value, id: 4 },
+        Long { name: "gitfile", takes: .Value, id: 5 }, Long { name: "inodes", takes: .Nothing, id: 6 }, Long { name: "device", takes: .Nothing, id: 7 }, Long { name: "noreport", takes: .Nothing, id: 8 },
+        Long { name: "dirsfirst", takes: .Nothing, id: 9 }, Long { name: "filesfirst", takes: .Nothing, id: 10 }, Long { name: "si", takes: .Nothing, id: 11 }, Long { name: "du", takes: .Nothing, id: 12 },
+        Long { name: "prune", takes: .Nothing, id: 13 }, Long { name: "ignore-case", takes: .Nothing, id: 14 }, Long { name: "matchdirs", takes: .Nothing, id: 15 }, Long { name: "metafirst", takes: .Nothing, id: 16 },
+        Long { name: "gitignore", takes: .Nothing, id: 17 }, Long { name: "fromfile", takes: .Nothing, id: 18 }, Long { name: "help", takes: .Nothing, id: 19 }, Long { name: "version", takes: .Nothing, id: 20 },
+    ]
+    let .Some(p) = demand(mut c, 1, b"adfilxqNQpugshDFvtcUrASnCJXL:P:I:o:", longs, TREE_HELP, 1) else { return true }
+    for h in p.hits {
+        let v = h.value.clone() ?? std.bytes.Bytes.new()
+        match h.id {
+            1 => { t.limit = count_of(v) ?? std.u64.MAX; if t.limit == 0 { t.limit = std.u64.MAX } }
+            2 => { if t.lines != 'A' { t.lines = tree_lines(v) }; t.charset = move v }
+            3 => { t.dates = true; t.shape = move v }
+            4 => { let .Some(k) = choice(mut c, v, ["name", "version", "size", "mtime", "ctime", "none"], "--sort", 1) else { return true }; t.order = [TreeOrder.Name, .Version, .Size, .Changed, .Status, .Off][k] }
+            5 => { t.git = true; tree_rules(mut t, v, b"") }
+            6 => t.inodes = true
+            7 => t.device = true
+            8 => t.report = false
+            9 => t.first = 'd'
+            10 => t.first = 'f'
+            11 => { t.sizes = true; t.human = 1000 }
+            12 => { t.sizes = true; t.sum = true }
+            13 => t.prune = true
+            14 => t.loose = true
+            15 => t.dirs = true
+            16 => t.early = true
+            17 => t.git = true
+            18 => t.listed = true
+            19 => { c.put(TREE_HELP); return true }
+            20 => { c.put(b"tree (bcore)\n"); return true }
+            'L' => { t.depth = count_of(v.view_range(0, lines_digits(v, 0))) ?? 0; if t.depth == 0 { c.complain("Invalid level, must be greater than 0.", 0); return true } }
+            'P' => t.want.push(move v)
+            'I' => t.without.push(move v)
+            'o' => t.out = .Some(move v)
+            'a' => t.all = true
+            'd' => t.only = true
+            'f' => t.full = true
+            'i' => t.flat = true
+            'l' => t.follow = true
+            'x' => t.one = true
+            'q' => { if t.odd == 0 { t.odd = 'q' } }
+            'N' => t.odd = 'N'
+            'Q' => t.quote = true
+            'p' => t.rights = true
+            'u' => t.user = true
+            'g' => t.group = true
+            's' => t.sizes = true
+            'h' => { t.sizes = true; if t.human == 0 { t.human = 1024 } }
+            'D' => t.dates = true
+            'F' => t.marks = true
+            'v' => t.order = .Version
+            't' => t.order = .Changed
+            'c' => { t.order = .Status; t.status = true }
+            'U' => t.order = .Off
+            'r' => t.back = true
+            'A' => t.lines = 'A'
+            'S' => { if t.lines != 'A' { t.lines = 'S' }; t.charset = own(b"IBM437") }
+            'n' => { if t.color != 'C' { t.color = 'n' } }
+            'C' => t.color = 'C'
+            'J' => t.form = .Json
+            _ => t.form = .Xml
+        }
+    }
+    let tops = p.rest.clone()
+    if tops.len() == 0 { tops.push(own(b".")) }
+    if t.user { local_entries(mut c, mut t.users, false) }
+    if t.group { local_entries(mut c, mut t.groups, true) }
+    if t.dates { let now = std.os.Timespec { sec: 0, nsec: 0 }; let _ = clock_now(0, mut now); t.now = now.sec }
+    if t.out is .Some(name) {
+        let fd = files_open(HERE, name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0x1b6)
+        if fd < 0 { c.complain(ending(named("invalid filename ", name), ""), 0); return true }
+        files_onto(mut c, fd, 1, name)
+    }
+    tree_colors(mut c, mut t)
+    if t.form == .Json { c.out.push_byte('['); if !t.flat { c.out.push_byte('\n') } }
+    if t.form == .Xml {
+        c.out.push_str("<?xml version=\"1.0\"")
+        if t.charset.len() > 0 || t.utf8 { c.out.push_str(" encoding=\""); if t.charset.len() > 0 { c.out.push_bytes(t.charset) } else { c.out.push_str("UTF-8") }; c.out.push_byte('"') }
+        c.out.push_str("?>"); tree_line(mut c, t); c.out.push_str("<tree>"); tree_line(mut c, t) }
+    for k in 0..tops.len() { tree_top(mut c, mut t, tops[k], k + 1 == tops.len()) }
+    tree_end(mut c, t)
+    true
+}
+
+/// `-i` leaves out the line ends of JSON and XML.
+priv fn tree_line(mut c: Ctx, t: Tree) { if !t.flat { c.out.push_byte('\n') } }
+
+priv fn tree_lines(v: [u8]) -> u8 {
+    let low = std.bytes.Bytes.new()
+    for b in v { low.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    match low.to_str() ?? "" { "utf-8" | "utf8" => 'u', "ibm437" => 'S', "latin1" | "iso-8859-1" | "iso8859-1" => 'm', _ => 'a' }
+}
+
+/// Colors come from the variables `ls` has as well, and on a terminal only if one of them is set.
+priv fn tree_colors(mut c: Ctx, mut t: Tree) needs { Sys, std.os.Libc } {
+    if t.color == 'n' || t.form != .Text { return }
+    if (env_get("TERM\0") ?? std.bytes.Bytes.new()).len() == 0 { return }
+    let own_ = env_get("TREE_COLORS\0")
+    let set = own_ is .Some(_) || env_get("LS_COLORS\0") is .Some(_)
+    if t.color != 'C' {
+        if env_get("NO_COLOR\0") is .Some(v) && v.len() > 0 { return }
+        if env_get("CLICOLOR_FORCE\0") is .None && !(Sys.sys_isatty(1) == 1 && set) { return }
+    }
+    let text = if own_ is .Some(v) { v.clone() } else { env_get("LS_COLORS\0") ?? std.bytes.Bytes.new() }
+    if text.len() == 0 { text = own(TREE_USUAL) }
+    t.shades = tree_shades(text)
+}
+
+priv fn tree_shades(text: [u8]) -> Vec<TreeShade> {
+    let all: Vec<TreeShade> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let end = std.bytes.find_byte(text, i, text.len(), ':')
+        let eq = std.bytes.find_byte(text, i, end, '=')
+        if eq < end && eq > i { all.push(TreeShade { key: own(text[i..eq]), code: own(text[eq + 1..end]) }) }
+        i = end + 1
+    }
+    all
+}
+
+priv fn tree_shade(t: Tree, key: str) -> std.bytes.Bytes {
+    for x in t.shades { if std.bytes.eq(x.key, key) { return x.code.clone() } }
+    std.bytes.Bytes.new()
+}
+
+/// The color of a file, or of what a link leads to.
+priv fn tree_color(t: Tree, name: [u8], a: CpLook, to: Option<CpLook>) -> std.bytes.Bytes {
+    if t.shades.len() == 0 { return std.bytes.Bytes.new() }
+    let code = std.bytes.Bytes.new()
+    if a.code != 0 { code = tree_shade(t, "mi"); return if code.len() > 0 { code } else { tree_shade(t, "no") } }
+    match a.kind() {
+        10 => {
+            if to is .Some(end) {
+                if end.code != 0 { code = tree_shade(t, "or"); if code.len() > 0 { return code } }
+                code = tree_shade(t, "ln")
+                if std.bytes.eq(code, b"target") { return if end.code == 0 { tree_color(t, name, end, .None) } else { std.bytes.Bytes.new() } }
+            }
+            return code
+        }
+        4 => {
+            if a.mode & 0x202 == 0x202 { code = tree_shade(t, "tw") } else if a.mode & 2 != 0 { code = tree_shade(t, "ow") } else if a.mode & 0x200 != 0 { code = tree_shade(t, "st") }
+            return if code.len() > 0 { code } else { tree_shade(t, "di") }
+        }
+        1 => { return tree_shade(t, "pi") }
+        12 => { return tree_shade(t, "so") }
+        6 => { return tree_shade(t, "bd") }
+        2 => { return tree_shade(t, "cd") }
+        _ => {}
+    }
+    if a.mode & 0x800 != 0 { code = tree_shade(t, "su") } else if a.mode & 0x400 != 0 { code = tree_shade(t, "sg") }
+    if code.len() == 0 && a.mode & 0x49 != 0 { code = tree_shade(t, "ex") }
+    if code.len() > 0 { return code }
+    for x in t.shades { if x.key.len() > 1 && x.key.byte(0) == '*' && std.bytes.ends_with(name, x.key.view_range(1, x.key.len())) { return x.code.clone() } }
+    code = tree_shade(t, "fi")
+    if code.len() > 0 { code } else { tree_shade(t, "no") }
+}
+
+// Which files.
+
+/// Whether a pattern fits. `*` and `?` don't pass a `/`, `**` does.
+priv fn tree_fits(p: [u8], text: [u8], loose: bool) -> bool {
+    let i: u64 = 0
+    let k: u64 = 0
+    // Where to go on if a star has to take one more.
+    let star: Option<u64> = .None
+    let held: u64 = 0
+    let wide = false
+    loop {
+        if i < p.len() && p[i] == '*' {
+            wide = i + 1 < p.len() && p[i + 1] == '*'
+            while i < p.len() && p[i] == '*' { i += 1 }
+            // `**/` may stand for nothing at all.
+            if wide && i < p.len() && p[i] == '/' && tree_fits(p[i + 1..], text[k..], loose) { return true }
+            star = .Some(i)
+            held = k
+            continue
+        }
+        if k == text.len() { return i == p.len() }
+        let fits = false
+        let next = i + 1
+        if i < p.len() {
+            let b = text[k]
+            if p[i] == '?' { fits = b != '/' } else if p[i] == '[' {
+                let n = i + 1
+                let not = n < p.len() && (p[n] == '^' || p[n] == '!')
+                if not { n += 1 }
+                let any = false
+                let from = n
+                while n < p.len() && (p[n] != ']' || n == from) {
+                    let low = p[n]
+                    let high = low
+                    if n + 2 < p.len() && p[n + 1] == '-' && p[n + 2] != ']' { high = p[n + 2]; n += 2 }
+                    if b >= low && b <= high || loose && (tree_low(b) >= tree_low(low) && tree_low(b) <= tree_low(high)) { any = true }
+                    n += 1
+                }
+                fits = any != not && b != '/' && n < p.len()
+                next = n + 1
+            } else {
+                let at = if p[i] == '\\' && i + 1 < p.len() { i + 1 } else { i }
+                fits = p[at] == b || loose && tree_low(p[at]) == tree_low(b)
+                next = at + 1
+            }
+        }
+        if fits { i = next; k += 1; continue }
+        let .Some(s) = star else { return false }
+        if held >= text.len() || text[held] == '/' && !wide { return false }
+        held += 1
+        k = held
+        i = s
+        continue()
+    }
+}
+
+priv fn tree_low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Whether one of the patterns fits, each of which can have several with `|` between.
+priv fn tree_any(t: Tree, all: Vec<std.bytes.Bytes>, name: [u8], folder: bool) -> bool {
+    for p in all {
+        let i: u64 = 0
+        while i <= p.len() {
+            let end = std.bytes.find_byte(p, i, p.len(), '|')
+            let to = end
+            let only = to > i && p.byte(to - 1) == '/'
+            if only { to -= 1 }
+            if (!only || folder) && tree_fits(p.view_range(i, to), name, t.loose) { return true }
+            i = end + 1
+        }
+    }
+    false
+}
+
+priv fn tree_rules(mut t: Tree, file: [u8], base: [u8]) needs { Sys, std.os.Libc } {
+    let fd = files_open(HERE, file, O_RDONLY | O_CLOEXEC, 0)
+    if fd < 0 { return }
+    let all = std.bytes.Bytes.new()
+    let n: u64 = 1
+    while n > 0 { n = try { fill_more(mut all, fd, 65536)? } catch { std.os.Errno { .. } => 0 } }
+    let _ = Sys.sys_close(fd)
+    let i: u64 = 0
+    while i < all.len() {
+        let end = std.bytes.find_byte(all, i, all.len(), '\n')
+        let w = all.view_range(i, end)
+        i = end + 1
+        let to = w.len()
+        while to > 0 && (w[to - 1] == ' ' || w[to - 1] == '\r' || w[to - 1] == '\t') && !(to > 1 && w[to - 2] == '\\') { to -= 1 }
+        let from: u64 = 0
+        if to == 0 || w[0] == '#' { continue }
+        let r = TreeRule { text: std.bytes.Bytes.new(), base: own(base) }
+        if w[0] == '!' { r.not = true; from = 1 }
+        if to > from && w[to - 1] == '/' { r.folders = true; to -= 1 }
+        r.rooted = std.bytes.find_byte(w, from, to, '/') < to
+        if to > from && w[from] == '/' { from += 1 }
+        r.text = own(w[from..to])
+        if to > from { t.rules.push(move r) }
+    }
+}
+
+/// What the rules of git say: the last one that fits decides.
+priv fn tree_ignored(t: Tree, path: [u8], name: [u8], folder: bool) -> bool {
+    let k = t.rules.len()
+    while k > 0 {
+        k -= 1
+        let r = t.rules[k]
+        if r.folders && !folder || !std.bytes.starts_with(path, r.base) { continue }
+        if tree_fits(r.text, if r.rooted { path[r.base.len()..] } else { name }, t.loose) { return !r.not }
+    }
+    false
+}
+
+/// Reads a folder. `path` is its name with a slash behind it. `free` is a folder whose name fitted, so that all in it is shown.
+priv fn tree_read(mut c: Ctx, mut t: Tree, path: [u8], free: bool) -> Result<Vec<TreeNode>, i32> needs { Sys, std.os.Libc } {
+    let fd = files_open(HERE, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+    if fd < 0 { return .Err(-fd) }
+    let batch = std.bytes.Bytes.new()
+    let names = files_names(fd, mut batch)
+    let all: Vec<TreeNode> = []
+    if t.git {
+        let f = own(path)
+        f.push_str(".gitignore")
+        tree_rules(mut t, f, path)
+    }
+    for n in names.all {
+        let name = names.text.view_range(n.at, n.end - 1)
+        if !t.all && name[0] == '.' { continue }
+        let text = names.text.view_range(n.at, n.end)
+        let a = cp_look(fd, text, NO_FOLLOW)
+        if a.code != 0 { continue }
+        let node = TreeNode { name: own(name), a, to: a, size: a.i.size }
+        if t.status || t.order == .Status { node.status = du_changed(fd, text, false).0 }
+        if a.link() {
+            node.to = cp_look(fd, text, 0)
+            let room = std.bytes.Bytes.zeroed(4096)
+            let got: i64 = try { Sys.sys_readlinkat(fd, text, mut room.slice_mut(0, 4096))? } catch { std.os.Errno { .. } => 0 }
+            node.link = own(room.view_range(0, if got > 0 { got.to_u64() } else { 0 }))
+        }
+        let folder = node.folder()
+        if t.only && !folder { continue }
+        {
+            let whole = own(path)
+            whole.push_bytes(name)
+            if t.git && tree_ignored(t, whole, name, folder) { continue }
+            if tree_any(t, t.without, name, folder) { continue }
+            if t.want.len() > 0 {
+                let fits = tree_any(t, t.want, name, folder)
+                if folder && (!a.link() || t.follow) { node.free = fits && t.dirs } else if !fits && !free { continue }
+            }
+        }
+        all.push(move node)
+    }
+    let _ = Sys.sys_close(fd)
+    tree_order(t, mut all)
+    .Ok(all)
+}
+
+/// Merges longer and longer runs of numbers, which takes less room in the program than sorting the entries themselves.
+priv fn tree_order(t: Tree, mut all: Vec<TreeNode>) {
+    if t.order == .Off { return }
+    let n = all.len()
+    let now: Vec<u64> = []
+    for k in 0..n { now.push(k) }
+    let run: u64 = 1
+    while run < n {
+        let next: Vec<u64> = []
+        let from: u64 = 0
+        while from < n {
+            let (a, b) = (from, from + run)
+            let mid = if b < n { b } else { n }
+            let end = if b + run < n { b + run } else { n }
+            b = mid
+            while a < mid || b < end { if b >= end || a < mid && !tree_before(t, all[now[b]], all[now[a]]) { next.push(now[a]); a += 1 } else { next.push(now[b]); b += 1 } }
+            from = end
+        }
+        now = move next
+        run *= 2
+    }
+    let out: Vec<TreeNode> = []
+    for k in now { out.push(all[k].clone()) }
+    all = move out
+}
+
+priv fn tree_before(t: Tree, x: TreeNode, y: TreeNode) -> bool {
+    if t.first != 0 && x.folder() != y.folder() { return x.folder() == (t.first == 'd') }
+    let how: Ordering = match t.order {
+        .Version => tree_versions(x.name, y.name)
+        .Size => y.size.cmp(x.size)
+        .Changed => x.a.times[2].cmp(y.a.times[2])
+        .Status => x.status.cmp(y.status)
+        _ => .Equal
+    }
+    if how == .Equal { how = std.bytes.cmp(x.name, y.name) }
+    how == (if t.back { Ordering.Greater } else { .Less })
+}
+
+priv fn tree_digit(d: [u8], k: u64) -> bool { k < d.len() && d[k] >= '0' && d[k] <= '9' }
+
+/// As strverscmp(3) has it: numbers by their value, and those with zeros in front like fractions, before all others.
+priv fn tree_versions(x: [u8], y: [u8]) -> Ordering {
+    let i: u64 = 0
+    while i < x.len() && i < y.len() && x[i] == y[i] { i += 1 }
+    let from = i
+    while from > 0 && tree_digit(x, from - 1) { from -= 1 }
+    let plain = std.bytes.cmp(x[i..], y[i..])
+    if from < i && x[from] == '0' {
+        let zeros = true
+        for b in x[from..i] { if b != '0' { zeros = false } }
+        if zeros && tree_digit(x, i) != tree_digit(y, i) { return if tree_digit(x, i) { .Less } else { .Greater } }
+        return plain
+    }
+    if from == i && !(tree_digit(x, i) && tree_digit(y, i) && x[i] != '0' && y[i] != '0') { return plain }
+    let a = lines_digits(x, i)
+    let b = lines_digits(y, i)
+    if a == b { plain } else { a.cmp(b) }
+}
+
+// Showing.
+
+@inline(never)
+priv fn tree_say(mut out: std.bytes.Bytes, w: str) { out.push_str(w) }
+
+/// A name with its odd letters made visible.
+priv fn tree_name(mut out: std.bytes.Bytes, t: Tree, name: [u8]) {
+    if t.form == .Json {
+        for b in name {
+            if b == '"' || b == '\\' { out.push_byte('\\'); out.push_byte(b) } else if b >= 32 && b != 127 { out.push_byte(b) } else {
+                let k = std.bytes.find_byte(b"\x08\t\n\x0c\r", 0, 5, b)
+                if k < 5 { out.push_byte('\\'); out.push_byte(b"btnfr"[k]) } else { tree_say(mut out, "\\u00"); out.push_hex(b.to_u64(), 2, .Lower) }
+            }
+        }
+        return
+    }
+    if t.form == .Xml {
+        for b in name { match b { '<' => tree_say(mut out, "&lt;"), '>' => tree_say(mut out, "&gt;"), '&' => tree_say(mut out, "&amp;"), '"' => tree_say(mut out, "&quot;"), _ => out.push_byte(b) } }
+        return
+    }
+    if t.quote { out.push_byte('"') }
+    // One wrong letter is enough for the whole name to be shown byte by byte.
+    let utf8 = t.utf8 && std.bytes.is_valid_utf8(name)
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name[i]
+        let n = if b < 128 { 1 } else if utf8 { utf8_len(name, i) } else { 0 }
+        let clear = if b < 128 { b >= 32 && b < 127 } else { n > 0 && quote_shown(name, i, true) > 0 }
+        if t.odd == 'N' || clear {
+            if t.odd != 'N' && !utf8 && (b == ' ' && !t.quote || b == '"' && t.quote || b == '\\') { out.push_byte('\\') }
+            out.push_bytes(name[i..i + (if n == 0 { 1 } else { n })])
+            i += if n == 0 { 1 } else { n }
+            continue
+        }
+        i += 1
+        let k = std.bytes.find_byte(b"\x07\x08\t\n\x0b\x0c\r", 0, 7, b)
+        if !utf8 && k < 7 { out.push_byte('\\'); out.push_byte(b"abtnvfr"[k]); continue }
+        if t.odd == 'q' { out.push_byte(if t.utf8 && !utf8 && b > 127 { b } else { '?' }); continue }
+        out.push_byte('\\')
+        for s in [6u8, 3, 0] { out.push_byte('0' + (b >> s & 7)) }
+    }
+    if t.quote { out.push_byte('"') }
+}
+
+/// A size as `-h` wants it, in four places.
+priv fn tree_size(mut out: std.bytes.Bytes, t: Tree, size: u64, wide: u64) {
+    let b = std.bytes.Bytes.new()
+    if t.human == 0 { b.push_u64(size); for _k in b.len()..wide { out.push_byte(' ') }; out.push_bytes(b); return }
+    if size < t.human { b.push_u64(size) } else {
+        let units: [u8] = if t.human == 1000 { b"kMGTPE" } else { b"KMGTPE" }
+        let k: u64 = 0
+        let unit = t.human
+        while k < 5 && size / unit >= t.human { unit *= t.human; k += 1 }
+        if size / unit < 10 {
+            let tenths = (size % unit / (if k > 0 { unit / t.human } else { 1 }) * 20 / t.human + 1) / 2
+            let whole = size / unit
+            if tenths == 10 { whole += 1; tenths = 0 }
+            b.push_u64(whole)
+            if whole < 10 { b.push_byte('.'); b.push_u64(tenths) }
+        } else { b.push_u64(size / unit + (if size % unit * 2 >= unit { 1 } else { 0 })) }
+        b.push_byte(units[k])
+    }
+    for _k in b.len()..(if wide > 0 { 4 } else { 0 }) { out.push_byte(' ') }
+    out.push_bytes(b)
+}
+
+priv fn tree_date(mut out: std.bytes.Bytes, t: Tree, n: TreeNode) {
+    let at = if t.status { n.status } else { n.a.times[2] }
+    let old = at > t.now || at + 6 * 31 * 86400 < t.now
+    let shape: [u8] = if t.shape.len() > 0 { t.shape.view_of() } else if old { b"%b %e  %Y" } else { b"%b %e %H:%M" }
+    if zone_parts(t.zone, at, 0) is .Some(d) { let _ = date_format(mut out, shape, d) }
+}
+
+priv fn tree_padded(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_bytes(text)
+    for _k in text.len()..8 { out.push_byte(' ') }
+}
+
+/// What is known of a file besides its name, in brackets.
+priv fn tree_facts(mut out: std.bytes.Bytes, t: Tree, n: TreeNode) {
+    if t.listed || n.a.code != 0 || !(t.inodes || t.device || t.rights || t.user || t.group || t.sizes || t.dates) { return }
+    let b = std.bytes.Bytes.new()
+    if t.inodes { let x = std.bytes.Bytes.new(); x.push_u64(n.a.id.ino); for _k in x.len()..7 { b.push_byte(' ') }; b.push_bytes(x); b.push_byte(' ') }
+    if t.device { let x = std.bytes.Bytes.new(); x.push_u64(n.a.id.dev); for _k in x.len()..3 { b.push_byte(' ') }; b.push_bytes(x); b.push_byte(' ') }
+    if t.rights { b.push_bytes(ls_mode(n.a.mode)); b.push_byte(' ') }
+    if t.user { tree_padded(mut b, ls_owner(t.users, n.a.uid).0); b.push_byte(' ') }
+    if t.group { tree_padded(mut b, ls_owner(t.groups, n.a.gid).0); b.push_byte(' ') }
+    if t.sizes { tree_size(mut b, t, n.size, 11); b.push_byte(' ') }
+    if t.dates { tree_date(mut b, t, n); b.push_byte(' ') }
+    out.push_byte('[')
+    out.push_bytes(b.view_range(0, b.len() - 1))
+    tree_say(mut out, "]  ")
+}
+
+priv fn tree_word(n: TreeNode) -> str {
+    match n.a.kind() { 4 => "directory", 10 => "link", 1 => "fifo", 12 => "socket", 6 => "block", 2 => "char", _ => "file" }
+}
+
+/// `bare` is for what JSON has without quotes.
+priv fn tree_field(mut out: std.bytes.Bytes, t: Tree, key: str, v: [u8], bare: bool) {
+    let json = t.form == .Json
+    tree_say(mut out, if json { ",\"" } else { " " })
+    tree_say(mut out, key)
+    tree_say(mut out, if json { "\":" } else { "=" })
+    if !(json && bare) { out.push_byte('"') }
+    out.push_bytes(v)
+    if !(json && bare) { out.push_byte('"') }
+}
+
+/// The attributes in JSON and XML.
+priv fn tree_fields(mut out: std.bytes.Bytes, t: Tree, n: TreeNode) {
+    if t.listed { return }
+    let json = t.form == .Json
+    if t.inodes { tree_field(mut out, t, "inode", ls_number(n.a.id.ino, false), true) }
+    if t.device { tree_field(mut out, t, "dev", ls_number(n.a.id.dev, false), true) }
+    if t.rights {
+        let b = std.bytes.Bytes.new()
+        mode_digits(mut b, n.a.mode & 0xfff)
+        tree_field(mut out, t, "mode", b, false)
+        tree_field(mut out, t, "prot", ls_mode(n.a.mode), false)
+    }
+    if t.user { tree_field(mut out, t, "user", ls_owner(t.users, n.a.uid).0, false) }
+    if t.group { tree_field(mut out, t, "group", ls_owner(t.groups, n.a.gid).0, false) }
+    if t.sizes { let b = std.bytes.Bytes.new(); if json { tree_size(mut b, t, n.size, 0) } else { b.push_u64(n.size) }; tree_field(mut out, t, "size", b, t.human == 0) }
+    if t.dates { let b = std.bytes.Bytes.new(); tree_date(mut b, t, n); tree_field(mut out, t, "time", b, false) }
+}
+
+priv fn tree_mark(a: CpLook) -> u8 {
+    match a.kind() { 4 => '/', 12 => '=', 1 => '|', 8 => if a.mode & 0x49 != 0 { '*' } else { 0 }, _ => 0 }
+}
+
+priv fn tree_paint(mut out: std.bytes.Bytes, t: Tree, code: [u8], text: [u8]) {
+    if code.len() > 0 { tree_say(mut out, "\x1b["); out.push_bytes(code); out.push_byte('m') }
+    tree_name(mut out, t, text)
+    if code.len() > 0 { tree_say(mut out, "\x1b[0m") }
+}
+
+/// One entry with its name in color, the mark, and where a link leads.
+priv fn tree_label(mut out: std.bytes.Bytes, t: Tree, n: TreeNode, shown: [u8]) {
+    tree_paint(mut out, t, if n.a.code != 0 { std.bytes.Bytes.new() } else { tree_color(t, n.name, n.a, .Some(n.to)) }, shown)
+    if n.top && n.a.link() { if t.marks && (!t.only || n.trouble.len() > 0) { out.push_byte('@') }; return }
+    if !n.a.link() { if t.marks && (!t.only || n.trouble.len() > 0 && n.top) { let m = tree_mark(n.a); if m != 0 { out.push_byte(m) } }; return }
+    tree_say(mut out, " -> ")
+    tree_paint(mut out, t, tree_color(t, n.link, n.to, .None), n.link)
+    if t.marks && !t.only && n.to.code == 0 { let m = tree_mark(n.to); if m != 0 { out.push_byte(m) } }
+}
+
+priv fn tree_indent(mut c: Ctx, t: Tree, bars: Vec<bool>, last: bool) {
+    if t.flat { return }
+    if t.lines == 'A' { tree_say(mut c.out, "\x1b(0") }
+    for more in bars {
+        tree_say(mut c.out, if !more { "    " } else { match t.lines { 'u' => "\u{2502}\u{a0}\u{a0} ", 'A' => "x   ", _ => "|   " } })
+        if more && t.lines == 'S' { let k = c.out.len() - 4; c.out.set(k, 0xb3) }
+    }
+    match t.lines {
+        'u' => { tree_say(mut c.out, if last { "\u{2514}\u{2500}\u{2500} " } else { "\u{251c}\u{2500}\u{2500} " }) }
+        'A' => { tree_say(mut c.out, if last { "mqq " } else { "tqq " }); tree_say(mut c.out, "\x1b(B") }
+        'S' => { c.out.push_byte(if last { 0xc0 } else { 0xc3 }); c.out.push_byte(0xc4); c.out.push_byte(0xc4); c.out.push_byte(' ') }
+        'm' => { tree_say(mut c.out, if last { "&middot;-- " } else { "|-- " }) }
+        _ => { tree_say(mut c.out, if last { "`-- " } else { "|-- " }) }
+    }
+}
+
+/// Looks into a folder unless something speaks against it, which `trouble` gets.
+priv fn tree_open(mut c: Ctx, mut t: Tree, mut n: TreeNode, path: [u8], depth: u64) needs { Sys, std.os.Libc } {
+    if n.read || t.listed || !n.folder() { return }
+    n.read = true
+    let a = if n.a.link() { n.to } else { n.a }
+    if n.a.link() && !t.follow && depth > 0 { n.read = false; return }
+    if depth >= t.depth { n.read = false; return }
+    if t.one && a.id.dev != t.disk { n.read = false; return }
+    if t.follow && !t.seen.insert(a.id) && n.a.link() && depth > 0 { n.trouble = own(b"recursive, not followed"); return }
+    let inside = own(path)
+    if inside.len() == 0 || inside.byte(inside.len() - 1) != '/' { inside.push_byte('/') }
+    match tree_read(mut c, mut t, inside, n.free) {
+        .Err(_code) => { n.trouble = own(b"error opening dir") }
+        .Ok(kids) => {
+            if kids.len() > t.limit {
+                let whole = t.prune || t.sum || t.dirs
+                if depth > 0 && !whole { c.status = 2 }
+                if depth == 0 && whole { n.trouble = own(b"error opening dir") } else { n.trouble.push_u64(kids.len()); n.trouble.push_str(" entries exceeds filelimit, not opening dir") }
+                return
+            }
+            n.kids = move kids
+        }
+    }
+    if !t.prune && !t.sum { return }
+    // These two can only be told once all below is known.
+    let left: Vec<TreeNode> = []
+    for k in 0..n.kids.len() {
+        let kid = n.kids[k].clone()
+        let below = inside.clone()
+        below.push_bytes(kid.name)
+        tree_open(mut c, mut t, mut kid, below, depth + 1)
+        if t.prune && !t.only && kid.folder() && kid.kids.len() == 0 && !(kid.free && t.dirs) { continue }
+        if t.sum { n.size += kid.size }
+        left.push(move kid)
+    }
+    n.kids = move left
+    if t.sum && t.order == .Size { tree_order(t, mut n.kids) }
+}
+
+priv fn tree_step(mut c: Ctx, t: Tree, depth: u64) { if !t.flat { for _k in 0..depth * 2 { c.out.push_byte(' ') } } }
+
+/// Shows an entry and all below it. `bars` has, for each folder above, whether more follows in it.
+priv fn tree_show(mut c: Ctx, mut t: Tree, mut n: TreeNode, path: [u8], mut bars: Vec<bool>, last: bool, depth: u64) needs { Sys, std.os.Libc } {
+    tree_open(mut c, mut t, mut n, path, depth)
+    let shown = if t.full && depth > 0 { own(path) } else { n.name.clone() }
+    let folder = n.folder()
+    // Nothing is in a folder that can't be read, and with -d an empty one at the top doesn't count either.
+    if folder || depth > 0 { if folder { t.folders += 1 } else { t.files += 1; t.bytes += 0 } }
+    let rules = t.rules.len()
+    if t.form == .Text {
+        let facts = std.bytes.Bytes.new()
+        tree_facts(mut facts, t, n)
+        if t.early { c.out.push_bytes(facts) }
+        if depth > 0 { tree_indent(mut c, t, bars, last) }
+        if !t.early { c.out.push_bytes(facts) }
+        tree_label(mut c.out, t, n, shown)
+        if n.trouble.len() > 0 { tree_say(mut c.out, "  ["); c.out.push_bytes(n.trouble); c.out.push_byte(']') }
+        c.out.push_byte('\n')
+    } else if t.form == .Json {
+        tree_step(mut c, t, depth + 1)
+        tree_say(mut c.out, "{\"type\":\"")
+        tree_say(mut c.out, tree_word(n))
+        tree_say(mut c.out, "\",\"name\":\"")
+        tree_name(mut c.out, t, shown)
+        c.out.push_byte('"')
+        if n.a.link() && !n.top { tree_say(mut c.out, ",\"target\":\""); tree_name(mut c.out, t, n.link); c.out.push_byte('"') }
+        tree_fields(mut c.out, t, n)
+        if n.trouble.len() > 0 || n.kids.len() > 0 { tree_say(mut c.out, ",\"contents\":["); if n.trouble.len() > 0 { tree_say(mut c.out, "{\"error\": \""); c.out.push_bytes(n.trouble); tree_say(mut c.out, "\"}") }; tree_line(mut c, t) }
+    } else {
+        tree_step(mut c, t, depth + 1)
+        c.out.push_byte('<')
+        tree_say(mut c.out, tree_word(n))
+        tree_say(mut c.out, " name=\"")
+        tree_name(mut c.out, t, shown)
+        c.out.push_byte('"')
+        if n.a.link() && !n.top { tree_say(mut c.out, " target=\""); tree_name(mut c.out, t, n.link); c.out.push_byte('"') }
+        tree_fields(mut c.out, t, n)
+        c.out.push_byte('>')
+        if n.trouble.len() > 0 { tree_say(mut c.out, "<error>"); c.out.push_bytes(n.trouble); tree_say(mut c.out, "</error>") }
+        if n.kids.len() > 0 || depth == 0 { c.out.push_byte('\n') }
+    }
+    c.room()
+    if depth > 0 { bars.push(!last) }
+    for k in 0..n.kids.len() {
+        let below = own(path)
+        if below.len() == 0 || below.byte(below.len() - 1) != '/' { below.push_byte('/') }
+        below.push_bytes(n.kids[k].name)
+        tree_show(mut c, mut t, mut n.kids[k], below, mut bars, k + 1 == n.kids.len(), depth + 1)
+    }
+    if depth > 0 { bars.truncate(bars.len() - 1) }
+    t.rules.truncate(rules)
+    if t.form == .Json {
+        if n.trouble.len() > 0 || n.kids.len() > 0 { tree_step(mut c, t, depth + 1); c.out.push_byte(']') }
+        c.out.push_byte('}')
+        if !last { c.out.push_byte(',') }
+        if depth > 0 || !last { tree_line(mut c, t) }
+    } else if t.form == .Xml {
+        if n.kids.len() > 0 || depth == 0 { tree_step(mut c, t, depth + 1) }
+        tree_say(mut c.out, "</")
+        tree_say(mut c.out, tree_word(n))
+        c.out.push_byte('>')
+        tree_line(mut c, t)
+    }
+}
+
+priv fn tree_top(mut c: Ctx, mut t: Tree, name: [u8], last: bool) needs { Sys, std.os.Libc } {
+    // A link here is always followed, but the facts are its own.
+    let end = name.len()
+    if t.full { while end > 1 && name[end - 1] == '/' { end -= 1 } }
+    let to = cp_look(HERE, cpath(name[..end]), 0)
+    let a = cp_look(HERE, cpath(name[..end]), NO_FOLLOW)
+    let n = TreeNode { name: own(name), a, to, size: a.i.size, top: true }
+    if t.status { n.status = du_changed(HERE, cpath(name), false).0 }
+    if t.listed { if !tree_paths(mut c, t, mut n) { return } } else {
+        t.disk = to.id.dev
+        if !to.folder() {
+            n.trouble = own(b"error opening dir")
+            if a.code != 0 { c.status = 2 }
+        } else { t.rules = t.rules.clone() }
+    }
+    let bars: Vec<bool> = []
+    n.name = own(name[..end])
+    let before = t.files
+    tree_show(mut c, mut t, mut n, name[..end], mut bars, last, 0)
+    if t.sum { t.bytes += n.size }
+    if n.trouble.len() > 0 && std.bytes.starts_with(n.trouble, b"error") { if n.folder() { t.folders -= 1 }; if a.code == 0 { t.files = before + 1 } } else if n.kids.len() == 0 && n.trouble.len() == 0 { t.folders -= 1 }
+}
+
+/// `--fromfile`: the paths in a file, one on each line.
+priv fn tree_paths(mut c: Ctx, t: Tree, mut n: TreeNode) -> bool needs { Sys, std.os.Libc } {
+    let fd: i32 = if std.bytes.eq(n.name, b".") { 0 } else { files_open(HERE, n.name, O_RDONLY | O_CLOEXEC, 0) }
+    if fd < 0 { c.complain(named("error opening ", n.name), -fd); return false }
+    let all = std.bytes.Bytes.new()
+    let got: u64 = 1
+    while got > 0 { got = try { fill_more(mut all, fd, 65536)? } catch { std.os.Errno { .. } => 0 } }
+    let folder = CpLook { mode: 0x4000, code: 0, ..n.a }
+    n.a = folder
+    n.to = folder
+    let i: u64 = 0
+    while i < all.len() {
+        let end = std.bytes.find_byte(all, i, all.len(), '\n')
+        tree_path(mut n, all.view_range(i, end), folder)
+        i = end + 1
+    }
+    tree_sieve(t, mut n, 0)
+    true
+}
+
+priv fn tree_path(mut n: TreeNode, path: [u8], folder: CpLook) {
+    let i: u64 = 0
+    while i < path.len() && path[i] == '/' { i += 1 }
+    if i >= path.len() { return }
+    let end = std.bytes.find_byte(path, i, path.len(), '/')
+    let name = path[i..end]
+    let k: u64 = 0
+    // Mostly it is the one that came last.
+    if n.kids.len() > 0 && std.bytes.eq(n.kids[n.kids.len() - 1].name, name) { k = n.kids.len() - 1 }
+    while k < n.kids.len() && !std.bytes.eq(n.kids[k].name, name) { k += 1 }
+    if k == n.kids.len() { let a = CpLook { mode: 0x8000, ..folder }; n.kids.push(TreeNode { name: own(name), a, to: a }) }
+    if end < path.len() { n.kids[k].a = folder; n.kids[k].to = folder; tree_path(mut n.kids[k], path[end..], folder) }
+}
+
+/// Leaves out what isn't asked for from paths that were read, and brings them in order.
+priv fn tree_sieve(t: Tree, mut n: TreeNode, depth: u64) {
+    let left: Vec<TreeNode> = []
+    for k in 0..n.kids.len() {
+        let kid = n.kids[k].clone()
+        let folder = kid.folder()
+        if !t.all && kid.name.byte(0) == '.' || t.only && !folder || tree_any(t, t.without, kid.name, folder) || t.want.len() > 0 && !folder && !tree_any(t, t.want, kid.name, false) { continue }
+        if depth + 1 >= t.depth { kid.kids.clear() } else { tree_sieve(t, mut kid, depth + 1) }
+        if t.prune && folder && kid.kids.len() == 0 { continue }
+        left.push(move kid)
+    }
+    n.kids = move left
+    tree_order(t, mut n.kids)
+}
+
+priv fn tree_count(mut c: Ctx, t: Tree, key: str, v: u64) {
+    tree_step(mut c, t, 2)
+    c.out.push_byte('<')
+    tree_say(mut c.out, key)
+    c.out.push_byte('>')
+    c.out.push_u64(v)
+    tree_say(mut c.out, "</")
+    tree_say(mut c.out, key)
+    c.out.push_byte('>')
+    tree_line(mut c, t)
+}
+
+priv fn tree_end(mut c: Ctx, t: Tree) needs { Sys, std.os.Libc } {
+    if t.form == .Json {
+        if t.report {
+            tree_line(mut c, t)
+            tree_say(mut c.out, ",")
+            tree_line(mut c, t)
+            tree_step(mut c, t, 1)
+            tree_say(mut c.out, "{\"type\":\"report\"")
+            if t.sum { tree_say(mut c.out, ",\"size\":"); c.out.push_u64(t.bytes) }
+            tree_say(mut c.out, ",\"directories\":")
+            c.out.push_u64(t.folders)
+            if !t.only { tree_say(mut c.out, ",\"files\":"); c.out.push_u64(t.files) }
+            tree_say(mut c.out, "}")
+        } else { tree_line(mut c, t) }
+        tree_line(mut c, t)
+        tree_say(mut c.out, "]\n")
+        return
+    }
+    if t.form == .Xml {
+        if t.report {
+            tree_step(mut c, t, 1)
+            tree_say(mut c.out, "<report>")
+            tree_line(mut c, t)
+            if t.sum { tree_count(mut c, t, "size", t.bytes) }
+            tree_count(mut c, t, "directories", t.folders)
+            if !t.only { tree_count(mut c, t, "files", t.files) }
+            tree_step(mut c, t, 1)
+            tree_say(mut c.out, "</report>")
+            tree_line(mut c, t)
+        }
+        tree_say(mut c.out, "</tree>\n")
+        return
+    }
+    if !t.report { return }
+    c.out.push_byte('\n')
+    if t.sum {
+        c.out.push_byte(' ')
+        tree_size(mut c.out, t, t.bytes, 11)
+        tree_say(mut c.out, if t.human == 0 { " bytes used in " } else { " used in " })
+    }
+    c.out.push_u64(t.folders)
+    tree_say(mut c.out, if t.folders == 1 { " directory" } else { " directories" })
+    if !t.only { tree_say(mut c.out, ", "); c.out.push_u64(t.files); tree_say(mut c.out, if t.files == 1 { " file" } else { " files" }) }
+    c.out.push_byte('\n')
+}

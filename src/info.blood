@@ -121,7 +121,7 @@ priv fn info_try(mut c: Ctx, mut message: std.bytes.Bytes) -> bool needs { Sys, 
     // GNU keeps argv[0] in the option error but strips libtool's /.libs/ and lt- in the hint.
     let name = c.words[0].view_of()
     // util-linux only gives the last part of the name there.
-    let from: u64 = if std.bytes.eq(c.tool, b"rev") && std.bytes.rfind_byte(name, '/') is .Some(k) { k + 1 } else { 0 }
+    let from: u64 = if (std.bytes.eq(c.tool, b"rev") || std.bytes.eq(c.tool, b"getopt")) && std.bytes.rfind_byte(name, '/') is .Some(k) { k + 1 } else { 0 }
     if std.bytes.rfind_byte(name, '/') is .Some(k) && k >= 6 && std.bytes.eq(name[k - 6..k], b"/.libs") {
         from = k + 1
         if std.bytes.starts_with(name[from..], b"lt-") { from += 3 }
