@@ -323,6 +323,17 @@ def guard(ours, seconds):
         p = subprocess.run([STRACE, "-qq", "-o", "/dev/null", *hit, f"{top}/bin/{args[0]}", *args[1:]] if hit else args, executable=None if hit else ours, cwd=top + "/same", capture_output=True); tries += 1; a = top + "/same/a"
         if p.returncode != 1 or os.path.islink(a) or not os.path.isfile(a) or open(a).read() != "keep" or any(x.startswith("Cu") for x in os.listdir(top + "/same")): wrong.append((args, fails, p.returncode, p.stderr))
     told("cp, mv and ln, a target that can't be replaced", tries, wrong); shutil.rmtree(far)
+    # A language is named only for what is written in it. Elsewhere the answer is text, and never another language.
+    texts = {"import { a } from './a';\n\nexport const A = () => <div/>;\n": "JavaScript", "import type { B } from \"b\";\nimport c from \"c\";\nexport interface D { e: string }\n": "JavaScript", "package Foo::Bar;\nuse strict;\nuse warnings;\nsub new {\n  my $self = shift;\n}\n1;\n": "Perl5",
+             "package foo;\n\nuse strict;\nour $VERSION = '1';\nsub a {\n}\n1;\n": "Perl5", "package a.b;\n\nimport java.util.List;\n\npublic class A {\n}\n": "Java", "#include <vector>\n\nnamespace a {\nclass B {\n public:\n  int c;\n};\n}\n": "C++", "#include <stdio.h>\n#define A 1\nint main(void) {\n}\n": "C source",
+             "#import <Foundation/Foundation.h>\n@interface A : NSObject\n@end\n": "Objective-C", "import os\nfrom a import b\n\ndef c(d):\n    return d\n": "Python", "import Foundation\n\nstruct A {\n  func b() {\n  }\n}\n": "ASCII text", "package a.b\n\nimport c.D\n\nclass E {\n  fun f() {}\n}\n": "ASCII text",
+             "package main\n\nimport \"fmt\"\n\nfunc main() {\n}\n": "ASCII text", "use std::io;\n\nfn main() {\n}\n": "ASCII text", "# A\n\n```js\nimport a from 'b';\nexport default a;\nmodule.exports = a;\n```\n": "ASCII text", "on:\n  push:\njobs:\n  a:\n    run: |\n      const a = require('b');\n      console.log(a);\n": "ASCII text",
+             "Hello:\n\tthis is only a letter.\nYours:\n\tme\n": "ASCII text", "import one day, and then\nfrom here on, import nothing.\n": "ASCII text", "G" + "x" * 187 + "G" + "x" * 187 + "G" + "x" * 200 + "\n": "ASCII text"}
+    wrong = []
+    for text, want in texts.items():
+        open(top + "/text", "w").write(text); p = go("file", "-b", "text")
+        if p.returncode or not p.stdout.decode().startswith(want): wrong.append((text[:40], want, p.stdout, p.stderr[:80]))
+    told("file, the language of a text", len(texts), wrong)
     # A folder in the tree and a link to one outside change places all the time.
     os.makedirs(top + "/out/sub"); open(top + "/out/key", "w").write("secret"); open(top + "/out/sub/key2", "w").write("secret"); os.chmod(top + "/out/key", 0o600); os.chmod(top + "/out/sub", 0o700); os.chmod(top + "/out", 0o700)
     def tree():

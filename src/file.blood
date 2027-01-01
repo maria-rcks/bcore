@@ -361,7 +361,18 @@ priv fn kind_binary(f: KindFile, mut k: Kind) -> bool needs { Sys, std.os.Libc }
             kind_say(mut t, if n == 1 { " message" } else { " messages" })
             return kind_set(mut k, t, "application/x-gettext-translation")
         }
-        0x545a6966 => { return kind_set(mut k, b"timezone data", "application/octet-stream") }
+        0x545a6966 => {
+            // Six numbers follow, each of something else, and the newer form begins behind what they count.
+            kind_say(mut t, if kind_u(d, 32, 4, true) == 0 && kind_u(d, 40, 4, true) < 2 { "timezone data (slim), version " } else { "timezone data (fat), version " })
+            t.push_u64(if d.len() > 4 && d[4] >= '2' && d[4] <= '9' { (d[4] - '0').to_u64() } else { 1 })
+            for (n, (one, many)) in [(0u64, (" gmt time flag", " gmt time flags")), (1, (" std time flag", " std time flags")), (2, (" leap second", " leap seconds")), (3, (" transition time", " transition times")), (4, (" local time type", " local time types")), (5, (" abbreviation char", " abbreviation chars"))] {
+                let v = kind_u(d, 20 + n * 4, 4, true)
+                kind_say(mut t, ", ")
+                if v == 0 { kind_say(mut t, "no") } else { t.push_u64(v) }
+                kind_say(mut t, if v == 1 { one } else { many })
+            }
+            return kind_set(mut k, t, "application/octet-stream")
+        }
         0x00000100 => { if kind_u(d, 4, 2, false) > 0 && kind_u(d, 9, 1, false) == 0 { k = kind_icon(d); return true } }
         0x4243c0de => { return kind_set(mut k, b"LLVM IR bitcode", "application/octet-stream") }
         0x00010000 | 0x74727565 => { if kind_u(d, 4, 2, true) > 0 && kind_u(d, 4, 2, true) < 50 && kind_u(d, 6, 2, true) % 16 == 0 { k = kind_font(d); return true } }
@@ -419,7 +430,7 @@ priv fn kind_binary(f: KindFile, mut k: Kind) -> bool needs { Sys, std.os.Libc }
     }
     if kind_has(d, 0, b"ID3") || first >> 21 == 0x7ff && first >> 16 != 0xfffe && kind_sound(d, 0).len() > 0 { k = kind_mpeg(d); return true }
     if first == 0x1ba { return kind_set(mut k, b"MPEG sequence, v1, system multiplex", "video/mpeg") }
-    if d.len() > 400 && d[0] == 0x47 && d[188] == 0x47 && d[376] == 0x47 { return kind_set(mut k, b"MPEG transport stream data", "video/MP2T") }
+    if d.len() > 600 && d[0] == 0x47 && d[188] == 0x47 && d[376] == 0x47 && d[564] == 0x47 && kind_coding(kind_cut(d, 0, 4096)).charset == "binary" { return kind_set(mut k, b"MPEG transport stream data", "video/MP2T") }
     if first & 0xffff == 0x0d0a && kind_u(d, 0, 2, false) >= 3390 && kind_u(d, 0, 2, false) < 3700 { k = kind_python(d); return true }
     if d.len() > 8 && d[0] == 'P' && d[1] >= '1' && d[1] <= '6' && std.bytes.is_space(d[2]) {
         let i: u64 = 2
@@ -720,6 +731,7 @@ priv fn kind_font(d: [u8]) -> Kind {
         let at = kind_u(d, e + 8, 4, true)
         kind_num(mut t, ", ", kind_u(d, at + 2, 2, true), " names")
         kind_say(mut t, match kind_u(d, at + 6, 2, true) { 0 => ", Unicode", 1 => ", Macintosh", 3 => ", Microsoft", _ => "" })
+        if kind_u(d, at + 6, 2, true) == 3 { kind_say(mut t, ", language 0x"); t.push_hex(kind_u(d, at + 10, 2, true), 1, .Lower) }
     }
     kind_of(t, "font/sfnt")
 }
@@ -1262,6 +1274,7 @@ priv fn kind_words(d: [u8], all: [u8]) -> (str, str, bool, bool) {
         }
         while name.len() > 1 && (name.byte(name.len() - 1) >= '0' && name.byte(name.len() - 1) <= '9' || name.byte(name.len() - 1) == '.') { name.truncate(name.len() - 1) }
         if std.bytes.starts_with(name, b"perl5") { name = own(b"perl") }
+        if std.bytes.ends_with(name, b"python") { name = own(b"python") }
         return match name.to_str() ?? "" {
             "sh" => ("POSIX shell script", "text/x-shellscript", false, true), "bash" => ("Bourne-Again shell script", "text/x-shellscript", false, true), "dash" => ("Dash shell script", "text/x-shellscript", false, true)
             "zsh" => ("Paul Falstad's zsh script", "text/x-shellscript", false, true), "ksh" => ("Korn shell script", "text/x-shellscript", false, true), "fish" => ("fish shell script", "text/x-shellscript", false, true)
@@ -1290,7 +1303,8 @@ priv fn kind_words(d: [u8], all: [u8]) -> (str, str, bool, bool) {
         return ("XML 1.0 document", "text/xml", false, false)
     }
     if kind_has(low, i, b"<svg") { return ("SVG Scalable Vector Graphics image", "image/svg+xml", false, false) }
-    if kind_has(low, i, b"<!doctype html") || kind_has(low, i, b"<html") || kind_has(low, i, b"<head") || kind_has(low, i, b"<title") || kind_has(low, i, b"<body") { return ("HTML document", "text/html", false, false) }
+    if kind_has(low, i, b"<!doctype html") || kind_has(low, i, b"<html") || kind_has(low, i, b"<head") || kind_has(low, i, b"<title") || kind_has(low, i, b"<body") || i < low.len() && low.byte(i) == '<' && kind_find(kind_cut(low, 0, 2048), b"<html").is_some() { return ("HTML document", "text/html", false, false) }
+    if kind_has(low, i, b"<script") || kind_has(low, i, b"<style") { return ("HTML document", "text/html", false, false) }
     if kind_has(low, i, b"<?php") { return ("PHP script", "text/x-php", false, false) }
     if kind_has(d, 0, b"diff --git ") || kind_has(d, 0, b"--- ") && kind_find(kind_cut(d, 0, 4096), b"\n+++ ").is_some() { return ("unified diff output", "text/x-diff", false, false) }
     if kind_has(d, 0, b"*** ") && kind_find(kind_cut(d, 0, 4096), b"\n--- ").is_some() { return ("context diff output", "text/x-diff", false, false) }
@@ -1309,34 +1323,401 @@ priv fn kind_words(d: [u8], all: [u8]) -> (str, str, bool, bool) {
     kind_source(d)
 }
 
-/// Program text, told by how its lines begin.
+/// How lines begin in a language, and how much that tells. `x` is for languages that have no name here.
+priv const KIND_HINTS: [(u8, u8, str); 249] = [
+    ('p', 3, "from "),
+    ('p', 3, "elif "),
+    ('p', 3, "if __name__ =="),
+    ('p', 3, "except "),
+    ('p', 3, "try:"),
+    ('p', 3, "finally:"),
+    ('p', 3, "@property"),
+    ('p', 3, "@staticmethod"),
+    ('p', 1, "import "),
+    ('j', 4, "import {"),
+    ('j', 4, "import * as "),
+    ('j', 4, "import type "),
+    ('j', 4, "export default "),
+    ('j', 4, "export {"),
+    ('j', 4, "export * from"),
+    ('j', 4, "export const "),
+    ('j', 4, "export function "),
+    ('j', 4, "export async function "),
+    ('j', 4, "export interface "),
+    ('j', 4, "export type "),
+    ('j', 4, "export class "),
+    ('j', 4, "export abstract class "),
+    ('j', 4, "module.exports"),
+    ('j', 4, "exports."),
+    ('j', 4, "\"use strict\""),
+    ('j', 4, "'use strict'"),
+    ('j', 4, "\"use client\""),
+    ('j', 4, "'use client'"),
+    ('j', 4, "Object.defineProperty(exports"),
+    ('j', 4, "// @ts-"),
+    ('j', 4, "declare module "),
+    ('j', 4, "declare global"),
+    ('j', 4, "declare const "),
+    ('j', 4, "declare function "),
+    ('j', 4, "console.log("),
+    ('j', 1, "const "),
+    ('j', 1, "let "),
+    ('j', 1, "var "),
+    ('j', 1, "function "),
+    ('j', 1, "async function "),
+    ('j', 1, "return ("),
+    ('j', 1, "await "),
+    ('j', 1, "if (!"),
+    ('j', 1, "});"),
+    ('j', 1, "})"),
+    ('l', 3, "use strict;"),
+    ('l', 3, "use warnings;"),
+    ('l', 3, "sub "),
+    ('l', 3, "my $"),
+    ('l', 3, "my ("),
+    ('l', 3, "my @"),
+    ('l', 3, "my %"),
+    ('l', 3, "our $"),
+    ('l', 3, "our @"),
+    ('l', 3, "our %"),
+    ('l', 3, "=head1"),
+    ('l', 3, "=cut"),
+    ('l', 3, "=pod"),
+    ('l', 3, "use parent "),
+    ('l', 3, "use base "),
+    ('l', 3, "use vars "),
+    ('l', 3, "require Exporter;"),
+    ('l', 2, "1;"),
+    ('l', 2, "__END__"),
+    ('l', 2, "__PACKAGE__"),
+    ('a', 3, "public class "),
+    ('a', 3, "public final class "),
+    ('a', 3, "public abstract class "),
+    ('a', 3, "public interface "),
+    ('a', 3, "public enum "),
+    ('a', 3, "public record "),
+    ('a', 3, "import java."),
+    ('a', 3, "import javax."),
+    ('a', 3, "import static "),
+    ('a', 3, "@Override"),
+    ('a', 3, "@interface "),
+    ('a', 3, "public static void main("),
+    ('a', 1, "private "),
+    ('a', 1, "protected "),
+    ('a', 1, "public "),
+    ('a', 1, "@"),
+    ('c', 3, "#include <"),
+    ('c', 3, "#include \""),
+    ('c', 3, "# include <"),
+    ('c', 3, "# include \""),
+    ('c', 3, "typedef "),
+    ('c', 3, "extern \"C\""),
+    ('c', 3, "int main("),
+    ('c', 2, "#define "),
+    ('c', 2, "#ifndef "),
+    ('c', 2, "#ifdef "),
+    ('c', 2, "#if defined"),
+    ('c', 2, "#endif"),
+    ('c', 2, "#undef "),
+    ('c', 2, "#pragma "),
+    ('c', 2, "# define "),
+    ('c', 2, "# ifndef "),
+    ('c', 2, "# ifdef "),
+    ('c', 2, "static inline "),
+    ('c', 2, "struct "),
+    ('c', 2, "extern "),
+    ('c', 2, "enum {"),
+    ('c', 2, "static const "),
+    ('c', 2, "void "),
+    ('c', 2, "int "),
+    ('c', 2, "unsigned "),
+    ('c', 2, "static int "),
+    ('c', 2, "static void "),
+    ('c', 2, "const char "),
+    ('c', 2, "size_t "),
+    ('+', 4, "using namespace "),
+    ('+', 4, "template <"),
+    ('+', 4, "template<"),
+    ('+', 4, "public:"),
+    ('+', 4, "private:"),
+    ('+', 4, "protected:"),
+    ('+', 4, "namespace "),
+    ('+', 4, "virtual "),
+    ('+', 4, "constexpr "),
+    ('+', 4, "explicit "),
+    ('+', 4, "#include <iostream>"),
+    ('+', 4, "#include <vector>"),
+    ('+', 4, "#include <string>"),
+    ('+', 4, "#include <memory>"),
+    ('+', 4, "#include <map>"),
+    ('+', 4, "#include <utility>"),
+    ('+', 4, "#include <type_traits>"),
+    ('+', 4, "#include <functional>"),
+    ('+', 4, "#include <algorithm>"),
+    ('+', 4, "#include <unordered_map>"),
+    ('+', 4, "#include <cstd"),
+    ('+', 4, "#include <optional>"),
+    ('+', 4, "#include <array>"),
+    ('+', 4, "#include <tuple>"),
+    ('+', 4, "#include <chrono>"),
+    ('+', 4, "using "),
+    ('+', 4, "friend "),
+    ('+', 4, "operator"),
+    ('+', 4, "noexcept"),
+    ('+', 4, "[[nodiscard]]"),
+    ('o', 6, "@implementation"),
+    ('o', 6, "@interface"),
+    ('o', 6, "@end"),
+    ('o', 6, "@property ("),
+    ('o', 6, "@property("),
+    ('o', 6, "#import "),
+    ('o', 6, "@protocol "),
+    ('o', 6, "@synthesize "),
+    ('o', 6, "@autoreleasepool"),
+    ('o', 6, "@class "),
+    ('s', 3, ".globl "),
+    ('s', 3, ".global "),
+    ('s', 3, ".section "),
+    ('s', 3, ".text"),
+    ('s', 3, ".type "),
+    ('s', 3, ".size "),
+    ('s', 3, ".p2align "),
+    ('s', 3, ".align "),
+    ('s', 3, ".balign "),
+    ('s', 3, ".byte "),
+    ('s', 3, ".long "),
+    ('s', 3, ".quad "),
+    ('s', 3, ".cfi_"),
+    ('s', 3, ".hidden "),
+    ('s', 3, ".file "),
+    ('x', 4, "priv fn "),
+    ('x', 4, "priv struct "),
+    ('x', 4, "pub const "),
+    ('x', 4, "set -l "),
+    ('x', 4, "set -g "),
+    ('x', 4, "apply plugin:"),
+    ('x', 4, "implementation "),
+    ('x', 4, "dependencies {"),
+    ('x', 4, "buildscript {"),
+    ('r', 3, "require '"),
+    ('r', 3, "require \""),
+    ('r', 3, "require_relative "),
+    ('r', 3, "attr_reader "),
+    ('r', 3, "attr_accessor "),
+    ('r', 3, "attr_writer "),
+    ('r', 3, "# frozen_string_literal"),
+    ('r', 3, "module "),
+    ('r', 3, "describe "),
+    ('r', 3, "context \""),
+    ('r', 3, "context '"),
+    ('r', 3, "it \""),
+    ('r', 3, "it '"),
+    ('r', 3, "let(:"),
+    ('r', 3, "raise "),
+    ('r', 3, "unless "),
+    ('r', 3, "elsif "),
+    ('r', 3, "puts "),
+    ('r', 1, "end"),
+    ('x', 4, "func "),
+    ('x', 4, "fn "),
+    ('x', 4, "pub fn "),
+    ('x', 4, "pub struct "),
+    ('x', 4, "pub enum "),
+    ('x', 4, "pub(crate)"),
+    ('x', 4, "impl "),
+    ('x', 4, "impl<"),
+    ('x', 4, "use std::"),
+    ('x', 4, "use crate::"),
+    ('x', 4, "let mut "),
+    ('x', 4, "mod "),
+    ('x', 4, "fun "),
+    ('x', 4, "public fun "),
+    ('x', 4, "protected fun "),
+    ('x', 4, "override val "),
+    ('x', 4, "open fun "),
+    ('x', 4, "val "),
+    ('x', 4, "override fun "),
+    ('x', 4, "private fun "),
+    ('x', 4, "private val "),
+    ('x', 4, "internal "),
+    ('x', 4, "data class "),
+    ('x', 4, "sealed "),
+    ('x', 4, "companion object"),
+    ('x', 4, "suspend fun "),
+    ('x', 4, "package main"),
+    ('x', 4, "import ("),
+    ('x', 4, "using System"),
+    ('x', 4, "local "),
+    ('x', 4, "local function "),
+    ('x', 4, "defmodule "),
+    ('x', 4, "defp "),
+    ('x', 4, "#region"),
+    ('x', 4, "protocol "),
+    ('x', 4, "extension "),
+    ('x', 4, "guard "),
+    ('x', 4, "import Foundation"),
+    ('x', 4, "import SwiftUI"),
+    ('x', 4, "import UIKit"),
+    ('x', 4, "import AppKit"),
+    ('x', 4, "@State "),
+    ('x', 4, "@main"),
+    ('x', 4, "private func "),
+    ('x', 4, "public func "),
+    ('x', 4, "static func "),
+    ('x', 4, "override func "),
+    ('x', 4, "mutating func "),
+    ('x', 4, "private let "),
+    ('x', 4, "private var "),
+    ('x', 4, "@MainActor"),
+    ('x', 4, "```"),
+    ('x', 4, "object "),
+    ('x', 4, "when ("),
+    ('x', 4, "trait "),
+    ('x', 4, "case class "),
+]
+
+/// Program text. A language is only named if several signs speak for it and hardly any for another: a wrong name is worse than none.
 priv fn kind_source(d: [u8]) -> (str, str, bool, bool) {
     if kind_has(d, 0, b"\"\"\"") { return ("Python script", "text/x-script.python", false, true) }
-    let (c, cpp, java, js, python, make) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
-    let i: u64 = 0
-    let lines: u64 = 0
-    while i < d.len() && lines < 400 {
+    if kind_has(d, 0, b"=pod\n") || kind_has(d, 0, b"=head1 ") || kind_has(d, 0, b"=encoding ") { return ("Perl POD document", "text/plain", false, false) }
+    // In front of a page stands something about it, in whatever language.
+    if kind_has(d, 0, b"---\n") { return ("", "", false, false) }
+    // Python, JavaScript, Perl, Java, C, C++, Objective-C, Ruby, others, make, assembler.
+    let names: [u8] = b"pjlac+orxms"
+    let points: [u64; 11] = [0; 11]
+    let (i, lines) = (0u64, 0u64)
+    let remark = false
+    let module = false
+    // Signs without which it is no C, C++ or make, whatever else looks like it.
+    let (firm, scope, needs, stops, ends, rules) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    while i < d.len() && lines < 600 {
         let end = std.bytes.find_byte(d, i, d.len(), '\n')
-        let l = d[i..end]
+        let to = end
+        while to > i && std.bytes.is_space(d[to - 1]) { to -= 1 }
+        let from = i
+        while from < to && std.bytes.is_space(d[from]) { from += 1 }
+        let whole = d[i..to]
+        let l = d[from..to]
         i = end + 1
         lines += 1
-        if l.len() < 3 { continue }
-        if std.bytes.starts_with(l, "#include ") || std.bytes.starts_with(l, "#include<") || std.bytes.starts_with(l, "#define ") || std.bytes.starts_with(l, "#ifndef ") || std.bytes.starts_with(l, "#ifdef ") || std.bytes.starts_with(l, "#pragma ") || std.bytes.starts_with(l, "int main(") { c += 2 }
-        if std.bytes.starts_with(l, "using namespace ") || std.bytes.starts_with(l, "template <") || std.bytes.starts_with(l, "template<") || std.bytes.starts_with(l, "namespace ") && l[l.len() - 1] == '{' || std.bytes.starts_with(l, "#include <iostream>") || std.bytes.starts_with(l, "#include <string>") || std.bytes.starts_with(l, "#include <vector>") { cpp += 1 }
-        if std.bytes.starts_with(l, "import java") || std.bytes.starts_with(l, "package ") && l[l.len() - 1] == ';' { java += 2 }
-        if std.bytes.starts_with(l, "module.exports") || std.bytes.starts_with(l, "export default ") || std.bytes.starts_with(l, "export const ") || std.bytes.starts_with(l, "export function ") || std.bytes.starts_with(l, "export interface ") || std.bytes.starts_with(l, "import type ") || std.bytes.starts_with(l, "import {") || (std.bytes.starts_with(l, "const ") || std.bytes.starts_with(l, "var ") || std.bytes.starts_with(l, "let ")) && kind_find(l, b"require(").is_some() || std.bytes.starts_with(l, "import ") && kind_find(l, b" from '").is_some() { js += 1 }
-        if (std.bytes.starts_with(l, "def ") || std.bytes.starts_with(l, "class ")) && l[l.len() - 1] == ':' || std.bytes.starts_with(l, "from ") && kind_find(l, b" import ").is_some() || std.bytes.starts_with(l, "if __name__ ==") { python += 1 }
-        if std.bytes.starts_with(l, "import ") && std.bytes.find_byte(l, 7, l.len(), ' ') == l.len() && l[l.len() - 1] != ';' && std.bytes.find_byte(l, 0, l.len(), '"') == l.len() { python += 1 }
-        if std.bytes.starts_with(l, ".PHONY") || l[l.len() - 1] == ':' && i < d.len() && d[i] == '\t' { make += 1 }
+        if l.len() < 2 { continue }
+        let last = l[l.len() - 1]
+        if last == ';' { stops += 1 }
+        // What a remark says is no program.
+        if remark { if kind_find(l, b"*/").is_some() { remark = false }; continue }
+        if kind_has(l, 0, b"/*") { remark = kind_find(l, b"*/").is_none(); continue }
+        if kind_has(l, 0, b"//") && !kind_has(l, 0, b"// @ts-") || l[0] == '#' && l[1] == ' ' && !kind_has(l, 0, b"# include") && !kind_has(l, 0, b"# define") && !kind_has(l, 0, b"# if") && !kind_has(l, 0, b"# frozen") || kind_has(l, 0, b"<!--") { continue }
+        for (id, n, word) in KIND_HINTS {
+            if !kind_has(l, 0, word) { continue }
+            let k = std.bytes.find_byte(names, 0, 11, id)
+            // These need a second look at their line.
+            let fits = match word {
+                "from " => kind_find(l, b" import ").is_some() && last != ';' && last != '\''
+                "import " => id == 'p' && kind_dotted(l[7..])
+                "elif " | "except " => last == ':'
+                "namespace " => last == '{' || last != ';' && kind_dotted(l[10..])
+                "using " => last == ';' && kind_find(l, b" = ").is_some()
+                "struct " | "void " | "int " | "unsigned " | "enum {" | "static int " | "static void " | "const char " | "size_t " | "extern " | "static const " => last == ';' || last == '{' || last == ',' || last == ')'
+                "sub " | "my $" | "my (" | "my @" | "my %" => last == ';' || last == '{' || last == '(' || last == ')' || last == ','
+                "function " | "const " | "let " | "var " => last == ';' || last == '{' || last == '(' || last == '[' || last == ',' || last == '>'
+                "@" => l.len() > 2 && l[1] >= 'A' && l[1] <= 'Z'
+                "private " | "protected " | "public " => last == ';' || last == '{'
+                "operator" | "noexcept" => false
+                "end" => { if l.len() == 3 { ends += 1 }; l.len() == 3 }
+                "require '" | "require \"" | "raise " | "unless " | "puts " => last != ';' && last != '{'
+                "module " => l[7] >= 'A' && l[7] <= 'Z' && last != '{' && last != ';'
+                "type " | "object " | "internal " | "sealed " | "extension " | "protocol " | "trait " | "val " | "local " => l.len() > 8
+                _ => true
+            }
+            // A class of CSS can have the name of an order to the assembler.
+            if id == 's' && (last == '{' || last == ',' || last == ';') { continue }
+            if fits { points[k] += n.to_u64(); if id == 'c' && (l[0] == '#' || word == "typedef " || word == "extern \"C\"" || word == "int main(") { firm += 1 } }
+        }
+        if kind_has(l, 0, b"def ") { if last == ':' { points[0] += 3 } else if last != '{' && kind_find(l, b" =").is_none() { points[7] += 2 } }
+        if kind_has(l, 0, b"class ") {
+            if last == ':' && kind_find(l, b"{").is_none() { points[0] += 2 }
+            if kind_find(l, b" : public ").is_some() || last == ';' { points[5] += 4 }
+            if kind_find(l, b" < ").is_some() || last != '{' && last != ':' && last != ';' { points[7] += 2 }
+        }
+        if kind_has(l, 0, b"import ") && (last == ';' || last == '\'' || last == '"') {
+            if kind_find(l, b" from '").is_some() || kind_find(l, b" from \"").is_some() || kind_has(l, 7, b"'") || kind_has(l, 7, b"\"") { points[1] += 4 } else if kind_dotted(l[7..l.len() - 1]) { points[3] += 2 }
+        }
+        if kind_has(l, 0, b"package ") {
+            if last == ';' && kind_dotted(l[8..l.len() - 1]) && kind_find(l, b"::").is_none() && l[8] >= 'a' && l[8] <= 'z' { points[3] += 2 } else if last == ';' || last == '{' { points[2] += 2 }
+            if last == ';' || last == '{' { module = true } else { points[8] += 8 }
+        }
+        if kind_find(l, b"require(").is_some() && kind_find(l, b"= ").is_some() && !kind_has(l, 0, b"local ") { points[1] += 3 }
+        if kind_find(l, b" => {").is_some() || kind_find(l, b" === ").is_some() { points[1] += 1 }
+        if kind_has(l, 0, b"```") { return ("", "", false, false) }
+        if kind_find(l, b"::") is .Some(at) && at > 0 && at + 2 < l.len() && (kind_dotted(l[at - 1..at]) || l[at - 1] == '>') && (l[at + 2] | 32) >= 'a' && (l[at + 2] | 32) <= 'z' && kind_find(l, b"\"").is_none() { scope += 1 }
+        // The keys of YAML.
+        if whole[0] > ' ' && whole[0] != '.' && last != ';' && last != '{' && !(i < d.len() && d[i] == '\t') {
+            let at = std.bytes.find_byte(l, 0, l.len(), ':')
+            if at > 1 && at < l.len() && (at + 1 == l.len() || l[at + 1] == ' ') && kind_dotted(l[..at]) && !kind_has(l, 0, b"public") && !kind_has(l, 0, b"private") && !kind_has(l, 0, b"protected") && !kind_has(l, 0, b"try") && !kind_has(l, 0, b"finally") && !kind_has(l, 0, b"else") { points[8] += 2 }
+        }
+        if kind_has(l, l.len() - 2, b" |") || l.len() > 2 && kind_has(l, l.len() - 3, b" |-") { points[8] += 6 }
+        if kind_find(l, b"std::").is_some() { points[5] += 2 }
+        if kind_find(l, b"nullptr").is_some() { points[5] += 2 }
+        if kind_find(l, b"$self").is_some() || kind_find(l, b"=~ ").is_some() { points[2] += 1 }
+        if kind_find(l, b"self.").is_some() { points[0] += 1 }
+        // A program squeezed into few lines.
+        if l.len() > 500 {
+            let some = l[..(if l.len() < 8192 { l.len() } else { 8192 })]
+            for w in ["function(", "=>", "typeof ", "void 0", "return ", "const ", "var ", "===", "export{", "import{", "&&("] { if kind_find(some, w).is_some() { points[1] += 2 } }
+        }
+        if whole[0] >= 'A' && whole[0] <= 'Z' {
+            let at = std.bytes.find_byte(whole, 0, whole.len(), ' ')
+            if kind_has(whole, at, b" := ") || kind_has(whole, at, b" ?= ") || kind_has(whole, at, b" += ") { points[9] += 2; needs += 1 }
+        }
+        if kind_has(whole, 0, b".PHONY") { points[9] += 4; needs += 1; rules += 2 }
+        if whole.len() > 2 && whole[0] > ' ' && i < d.len() && d[i] == '\t' && kind_rule(whole) { points[9] += 2; rules += 1 }
+        if kind_find(l, b"$(").is_some() && whole[0] == '\t' { points[9] += 1; needs += 1 }
     }
-    if java >= 2 { return ("Java source", "text/x-java", false, false) }
-    if cpp > 0 && c > 0 { return ("C++ source", "text/x-c++", false, false) }
-    if c > 0 { return ("C source", "text/x-c", false, false) }
-    if js > 0 && python == 0 { return ("JavaScript source", "application/javascript", false, false) }
-    if python > 0 { return ("Python script", "text/x-script.python", false, true) }
-    if make > 0 { return ("makefile script", "text/x-makefile", false, false) }
+    // C++ and Objective-C are made of C as well, and C of what they have.
+    if firm == 0 { points[4] = 0 } else if points[3] < 5 { points[5] += scope }
+    if needs == 0 || rules < 2 { points[9] = 0 }
+    if ends == 0 { points[7] = 0 }
+    if points[10] >= 6 { points[10] += points[4]; points[4] = 0 }
+    if stops == 0 { points[3] = 0 }
+    let c = points[4]
+    if points[6] >= 6 { points[6] += c + points[5]; points[5] = 0; points[4] = 0 } else if points[5] >= 4 && (c > 0 || points[5] >= 8) { points[5] += c; points[4] = 0 } else if c > 0 { points[4] += points[5]; points[5] = 0 }
+    let best: u64 = 0
+    for k in 1..11 { if points[k] > points[best] { best = k } }
+    let next: u64 = 0
+    for k in 0..11 { if k != best && points[k] > next { next = points[k] } }
+    let most = points[best]
+    if most >= 5 && next * 3 <= most {
+        match best {
+            0 => { return ("Python script", "text/x-script.python", false, true) }
+            1 => { return ("JavaScript source", "application/javascript", false, false) }
+            2 => { if module { return ("Perl5 module source", "text/plain", false, false) } }
+            3 => { return ("Java source", "text/x-java", false, false) }
+            4 => { return ("C source", "text/x-c", false, false) }
+            5 => { return ("C++ source", "text/x-c++", false, false) }
+            6 => { return ("Objective-C source", "text/x-objective-c", false, false) }
+            7 => { return ("Ruby script", "text/x-ruby", false, false) }
+            10 => { return ("assembler source", "text/x-asm", false, false) }
+            9 => { return ("makefile script", "text/x-makefile", false, false) }
+            _ => {}
+        }
+    }
     if kind_table(d) { return ("CSV", "text/csv", false, false) }
     ("", "", false, false)
+}
+
+/// Whether it is one name, perhaps with dots in it.
+priv fn kind_dotted(w: [u8]) -> bool {
+    for b in w { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '.' || b == ':' || b == '*') { return false } }
+    w.len() > 0
+}
+
+/// Whether a line can be the head of a rule for `make`: names, a colon and what they need.
+priv fn kind_rule(l: [u8]) -> bool {
+    let at = std.bytes.find_byte(l, 0, l.len(), ':')
+    if at == l.len() || at == 0 { return false }
+    for b in l[..at] { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || std.bytes.find_byte(b"_.-/%$() ", 0, 9, b) < 9) { return false } }
+    for b in l[at..] { if b == '{' || b == ';' || b == '"' || b == ',' { return false } }
+    true
 }
 
 /// Whether the first ten lines all have as many commas, and more than one.
