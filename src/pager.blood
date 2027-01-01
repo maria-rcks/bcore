@@ -180,7 +180,10 @@ pub struct PagerCell { from: u32, size: u32, wide: u32, look: u32, at: u64 }
 pub struct PagerRow { text: std.bytes.Bytes = std.bytes.Bytes.new(), cells: Vec<PagerCell> = [], colors: Vec<std.bytes.Bytes> = [], next: u64 = 0, wide: u64 = 0, later: bool = false, cut: bool = false }
 
 /// How rows are made: `chop` cuts lines instead of going on below, `shift` leaves out columns, `colors` lets sequences for colors through.
-pub struct PagerShape { cols: u64 = 80, chop: bool = false, shift: u64 = 0, tab: u64 = 8, colors: bool = false, plain: bool = false, utf8: bool = true, squeeze: bool = false }
+pub struct PagerShape { cols: u64 = 80, chop: bool = false, shift: u64 = 0, tab: u64 = 8, colors: bool = false, plain: bool = false, utf8: bool = true, squeeze: bool = false
+    /// How many columns at the left stay when the rest moves. What is shown as a control letter: backspaces, returns, tabs, and letters that only steer how others look.
+    hold: u64 = 0, backs: bool = false, returns: bool = false, tabs: bool = false, signs: bool = false, over: bool = false
+}
 
 /// The length of the escape sequence at `p`: how many bytes to go past, and whether it sets colors. 0 if it isn't one yet.
 pub fn PagerText.escape(mut t: PagerText, p: u64) -> (u64, bool) needs { Sys, std.os.Libc } {
@@ -256,6 +259,20 @@ priv fn pager_hidden(d: std.bytes.Bytes) -> bool {
     d.len() == 3 && d.byte(0) == 0xe2 && d.byte(1) == 0x80 && (d.byte(2) == 0xa8 || d.byte(2) == 0xa9)
 }
 
+/// The number of a letter that is right UTF-8.
+priv fn pager_number(d: std.bytes.Bytes) -> u64 {
+    if d.len() < 2 { return if d.len() == 1 { d.byte(0).to_u64() } else { 0 } }
+    let c = (d.byte(0) & (0x7f >> d.len().to_u8())).to_u64()
+    for k in 1..d.len() { c = c << 6 | (d.byte(k) & 0x3f).to_u64() }
+    c
+}
+
+/// Whether a letter only says how others are to be shown, as Unicode calls format characters.
+priv fn pager_sign(c: u64) -> bool {
+    c == 0xad || c >= 0x600 && c <= 0x605 || c == 0x61c || c == 0x6dd || c == 0x70f || c == 0x8e2 || c == 0x180e || c >= 0x200b && c <= 0x200f || c >= 0x202a && c <= 0x202e || c >= 0x2060 && c <= 0x206f
+        || c == 0xfeff || c >= 0xfff9 && c <= 0xfffb || c == 0x110bd || c == 0x110cd || c >= 0x1bca0 && c <= 0x1bca3 || c >= 0x1d173 && c <= 0x1d17a || c == 0xe0001 || c >= 0xe0020 && c <= 0xe007f
+}
+
 /// Lays out the row that begins at `p`. With `build` the letters are kept, else only its end counts.
 pub fn PagerText.row(mut t: PagerText, p: u64, s: PagerShape, build: bool) -> PagerRow needs { Sys, std.os.Libc } {
     let r = PagerRow {}
@@ -271,8 +288,9 @@ pub fn PagerText.row(mut t: PagerText, p: u64, s: PagerShape, build: bool) -> Pa
     }
     let col: u64 = 0
     // The column in the line counts, not that on the screen.
-    let skip = if s.chop { s.shift } else { 0 }
-    let limit = s.cols + skip
+    let hold = if s.chop && s.shift > 0 { s.hold } else { 0 }
+    let skip = if s.chop { s.shift + hold } else { 0 }
+    let limit = s.cols + skip - hold
     let whole = std.bytes.Bytes.new()
     let over = false
     loop {
@@ -286,7 +304,7 @@ pub fn PagerText.row(mut t: PagerText, p: u64, s: PagerShape, build: bool) -> Pa
         let wide: u64 = 1
         let look: u32 = color << 3
         let shown = std.bytes.Bytes.new()
-        if b == 13 && (t.get(at + 1) == 10 || t.get(at + 1) == PAGER_END) { at += 1; continue }
+        if b == 13 && !s.returns && (t.get(at + 1) == 10 || t.get(at + 1) == PAGER_END) { at += 1; continue }
         if b == 27 && s.colors {
             let e = t.escape(at)
             if e.1 && build {
@@ -297,7 +315,7 @@ pub fn PagerText.row(mut t: PagerText, p: u64, s: PagerShape, build: bool) -> Pa
             at += e.0
             continue
         }
-        if b == 8 && at > p && col > 0 && !s.plain {
+        if b == 8 && at > p && col > 0 && !s.plain && !s.backs {
             // A letter over another: the same twice is bold, with a line it is underlined.
             let next = t.get(at + 1)
             let n = if next > 32 && next != 127 { t.letter(at + 1, next, mut whole, s.utf8) } else { 0 }
@@ -308,19 +326,19 @@ pub fn PagerText.row(mut t: PagerText, p: u64, s: PagerShape, build: bool) -> Pa
                     let old = own(r.text.view_range(c.from.to_u64(), (c.from + c.size).to_u64()))
                     let bold = std.bytes.eq(old, whole)
                     let line = !bold && (std.bytes.eq(old, b"_") || std.bytes.eq(whole, b"_"))
-                    if !std.bytes.eq(whole, b"_") || bold {
+                    if !std.bytes.eq(whole, b"_") || bold || s.over {
                         c.from = r.text.len().to_u32()
                         c.size = whole.len().to_u32()
                         r.text.push_bytes(whole)
                     }
-                    if bold { c.look |= 2 } else if line { c.look |= 4 }
+                    if s.over {} else if bold { c.look |= 2 } else if line { c.look |= 4 }
                     r.cells[r.cells.len() - 1] = c
                 }
                 at += 1 + n
                 continue
             }
         }
-        if b == 9 { wide = s.tab - col % s.tab; for _k in 0..wide { shown.push_byte(' ') } }
+        if b == 9 && !s.tabs { wide = s.tab - col % s.tab; for _k in 0..wide { shown.push_byte(' ') } }
         else if b < 32 || b == 127 {
             look |= if s.plain { 0 } else { 1 }
             if b == 27 && !s.plain { shown.push_str("ESC") } else { shown.push_byte('^'); shown.push_byte((b ^ 64).to_u8()) }
@@ -328,8 +346,8 @@ pub fn PagerText.row(mut t: PagerText, p: u64, s: PagerShape, build: bool) -> Pa
         } else if b < 128 { shown.push_byte(b.to_u8()) } else {
             size = t.letter(at, b, mut whole, s.utf8)
             // What steers a terminal is shown by its number as well.
-            if size == 0 || pager_hidden(whole) {
-                let code = if size == 0 { b.to_u64() } else { if size == 2 { whole.byte(1).to_u64() } else { 0x2028 + (whole.byte(2) - 0xa8).to_u64() } }
+            if size == 0 || pager_hidden(whole) || s.signs && pager_sign(pager_number(whole)) {
+                let code = if size == 0 { b.to_u64() } else { pager_number(whole) }
                 if size == 0 { size = 1 }
                 look |= if s.plain { 0 } else { 1 }
                 shown.push_str(if size > 1 { "<U+" } else { "<" })
@@ -340,11 +358,11 @@ pub fn PagerText.row(mut t: PagerText, p: u64, s: PagerShape, build: bool) -> Pa
         }
         if col + wide > limit && wide > 0 {
             if s.chop { over = true; r.cut = true; continue }
-            if b == 9 { shown.truncate(limit - col); wide = limit - col; if wide == 0 { break } } else if col > 0 { break }
+            if b == 9 && !s.tabs { shown.truncate(limit - col); wide = limit - col; if wide == 0 { break } } else if col > 0 { break }
         }
-        if build && (col + wide > skip || wide == 0 && r.cells.len() > 0) {
+        if build && (col + wide > skip || col < hold || wide == 0 && r.cells.len() > 0) {
             // Of a letter that the left edge cuts, blanks are left.
-            let cut = if col < skip { skip - col } else { 0 }
+            let cut = if col < skip && col >= hold { skip - col } else { 0 }
             if cut > 0 { if b == 9 || shown.len() == wide { let rest = own(shown.view_range(cut, shown.len())); shown = move rest } else { shown.clear(); for _k in 0..wide - cut { shown.push_byte(' ') } } }
             r.cells.push(PagerCell { from: r.text.len().to_u32(), size: shown.len().to_u32(), wide: (wide - cut).to_u32(), look, at: from })
             r.text.push_bytes(shown)
@@ -355,8 +373,8 @@ pub fn PagerText.row(mut t: PagerText, p: u64, s: PagerShape, build: bool) -> Pa
         if col == limit && !s.chop {
             let e = t.get(at)
             if e == 10 { at += 1; break }
-            if e == 13 && t.get(at + 1) == 10 { at += 2; break }
-            if e == 27 && s.colors || e == 8 { continue }
+            if e == 13 && !s.returns && t.get(at + 1) == 10 { at += 2; break }
+            if e == 27 && s.colors || e == 8 && !s.backs { continue }
             if wide > 0 && e >= 0 { let probe = t.letter(at, e, mut whole, s.utf8); if e < 128 || probe == 0 || text_width(whole, true) > 0 { break } }
         }
         continue()
@@ -512,7 +530,7 @@ pub fn PagerText.matches(mut t: PagerText, p: u64, s: PagerSearch, colors: bool,
 pub fn PagerText.fits(mut t: PagerText, p: u64, s: PagerSearch, colors: bool) -> bool needs { Sys, std.os.Libc } { (t.matches(p, s, colors, true, std.u64.MAX).len() > 0) != s.not }
 
 /// The terminal: where keys come from, its size, and what is on the way to it.
-pub struct PagerScreen { tty: i32 = -1, rows: u64 = 24, cols: u64 = 80, out: std.bytes.Bytes = std.bytes.Bytes.new(), keys: Vec<u8> = [], taken: bool = false, had: Vec<u32> = [], raw: Vec<u32> = [], gone: bool = false }
+pub struct PagerScreen { tty: i32 = -1, rows: u64 = 24, cols: u64 = 80, out: std.bytes.Bytes = std.bytes.Bytes.new(), keys: Vec<u8> = [], taken: bool = false, had: Vec<u32> = [], raw: Vec<u32> = [], gone: bool = false, sign: std.bytes.Bytes = own(b">") }
 
 pub fn PagerScreen.measure(mut s: PagerScreen) needs { Sys, std.os.Libc } {
     let size: [u16; 4] = [0; 4]
@@ -565,7 +583,7 @@ pub fn PagerScreen.fill(mut s: PagerScreen) needs { Sys, std.os.Libc } {
 pub fn PagerScreen.row(mut s: PagerScreen, r: PagerRow, marks: Vec<(u64, u64)>, chop: bool, wide: u64) {
     let now: u32 = 0
     let col: u64 = 0
-    let cut = chop && r.cut
+    let cut = chop && r.cut && !std.bytes.eq(s.sign, b"-")
     for c in r.cells {
         if cut && col + c.wide.to_u64() >= wide { break }
         let look = c.look
@@ -575,7 +593,7 @@ pub fn PagerScreen.row(mut s: PagerScreen, r: PagerRow, marks: Vec<(u64, u64)>, 
         col += c.wide.to_u64()
     }
     if now != 0 { s.out.push_str("\x1b[m") }
-    if cut { while col + 1 < wide { s.out.push_byte(' '); col += 1 }; s.out.push_str("\x1b[7m>\x1b[m") }
+    if cut { while col + 1 < wide { s.out.push_byte(' '); col += 1 }; s.out.push_str("\x1b[7m"); s.out.push_bytes(s.sign); s.out.push_str("\x1b[m") }
 }
 
 pub fn PagerScreen.look(mut s: PagerScreen, r: PagerRow, look: u32) {

@@ -302,7 +302,7 @@ pub fn more(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
                         let d = std.bytes.Bytes.new()
                         loop {
                             m.screen.out.push_str("\r\x1b[K/")
-                            m.screen.out.push_bytes(d)
+                            m.screen.out.push_bytes(pager_clean(d))
                             m.screen.send()
                             let k = more_key(mut m)
                             if m.over || k == '\r' || k == '\n' { break }
