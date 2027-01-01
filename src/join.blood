@@ -374,8 +374,8 @@ priv fn join_files(mut c: Ctx, mut j: Join, mut readers: Vec<Reader>) needs { Sy
 
 /// One line of output. `first` says that the join field is to come from the first file.
 priv fn join_put(mut c: Ctx, j: Join, a: JoinLine, b: JoinLine, first: bool) needs { Sys, std.os.Libc } {
-    let filler = own(b"")
-    if j.filler is .Some(f) { filler.push_bytes(f) }
+    let none: [u8] = ""
+    let filler: [u8] = if j.filler is .Some(f) { f.view_of() } else { none }
     let key = if first { a.field(j.keys[0]) } else { b.field(j.keys[1]) }
     let gap: [u8] = if j.tab.len() > 0 && !j.whole { j.tab.view_of() } else { " " }
     if j.places.len() > 0 {
@@ -383,14 +383,14 @@ priv fn join_put(mut c: Ctx, j: Join, a: JoinLine, b: JoinLine, first: bool) nee
             if k > 0 { c.out.push_bytes(gap) }
             let place = j.places[k]
             let f = if place.file == 0 { key } else if place.file == 1 { a.field(place.field) } else { b.field(place.field) }
-            c.out.push_bytes(if f.len() > 0 { f } else { filler.view_of() })
+            c.out.push_bytes(if f.len() > 0 { f } else { filler })
         }
     } else {
-        c.out.push_bytes(if key.len() > 0 { key } else { filler.view_of() })
+        c.out.push_bytes(if key.len() > 0 { key } else { filler })
         let n = if j.auto { j.counts[0] } else { a.fields.len() }
-        for k in 0..n { if k != j.keys[0] { let f = a.field(k); c.out.push_bytes(gap); c.out.push_bytes(if f.len() > 0 { f } else { filler.view_of() }) } }
+        for k in 0..n { if k != j.keys[0] { let f = a.field(k); c.out.push_bytes(gap); c.out.push_bytes(if f.len() > 0 { f } else { filler }) } }
         n = if j.auto { j.counts[1] } else { b.fields.len() }
-        for k in 0..n { if k != j.keys[1] { let f = b.field(k); c.out.push_bytes(gap); c.out.push_bytes(if f.len() > 0 { f } else { filler.view_of() }) } }
+        for k in 0..n { if k != j.keys[1] { let f = b.field(k); c.out.push_bytes(gap); c.out.push_bytes(if f.len() > 0 { f } else { filler }) } }
     }
     c.out.push_byte(j.eol)
     c.room()
