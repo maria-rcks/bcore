@@ -33,6 +33,8 @@ pub struct Ctx {
     werr_status: i32 = 1
     /// What `sort` writes to, as its messages name it.
     out_name: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What ends a line, for a tool that never tears one: several of them may write into one pipe, which keeps 4096 bytes together.
+    whole: Option<u8> = .None
     /// Messages begin with the first word as it is, not only with its last part.
     full_name: bool = false
     /// The tool goes on after a failed write and reports it at the end.
@@ -384,7 +386,17 @@ priv fn ctx_sort_lost(c: Ctx, what: str) -> std.bytes.Bytes {
 
 /// Writes to standard output and answers the error's number, or 0.
 pub fn ctx_write(mut c: Ctx, data: [u8], mut taken: u64) -> i32 needs { Sys, std.os.Libc } {
-    let code: i32 = try { write_on(1, data, mut taken)?; 0 } catch {
+    let code: i32 = try {
+        if c.whole is .Some(e) {
+            while data.len() - taken > PIECE {
+                let end = if std.bytes.rfind_byte(data[taken..taken + PIECE], e) is .Some(k) { taken + k + 1 } else { std.bytes.find_byte(data, taken, data.len(), e) + 1 }
+                if end >= data.len() { break }
+                write_on(1, data[..end], mut taken)?
+            }
+        }
+        write_on(1, data, mut taken)?
+        0
+    } catch {
         std.os.Errno { code } => {
             c.last_code = code
             code

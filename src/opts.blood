@@ -131,6 +131,29 @@ pub fn count_of(text: [u8]) -> Option<u64> {
     .Some(if huge || n > std.u64.MAX / unit { std.u64.MAX } else { n * unit })
 }
 
+/// What a letter counts as a digit, or 99.
+priv fn opts_digit(b: u8) -> u64 { let low = b | 32; if b >= '0' && b <= '9' { (b - '0').to_u64() } else if low >= 'a' && low <= 'f' { (low - 'a').to_u64() + 10 } else { 99 } }
+
+/// A number that may be written as in C, `0x10` or `010`, in plain digits. What stands behind it stays. `None` for an octal one with an 8 or 9.
+pub fn opts_based(text: [u8]) -> Option<std.bytes.Bytes> {
+    let at: u64 = 0
+    while at < text.len() && std.bytes.is_space(text[at]) { at += 1 }
+    if at < text.len() && (text[at] == '-' || text[at] == '+') { at += 1 }
+    if at + 1 >= text.len() || text[at] != '0' { return .Some(own(text)) }
+    let base: u64 = if text[at + 1] | 32 == 'x' && at + 2 < text.len() && opts_digit(text[at + 2]) < 16 { 16 } else { 8 }
+    let end = if base == 16 { at + 2 } else { at }
+    let n: u64 = 0
+    while end < text.len() && opts_digit(text[end]) < base {
+        n = if n > std.u64.MAX / base { std.u64.MAX } else { n * base + opts_digit(text[end]) }
+        end += 1
+    }
+    if end < text.len() && text[end] >= '0' && text[end] <= '9' { return .None }
+    let b = own(text[..at])
+    b.push_u64(n)
+    b.push_bytes(text[end..])
+    .Some(move b)
+}
+
 /// A whole number with a unit behind it. `far` says that it is too large for 64 bits, which leaves the largest number.
 @derive(Copy)
 pub struct Amount { good: bool = false, minus: bool = false, far: bool = false, n: u64 = 0 }

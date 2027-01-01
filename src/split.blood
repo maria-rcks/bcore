@@ -533,18 +533,22 @@ priv fn split_turns(mut c: Ctx, mut s: Split, fd: i32) needs { Sys, std.os.Libc 
     let _ = files_deep(16)
     let parts: Vec<SplitPart> = []
     for _x in 0..s.count { split_name(mut c, mut s); parts.push(SplitPart { name: s.name.clone(), held: std.bytes.Bytes.new() }) }
-    while fill(mut buf, fd, SPLIT_BLOCK)? > 0 {
+    // Once no command listens any more, the rest of the input doesn't matter.
+    let heard = true
+    while heard && fill(mut buf, fd, SPLIT_BLOCK)? > 0 {
         let at: u64 = 0
+        let gone = false
         while at < buf.len() {
             let e = std.bytes.find_byte(buf, at, buf.len(), s.eol)
             let to = if e < buf.len() { e + 1 } else { e }
-            parts[k].held.push_bytes(buf.view_range(at, to))
+            if !parts[k].done { parts[k].held.push_bytes(buf.view_range(at, to)) }
             // It exists from its first line on, but gets what it holds in larger pieces.
             if !parts[k].begun { split_ready(mut c, mut s, mut parts, k) }
-            if parts[k].held.len() >= 65536 || s.at_once { split_part(mut c, mut s, mut parts, k) }
+            if !parts[k].done && (parts[k].held.len() >= 65536 || s.at_once) { split_part(mut c, mut s, mut parts, k); gone = gone || parts[k].done }
             if e < buf.len() { k = (k + 1) % s.count }
             at = to
         }
+        if gone { heard = false; for p in parts { if !p.done { heard = true } } }
     }
     for x in 0..s.count {
         if !parts[x].begun && s.skip_empty { continue }
@@ -588,5 +592,5 @@ priv fn split_part(mut c: Ctx, mut s: Split, mut parts: Vec<SplitPart>, k: u64) 
     split_ready(mut c, mut s, mut parts, k)
     let code: i32 = try { write_all(parts[k].fd, parts[k].held)?; 0 } catch { std.os.Errno { code } => code }
     parts[k].held.clear()
-    if code != 0 && !(code == EPIPE && s.filter.is_some()) { split_failed(mut c, parts[k].name, code) }
+    if code == EPIPE && s.filter.is_some() { parts[k].done = true } else if code != 0 { split_failed(mut c, parts[k].name, code) }
 }

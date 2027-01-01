@@ -277,7 +277,9 @@ priv fn ls_wrong(mut c: Ctx, text: str, v: [u8]) needs { Sys, std.os.Libc } {
 }
 
 /// A plain number. One that is too large counts as no limit, which is 0.
-priv fn ls_number_of(v: [u8]) -> Option<u64> {
+priv fn ls_number_of(text: [u8]) -> Option<u64> {
+    let .Some(plain) = opts_based(text) else { return .None }
+    let v = plain.view_of()
     let from: u64 = if v.len() > 1 && v[0] == '+' { 1 } else { 0 }
     if v.len() == from || lines_digits(v, from) != v.len() { return .None }
     let n = count_of(v[from..]) ?? 0
@@ -1022,10 +1024,13 @@ priv fn ls_folder(mut c: Ctx, mut r: LsRun, o: Ls, path: [u8], head: bool, opera
         let _ = files_deep(r.above.len())
     }
     let names = files_names(fd, mut r.batch)
+    // The folder is open, but was removed: nothing is in it, not even itself.
+    let gone = names.code == ENOENT
+    if gone { names.code = 0 }
     let t = ls_new_table()
     let full = std.bytes.Bytes.new()
     let st = std.sys.zero_stat()
-    if o.hidden == 'a' {
+    if o.hidden == 'a' && !gone {
         for dots in [".", ".."] {
             full.clear()
             full.push_bytes(path)

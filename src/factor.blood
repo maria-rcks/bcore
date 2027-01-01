@@ -7,6 +7,7 @@ pub fn factor(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let longs = [Long { name: "exponents", takes: .Nothing, id: 'h' }]
     let .Some(p) = demand(mut c, 1, b"h", longs, FACTOR_HELP, 1) else { return true }
     let powers = p.hits.len() > 0
+    c.whole = .Some('\n')
     if p.rest.len() > 0 { for w in p.rest { factor_word(mut c, w, powers) }; return true }
     let buf = std.bytes.Bytes.new()
     // A word that goes on in the next read.

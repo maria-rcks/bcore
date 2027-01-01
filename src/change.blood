@@ -586,7 +586,7 @@ priv fn ln_make(mut c: Ctx, mut o: Ln, mut j: CpJob, from: [u8], to: std.bytes.B
         }
         if j.how.backup != .Off {
             backup = cp_backup_name(mut j, HERE, cpath(to))
-            let code = cp_rename(HERE, cpath(to), backup)
+            let code = cp_back_up(HERE, cpath(to), backup)
             if code != 0 && code != ENOENT { let m = own(b"cannot backup "); m.push_bytes(quoted(to, true)); c.complain(m, code); return false }
             if code != 0 { backup.clear() }
         } else { place = true }
@@ -624,7 +624,7 @@ priv fn ln_make(mut c: Ctx, mut o: Ln, mut j: CpJob, from: [u8], to: std.bytes.B
 priv fn ln_itself(o: Ln, source: Seen, old: Seen, from: [u8], to: [u8], backup: bool) -> bool needs { Sys, std.os.Libc } {
     let same = if o.soft { files_look(HERE, from, 0) } else { source }
     if backup && o.soft { return false }
-    same.code == 0 && files_same(same.i, old.i) && (backup || ln_one_name(from, to)) || (o.soft || o.logical || files_link(source)) && ln_one_end(from, to)
+    same.code == 0 && files_same(same.i, old.i) && ln_one_name(from, to) || (!backup || o.logical) && (o.soft || o.logical || files_link(source)) && ln_one_end(from, to)
 }
 
 /// Whether `from` ends at the very place of `to`, by other links or with a slash behind it.
@@ -691,9 +691,9 @@ pub fn rmdir(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
                 // A folder in use or on a disk for reading only can be one with something in it.
                 let full = code == ENOTEMPTY || code == EEXIST || (code == EACCES || code == 1 || code == 30 || code == 16) && rmdir_full(path)
                 if quiet && full { break }
-                let m = own(if first { "failed to remove " } else { "failed to remove directory " })
+                let m = own(if first || code == ENOTDIR { "failed to remove " } else { "failed to remove directory " })
                 m.push_bytes(quoted(path, true))
-                let link = code == ENOTDIR && path.len() > 0 && path.byte(path.len() - 1) == '/' && files_link(files_look(HERE, path.view_range(0, names_unslashed(path, path.len())), NO_FOLLOW)) && files_folder(files_look(HERE, path, 0))
+                let link = code == ENOTDIR && path.len() > 0 && path.byte(path.len() - 1) == '/' && files_link(files_look(HERE, path.view_range(0, names_unslashed(path, path.len())), NO_FOLLOW)) && (files_folder(files_look(HERE, path, 0)) || files_look(HERE, path, 0).code == ENOENT || files_look(HERE, path, 0).code == ELOOP)
                 if link { m.push_str(": Symbolic link not followed"); c.complain(m, 0) } else { c.complain(m, code) }
                 break
             }

@@ -6,7 +6,7 @@ found.py OURS ORIGINALS [--only WORDS] [-v]      Needs strace, bash and room in 
 import argparse, fcntl, os, resource, shutil, signal, subprocess, sys, tempfile, time
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument("ours"); ap.add_argument("originals"); ap.add_argument("--only"); ap.add_argument("-v", action="store_true"); a = ap.parse_args()
 top = tempfile.mkdtemp(prefix="bt-found-", dir="/dev/shm"); os.chdir(top); WHO = {"gnu": os.path.abspath(a.originals), "ours": top + "/bin"}; os.mkdir("bin")
-for t in "cat cp head tail seq sort uniq expr md5sum sha1sum sha256sum sha384sum sha512sum b2sum true".split(): os.symlink(os.path.abspath(a.ours), "bin/" + t)
+for t in "cat cp mv ln du df ls shred split rmdir head tail seq sort uniq expr md5sum sha1sum sha256sum sha384sum sha512sum b2sum true".split(): os.symlink(os.path.abspath(a.ours), "bin/" + t)
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}; EXAMPLES = []; LOCALES = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.lower().replace("-", "").split()
 def example(name): return lambda f: EXAMPLES.append((name, f))
 def limits(**k):
@@ -25,6 +25,63 @@ def _(w):
     rows = [b"pkg%d.%0*d.tar.gz %d" % (i % 3, 1 + i % 7, i % 5, i) for i in range(300, 0, -1)]
     write("versions", b"\n".join(rows))
     return [run(w, ["sort", "-k1,1V", *opts, "versions"]) for opts in ([], ["-s"], ["-u"], ["-k2,2n"])]
+
+def scenes(w, lines):
+    """Each line runs in a folder of its own. What it said, and what is in the folder then: which names are one file, and what they hold."""
+    got = []
+    for line in lines.strip().split("\n"):
+        with tempfile.TemporaryDirectory(dir=top) as d:
+            p = subprocess.run(["bash", "-c", line.strip()], cwd=d, env={**ENV, "PATH": WHO[w] + ":/usr/bin:/bin"}, capture_output=True, timeout=30); ids = {}; there = []
+            for at, dirs, files in os.walk(d):
+                for n in sorted(dirs + files):
+                    f = at + "/" + n; s = os.lstat(f); link = os.path.islink(f); there.append((f[len(d):], "" if n in dirs and not link else ids.setdefault(s.st_ino, len(ids)), os.readlink(f) if link else open(f, "rb").read() if n in files else ""))
+            got.append((line, p.returncode, p.stdout, p.stderr.replace(WHO[w].encode() + b"/", b""), sorted(there)))
+    return got
+
+@example("cp and ln with names of one file, and links kept with -u")
+def _(w):
+    got = scenes(w, r"""
+        mkdir s; echo x > s/a; ln s/a s/b; cp -a s d; rm d/b; cp -p s/b d/b; cp -a -u s/. d
+        mkdir s; echo x > s/a; ln s/a s/b; cp -a s d; rm d/b; cp -p s/b d/b; cp -a --update=older s/. d
+        mkdir s; echo x > s/a; ln s/a s/b; mkdir d; echo 1 > d/b; cp -a -u s/. d
+        echo x > a; ln a b; mkdir d; echo 1 > d/a; echo 2 > d/b; cp -dpv -u a b d
+        echo a > F; ln -s F l; cp -fl l l
+        echo a > F; ln -s F l; cp -bl l l
+        echo a > F; ln -s F l; ln l m; cp -bl l m
+        echo a > F; ln -s F l; ln -s F m; cp -fl l m
+        echo a > F; ln -s F l; cp -fsd l l
+        echo a > F; ln -s F l; cp -fbs l l
+        echo a > F; cp -f --backup F F; cp -bfv F F
+        mkdir d; echo a > d/F; cp -fb -t d d/F; cp -fb d/F d; echo b > b; cp -fb b d/F d
+        echo a > F; cp -f --backup=numbered F F; cp -bf ./F F
+        echo a > F; ln -s F l; cp -bf l l; cp -bd l F
+        echo a > F; ln -s F l; cp -bdf l l
+        echo a > F; ln F G; cp -bf F G; cp -bd F G
+        echo a > F; echo o > F~; cp -b F~ F; mv -b F~ F; cp -b ./F~ F
+        echo a > F; echo o > F~; ln F~ t; mv -b t F
+        echo a > a; echo b > b; ln b b~; ln -f --backup=simple a b
+        echo a > a; echo b > b; ln b b~; ln -sfb a b
+        echo a > a; echo b > b; ln b b~; mv -b a b
+        echo a > F; ln F G; ln -b F G
+        mkdir a b d; ln -s ../x a/f; echo hi > b/f; cp -d a/f b/f d
+    """)
+    return got
+
+@example("holes into a pipe, filters that stop, few open files, and a folder that is gone")
+def _(w):
+    got = scenes(w, r"""
+        truncate -s 100000 h; echo end >> h; truncate -s 300000 h; cp h /dev/stdout | sha256sum; cp --sparse=always h /dev/stdout | sha256sum
+        truncate -s 3M h; mkfifo p; (sha256sum < p > o &); cp h p; sleep .3; rm p
+        yes | timeout 9 split --filter='head -c1 > $FILE.n' -n r/2 -; echo $?
+        for i in $(seq 32); do echo $i > f$i; done; ulimit -n 7; sort -n -m f*; sort -u -n -m f* f*; sort -n -m -o out f*
+        mkdir q; cd q; rmdir ../q; ls; ls -a; ls -la; ls .; echo $?
+        echo abcdefghijklmnopqrstuvwxyz > f; shred -n0 -z -s010 f; echo abcdefghijklmnopqrstuvwxyz > g; shred -n0 -z -s0x10 g; shred -s08 g
+        mkdir t; touch t/a t/b; for n in 0x10 010 08 8k +8; do ls -C -T$n t; ls -C -w$n t; TABSIZE=$n COLUMNS=$n ls -C t; done
+        for v in BLOCK_SIZE BLOCKSIZE DF_BLOCK_SIZE; do env $v=1M df -P /dev/shm | head -n1 | tr -s ' '; done; POSIXLY_CORRECT=1 BLOCK_SIZE=1M df -P /dev/shm | head -n1 | tr -s ' '
+        mkdir -p a/b; ln -s a l; ln -s nope n; rmdir l/; rmdir -p l/b/; rmdir n/
+    """)
+    if os.geteuid() == 0: got += scenes(w, "mkdir -p a/b/c; mount --bind a a/b/c || exit 9; du a > /dev/null; echo $?; umount a/b/c")
+    return got
 
 @example("head and tail find the last 20 lines across an 8 KiB boundary")
 def _(w):

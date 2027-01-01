@@ -285,6 +285,16 @@ priv fn sort_merge(mut c: Ctx, p: SortPlan, w: SortWork, output: i32) needs { Sy
         // An input that is the output as well has to be somewhere else before that is emptied.
         if same { left.push(SortRun { fd: sort_copy(mut c, w, name, i) }) } else { left.push(SortRun { name: move name }) }
     }
+    // Fewer files may be open than there are: all that was merged so far and as many more as fit, until the rest fits.
+    let most = sort_files_most() - (if output >= 0 { 1 } else { 0 })
+    while left.len() > most && most > 2 {
+        let part: Vec<SortRun> = []
+        for k in 0..most - 1 { part.push(SortRun { name: left[k].name.clone(), fd: left[k].fd }) }
+        left.drop_front(most - 1)
+        let s = SortSink.new(mut c, w, 0)
+        sort_join(mut c, p, w, part, mut s)
+        let _ = left.insert(0, SortRun { fd: s.done(mut c, w), level: 1 }) ?? ()
+    }
     if left.len() <= w.batch {
         sort_finish(mut c, p, w, mut left, output)
         return

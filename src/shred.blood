@@ -327,7 +327,7 @@ pub fn shred(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
                 if h.value.is_some() { let .Some(k) = choice(mut c, v, ["unlink", "wipe", "wipesync"], "--remove", 1) else { return true }; o.remove = k + 1 }
             }
             's' => {
-                let a = amount_of(v, "cbBkKMGTPEZYRQ0")
+                let a = if opts_based(v) is .Some(t) { amount_of(t, "cbBkKMGTPEZYRQ0") } else { Amount {} }
                 if !a.good || a.minus || a.far || a.n > std.i64.MAX.to_u64() { return misread(mut c, "invalid file size: ", v, if a.good && !a.minus { 75 } else { 0 }) }
                 o.size = .Some(a.n)
             }

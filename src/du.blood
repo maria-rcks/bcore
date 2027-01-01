@@ -152,6 +152,7 @@ pub fn du(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         }
     } else if p.rest.len() == 0 { p.rest.push(own(b".")) }
     d.several = p.rest.len() > 1 || from is .Some(_)
+    c.whole = .Some(d.end)
     let sum = DuSum {}
     for operand in p.rest {
         if operand.len() == 0 { c.complain("invalid zero-length file name", 0); continue }
@@ -241,7 +242,8 @@ priv fn du_visit(mut c: Ctx, mut d: Du, dir: i32, name: [u8], mut path: std.byte
     let folder = a.folder()
     for up in d.above {
         if folder && up == a.id {
-            if d.follow != 'L' {
+            // A folder that is mounted inside of itself is no damage.
+            if d.follow != 'L' && !du_mounted(dir, name) {
                 let m = own(b"WARNING: Circular directory structure.\nThis almost certainly means that you have a corrupted file system.\nNOTIFY YOUR SYSTEM MANAGER.\nThe following directory is part of the cycle:\n  ")
                 m.push_bytes(quoted(path, false))
                 m.push_byte('\n')
@@ -293,6 +295,13 @@ priv fn du_visit(mut c: Ctx, mut d: Du, dir: i32, name: [u8], mut path: std.byte
         if if d.least < 0 { size <= (0 - d.least).to_u64() } else { size >= d.least.to_u64() } { du_show(mut c, d, shown, path) }
     }
     true
+}
+
+/// Whether something is mounted here, as far as the kernel tells.
+priv fn du_mounted(dir: i32, name: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let st = StatX {}
+    let ok = try { let _ = Sys.sys_statx(332, dir.to_i64(), name, 0x900, 0xfff, mut st)?; true } catch { std.os.Errno { .. } => false }
+    ok && st.attributes & 0x2000 != 0
 }
 
 /// When what `stat` shows of a file changed last.

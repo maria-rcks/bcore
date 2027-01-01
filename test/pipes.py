@@ -170,7 +170,19 @@ def filling(name, args, d, limit):
         res.append((p.returncode, p.stderr, short(open(d + "/out", "rb").read())))
     return [f"gnu  {res[0]}\n  ours {res[1]}"] if res[0] != res[1] else []
 
+def together(name, args, each, d):
+    """Four at once write into one pipe. No line may be torn."""
+    want = sorted(b"".join(subprocess.run(args + e, executable=OURS, capture_output=True, env=ENV).stdout for e in each).splitlines())
+    for _ in range(5):
+        a, b = os.pipe(); ps = [subprocess.Popen(args + e, executable=OURS, stdout=b, env=ENV) for e in each]; os.close(b)
+        with open(a, "rb") as f: got = f.read()
+        [p.wait() for p in ps]
+        if sorted(got.splitlines()) != want: return ["torn lines"]
+    return []
+
 def cases():
+    yield "factor, four into one pipe", together, (["factor"], [[str(n) for n in range(k * 20000, k * 20000 + 20000)] for k in range(1, 5)]), {}
+    yield "du -a, four into one pipe", together, (["du", "-a"], [["/usr/share"]] * 4), {}
     yield from decode_cases()
     big, huge = text(1, 130 << 20), text(2, 250 << 20); many = SUM * 5000; r = random.Random(3)
     yield "sort -f, 130 MB from a pipe", large, (["sort", "-f"], big), {}

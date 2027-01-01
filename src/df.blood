@@ -26,6 +26,7 @@ pub fn df(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let all = false
     let inodes = false
     let posix = false
+    let sized = false
     let kinds = false
     let near = false
     let total = false
@@ -38,15 +39,15 @@ pub fn df(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         let v = own(h.value ?? std.bytes.Bytes.new())
         match h.id {
             'a' => all = true
-            'B' | 1 => { let .Some(s) = ls_size_of(v) else { return sizes_wrong(mut c, if h.id == 1 { "--block-size" } else { "-B" }, v) }; size = move s }
+            'B' | 1 => { let .Some(s) = ls_size_of(v) else { return sizes_wrong(mut c, if h.id == 1 { "--block-size" } else { "-B" }, v) }; size = move s; sized = true }
             'i' | 'P' | 'T' => {
                 if output { let m = own(b"options -"); m.push_byte(h.id); m.push_str(" and --output are mutually exclusive"); return usage(mut c, m, 1) }
                 if h.id == 'i' { inodes = true } else if h.id == 'P' { posix = true } else { kinds = true }
             }
-            'h' => size = LsSize { unit: 1, scale: 1024 }
-            'H' => size = LsSize { unit: 1, scale: 1000 }
-            'k' => size = LsSize { unit: 1024 }
-            'm' => size = LsSize { unit: 1 << 20 }
+            'h' => { size = LsSize { unit: 1, scale: 1024 }; sized = true }
+            'H' => { size = LsSize { unit: 1, scale: 1000 }; sized = true }
+            'k' => { size = LsSize { unit: 1024 }; sized = true }
+            'm' => { size = LsSize { unit: 1 << 20 }; sized = true }
             'l' => near = true
             2 => {
                 let other: u8 = if inodes { 'i' } else if posix && !kinds { 'P' } else if kinds { 'T' } else { 0 }
@@ -72,7 +73,8 @@ pub fn df(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         for k in (if inodes { [2u64, 3, 4, 5] } else { [6u64, 7, 8, 9] }) { fields.push(k) }
         fields.push(11)
     }
-    if posix && size.scale == 0 && size.unit == 1024 { size = LsSize { unit: 1024 } }
+    // What the variables say about sizes isn't for -P.
+    if posix && !sized { size = LsSize { unit: if env_get("POSIXLY_CORRECT\0") is .Some(_) { 512 } else { 1024 } } }
     if sync { let _ = Sys.sys_identity(162, 0) }
 
     let mounts = df_mounts(mut c) ?? []

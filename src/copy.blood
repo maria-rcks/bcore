@@ -401,14 +401,16 @@ priv fn cp_same(h: CpHow, s: CpSpot, a: CpLook, b: CpLook) -> bool needs { Sys, 
     let to_end = if to.link() { cp_look(s.to_dir, s.to, 0) } else { to }
     let entry = from.id == to.id
     let end = from_end.code == 0 && to_end.code == 0 && from_end.id == to_end.id
-    if !entry && !end || entry && (h.hard || h.soft && from.link()) { return false }
+    if !entry && !end || entry && (h.hard || h.soft && from.link() && !a.link()) { return false }
     let replaced = h.clear || h.backup != .Off
+    // The link goes, and a name of the file takes its place.
+    if h.hard && !a.link() && to.link() && (h.force || replaced) { return false }
     // Two names of one file. Only one of them can be given up.
-    if entry { return cp_same_name(s) || (h.move_ || !replaced || from.link() && !a.link()) && !(h.move_ && h.backup != .Off) }
+    if entry { return cp_same_name(s) || (h.move_ || !replaced) && !(h.move_ && h.backup != .Off) }
     // One of them is a link to the other, or both are links to one file.
     if h.move_ && h.backup != .Off { return false }
     if h.soft && from.link() && to.link() { return false }
-    if a.link() { return !to.link() && !h.soft && (!h.move_ || to.links == 1 || cp_leads_to(s)) }
+    if a.link() { return !to.link() && (h.move_ || h.backup == .Off) && (!h.move_ || to.links == 1 || cp_leads_to(s)) }
     if from.link() { return !to.link() || !(replaced || h.move_) }
     if to.link() && (replaced || h.move_ || h.hard || h.soft) { return false }
     true
@@ -514,6 +516,17 @@ priv fn cp_rename(dir: i32, from: [u8], to: [u8]) -> i32 needs { Sys, std.os.Lib
     try { Sys.sys_renameat(dir, from, dir, to)? } catch { std.os.Errno { code } => code }
 }
 
+/// Gives what is at `from` the name of its backup.
+priv fn cp_back_up(dir: i32, from: [u8], to: [u8]) -> i32 needs { Sys, std.os.Libc } {
+    let code = cp_rename(dir, from, to)
+    // Where both are names of one file already, renaming does nothing. The old name still has to go.
+    if code == 0 {
+        let left = cp_look(dir, from, NO_FOLLOW)
+        if left.code == 0 && left.id == cp_look(dir, to, NO_FOLLOW).id { return files_unlink(dir, from, 0) }
+    }
+    code
+}
+
 /// `'FROM' -> 'TO'`, with the name of a backup.
 priv fn cp_said(mut c: Ctx, word: str, from: [u8], to: [u8], backup: [u8]) needs { Sys, std.os.Libc } {
     c.out.push_bytes(named_two(word, from, " -> ", to))
@@ -580,6 +593,20 @@ priv fn cp_item(mut c: Ctx, mut j: CpJob, s: CpSpot, mut from: std.bytes.Bytes, 
         let end = cp_look(s.to_dir, s.to, 0)
         if end.folder() { b = end }
     }
+    if b.code == ENOENT && through && s.top && j.many && !s.fresh {
+        let link = cp_look(s.to_dir, s.to, NO_FOLLOW)
+        if link.link() && j.placed.contains(cp_key(s.to, link.id)) { c.complain(named_two("will not copy ", from, " through just-created symlink ", to), 0); return false }
+    }
+    // With -f and a backup, a file onto itself leaves a second copy under the name of the backup.
+    if b.code == 0 && s.to_dir == HERE && h.force && h.backup != .Off && !h.move_ && !h.install && !a.folder() && std.bytes.eq(from, to) && cp_same_name(s) {
+        let name = cp_backup_name(mut j, s.to_dir, s.to)
+        let shown = cp_backup_shown(to, name)
+        let all = h.backup
+        j.how.backup = .Off
+        let done = cp_item(mut c, mut j, CpSpot { from_dir: s.from_dir, from: s.from.clone(), to_dir: s.to_dir, to: move name, top: s.top }, mut from, mut shown)
+        j.how.backup = all
+        return done
+    }
     let there = b.code == 0
     let backup = std.bytes.Bytes.new()
     // What has to go waits here until the new one is there.
@@ -594,11 +621,14 @@ priv fn cp_item(mut c: Ctx, mut j: CpJob, s: CpSpot, mut from: std.bytes.Bytes, 
             let named_ = cp_look(s.from_dir, s.from, NO_FOLLOW)
             if named_.link() {
                 if cp_look(s.from_dir, s.from, 0).id == b.id { return true }
-                if named_.id == b.id && !h.force && !h.clear && h.backup == .Off { c.complain(named_two("cannot create hard link ", to, " to ", from), EEXIST); return false }
+                if b.link() && cp_look(s.to_dir, s.to, 0).id == a.id && !h.force && !h.clear && h.backup == .Off { if h.say { cp_said(mut c, "", from, to, b"") }; c.complain(named_two("cannot create hard link ", to, " to ", from), EEXIST); return false }
             }
         }
         // For `mv`, other complaints and the question about a backup come first where a folder is involved.
         let early = if h.move_ { if a.folder() { h.backup == .Off || files_base(from).len() == 0 || cp_same_name(s) } else { !b.folder() } } else { !a.folder() }
+        // Two names of one link, and links are copied as such: that is what it is to be.
+        if early && !h.move_ && !h.install && h.backup == .Off && a.link() && a.id == b.id && !h.hard && !cp_same_name(s) { return true }
+        if early && h.update == .Older && h.backup != .Off && !h.move_ && !a.link() && b.link() && cp_newer(a, b) { return true }
         if early && cp_same(h, s, a, b) {
             c.complain(ending(named_two("", from, " and ", to), " are the same file"), 0)
             return false
@@ -606,8 +636,8 @@ priv fn cp_item(mut c: Ctx, mut j: CpJob, s: CpSpot, mut from: std.bytes.Bytes, 
         // All that is in it is there already.
         if a.folder() && !h.move_ && !h.hard && a.id == b.id && h.update == .Skip { return true }
         if a.folder() && !h.move_ && !h.hard && (a.id == b.id || b.link() && cp_look(s.to_dir, s.to, 0).id == a.id) { c.complain(ending(named_two("", from, " and ", to), " are the same file"), 0); return false }
-        if h.hard && !a.folder() && (a.id == b.id || cp_look(s.from_dir, s.from, NO_FOLLOW).id == b.id) { return true }
-        if h.update == .Older && !a.folder() && (b.times[2] > a.times[2] || b.times[2] == a.times[2] && b.times[3] >= a.times[3]) { return true }
+        if h.hard && !a.folder() && a.id == b.id { return true }
+        if h.update == .Older && !a.folder() && cp_newer(a, b) { return h.move_ || b.folder() || cp_mirror(mut c, mut j, s, a, b, to) }
         if !h.move_ && h.ask && !a.folder() && !cp_asks(mut c, mut j, s, b, to) { c.status = 1; return false }
         if h.move_ && (h.ask || !h.force && !h.quiet && !b.link() && Sys.sys_access_at_quiet(s.to_dir, s.to, 2, AS_WORKING) != 0 && Sys.sys_isatty(0) == 1) {
             if !cp_asks(mut c, mut j, s, b, to) { c.status = 1; return false }
@@ -629,16 +659,15 @@ priv fn cp_item(mut c: Ctx, mut j: CpJob, s: CpSpot, mut from: std.bytes.Bytes, 
         if h.backup != .Off && !(b.folder() && !h.move_) && files_base(s.from.view_range(0, s.from.len() - 1)).len() > 0 {
             backup = cp_backup_name(mut j, s.to_dir, s.to)
             // A backup must not take the place of the source.
-            let taken = cp_look(s.to_dir, backup, NO_FOLLOW)
-            if taken.code == 0 && taken.id == cp_look(s.from_dir, s.from, NO_FOLLOW).id && h.backup != .Numbered {
+            if h.backup != .Numbered && cp_same_name(CpSpot { from_dir: s.from_dir, from: s.from.clone(), to_dir: s.to_dir, to: backup.clone(), top: true }) {
                 c.complain(ending(named_two("backing up ", to, " might destroy source;  ", from), if h.move_ { " not moved" } else { " not copied" }), 0)
                 return false
             }
-            let code = cp_rename(s.to_dir, s.to, backup)
+            let code = cp_back_up(s.to_dir, s.to, backup)
             if code != 0 && code != ENOENT { c.complain(named("cannot backup ", to), code); return false }
             if code != 0 { backup.clear() }
             there = false
-        } else if !a.folder() && !b.folder() && (h.clear || !h.move_ && !h.bare && (h.links && b.links > 1 && b.plain() || !data && !follows)) {
+        } else if !a.folder() && !b.folder() && (h.clear || !h.move_ && !h.bare && (h.links && b.links > 1 && (b.plain() || (h.hard || h.soft) && b.link()) || !data && !follows)) {
             let code = cp_aside(s, mut aside)
             if code != 0 && code != ENOENT { c.complain(named("cannot remove ", to), code); return false }
             cp_removed(mut c, h, to)
@@ -666,6 +695,26 @@ priv fn cp_item(mut c: Ctx, mut j: CpJob, s: CpSpot, mut from: std.bytes.Bytes, 
         cp_restore(mut c, h, s, backup, to, kept)
     }
     done
+}
+
+/// Whether what is there is as new as the source.
+priv fn cp_newer(a: CpLook, b: CpLook) -> bool { b.times[2] > a.times[2] || b.times[2] == a.times[2] && b.times[3] >= a.times[3] }
+
+/// With -u nothing has to be copied, but names of one file shall become names of one file here as well, if links are kept. The first one that
+/// was looked at stays as it is.
+priv fn cp_mirror(mut c: Ctx, mut j: CpJob, s: CpSpot, a: CpLook, b: CpLook, to: [u8]) -> bool needs { Sys, std.os.Libc } {
+    if !j.how.links || a.links < 2 { return true }
+    if j.links.get_view(a.id) is .Some(first) {
+        let old = first.path.clone()
+        let first_id = first.id
+        if cp_look(HERE, old, NO_FOLLOW).id == first_id {
+            let code = if b.id == first_id { 0 } else { cp_link(HERE, old, s, 0, true, true) }
+            if code != 0 { c.complain(named_two("cannot create hard link ", to, " to ", old.view_range(0, old.len() - 1)), code) } else { cp_removed(mut c, j.how, to) }
+            return code == 0
+        }
+    }
+    j.links.insert(a.id, CpPlace { path: cpath(to), id: cp_look(s.to_dir, s.to, NO_FOLLOW).id })
+    true
 }
 
 /// Notes what an operand became, for the ones that follow.
@@ -1098,16 +1147,29 @@ priv fn cp_data(src: i32, dst: i32, i: Info) needs { Sys, std.os.Libc } fails { 
     cp_all(src, dst)?
 }
 
-/// Skips a hole between two runs of data in the output.
+/// Skips a hole between two runs of data in the output. A pipe has no holes, so it gets the zeros.
 priv fn cp_skip(dst: i32, amount: u64) needs { Sys, std.os.Libc } fails { CpFailure } {
     try { let _ = Sys.sys_lseek(dst, amount.to_i64(), std.os.SEEK_CUR)? } catch {
+        std.os.Errno { code } if code == 29 => {
+            let zeros = std.bytes.Bytes.zeroed(if amount < 65536 { amount } else { 65536 })
+            let left = amount
+            while left > 0 {
+                let n = if left < zeros.len() { left } else { zeros.len() }
+                try { write_all(dst, zeros.view_range(0, n))? } catch { std.os.Errno { code } => fail CpFailure { step: .Write, code } }
+                left -= n
+            }
+        }
         std.os.Errno { code } => fail CpFailure { step: .SeekTarget, code }
     }
 }
 
-/// Seeking past the end alone doesn't extend a file.
-priv fn cp_extend(dst: i32, size: u64) needs { Sys, std.os.Libc } fails { CpFailure } {
-    try { let _ = Sys.sys_ftruncate(dst, size.to_i64())? } catch { std.os.Errno { code } => fail CpFailure { step: .Extend, code } }
+/// Seeking past the end alone doesn't extend a file. `skipped` of it is a hole that nobody has skipped yet.
+priv fn cp_extend(dst: i32, size: u64, skipped: u64) needs { Sys, std.os.Libc } fails { CpFailure } {
+    try { let _ = Sys.sys_ftruncate(dst, size.to_i64())? } catch {
+        std.os.Errno { code } => {
+            if seek(dst, 0, std.os.SEEK_CUR) is .None { cp_skip(dst, skipped)? } else { fail CpFailure { step: .Extend, code } }
+        }
+    }
 }
 
 /// Without SEEK_DATA, skip runs of zero blocks. A hole may span several buffers.
@@ -1138,7 +1200,7 @@ priv fn cp_scan(src: i32, dst: i32) needs { Sys, std.os.Libc } fails { CpFailure
         total += n
         continue()
     }
-    if skip != 0 { cp_skip(dst, skip)?; cp_extend(dst, total)? }
+    if skip != 0 { cp_skip(dst, skip)?; cp_extend(dst, total, 0)? }
 }
 
 /// Copies the extents of a sparse file, leaving the same holes between them.
@@ -1177,7 +1239,7 @@ priv fn cp_holes(src: i32, dst: i32, size: u64) needs { Sys, std.os.Libc } fails
         }
         at = to
     }
-    if at < size { cp_extend(dst, size)? }
+    if at < size { cp_extend(dst, size, size - at)? }
 }
 
 
