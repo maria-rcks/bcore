@@ -67,7 +67,7 @@ pub fn file(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         if lost && w.strict { c.complain(k.text, 0); return true }
         if !w.brief {
             let shown = kind_shown(n)
-            kind_visible(mut c.out, shown, utf8)
+            kind_visible(mut c.out, shown, utf8, true)
             if w.zero { c.out.push_byte(0) }
             c.out.push_bytes(w.sep)
             c.out.push_byte(' ')
@@ -87,10 +87,15 @@ pub fn file(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
 
 priv fn kind_shown(name: [u8]) -> std.bytes.Bytes { if std.bytes.eq(name, b"-") { own(b"/dev/stdin") } else { own(name) } }
 
-/// Control letters become `\ooo`.
-priv fn kind_visible(mut out: std.bytes.Bytes, d: [u8], utf8: bool) {
-    for b in d {
-        if b >= 32 && b != 127 && (b < 128 || utf8) { out.push_byte(b); continue }
+/// Control letters become `\ooo`, and so does what is no letter. With `short` one of more than a byte is told by the last 8 bits of its number.
+priv fn kind_visible(mut out: std.bytes.Bytes, d: [u8], utf8: bool, short: bool) {
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        let n = quote_shown(d, i, utf8)
+        if n > 0 { out.push_bytes(d[i..i + n]); i += n; continue }
+        n = if utf8 && short { utf8_len(d, i) } else { 0 }
+        if n > 1 { b = d[i + n - 1] & 0x3f | d[i + n - 2] << 6; i += n } else { i += 1 }
         out.push_byte('\\')
         for s in [6u8, 3, 0] { out.push_byte('0' + (b >> s & 7)) }
     }
@@ -105,7 +110,7 @@ priv fn kind_named(w: KindWay, name: [u8], mut lost: bool) -> Kind needs { Sys, 
     if a.code != 0 {
         lost = true
         let m = own(b"cannot open `")
-        kind_visible(mut m, name, true)
+        kind_visible(mut m, name, utf8_locale() ?? false, false)
         m.push_str("' (")
         m.push_str(reason(a.code))
         m.push_byte(')')

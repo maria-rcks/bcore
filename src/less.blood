@@ -326,7 +326,7 @@ priv fn less_say(mut l: Less, text: [u8]) { l.message = own(text) }
 priv fn less_ask(mut l: Less) needs { Sys, std.os.Libc } {
     l.screen.out.push_str("\r\x1b[K")
     if l.message.len() > 0 {
-        let m = l.message.clone()
+        let m = pager_clean(l.message)
         m.push_str("  (press RETURN)")
         l.screen.out.push_str("\x1b[7m")
         l.screen.out.push_bytes(m)
@@ -338,13 +338,15 @@ priv fn less_ask(mut l: Less) needs { Sys, std.os.Libc } {
     if l.letters.len() > 0 || l.count.is_some() {
         l.screen.out.push_str(if l.letters.len() > 0 { " " } else { ":" })
         if l.count is .Some(n) { l.screen.out.push_u64(n) }
-        for b in l.letters { if b == 27 { l.screen.out.push_str("ESC") } else if b < 32 { l.screen.out.push_byte('^'); l.screen.out.push_byte(b + 64) } else { l.screen.out.push_byte(b) } }
+        let typed = std.bytes.Bytes.new()
+        for b in l.letters { typed.push_byte(b) }
+        l.screen.out.push_bytes(pager_clean(typed))
         l.screen.send()
         return
     }
     if l.later { l.screen.send(); return }
     let proto = if l.helped { own(LESS_IN_HELP) } else if l.level == 0 { l.short.clone() } else if l.level == 1 { l.medium.clone() } else { l.long.clone() }
-    let t = less_prompt(mut l, proto)
+    let t = pager_clean(less_prompt(mut l, proto))
     l.asked = true
     if l.filter.is_some() { l.screen.out.push_str("& ") }
     if t.len() == 0 { l.screen.out.push_byte(':') } else {
@@ -352,7 +354,7 @@ priv fn less_ask(mut l: Less) needs { Sys, std.os.Libc } {
         let from: u64 = 0
         while text_width(t.view_range(from, t.len()), true) >= l.screen.cols { from += 1; while from < t.len() && t.byte(from) & 0xc0 == 0x80 { from += 1 } }
         l.screen.out.push_str("\x1b[7m")
-        for b in t.view_range(from, t.len()) { l.screen.out.push_byte(if b < 32 || b == 127 { '?' } else { b }) }
+        l.screen.out.push_bytes(t.view_range(from, t.len()))
         l.screen.out.push_str("\x1b[m")
     }
     l.screen.send()
@@ -402,8 +404,7 @@ priv fn less_line(mut l: Less, ask: str) -> Option<std.bytes.Bytes> needs { Sys,
     loop {
         l.screen.out.push_str("\r\x1b[K")
         l.screen.out.push_str(ask)
-        let shown = std.bytes.Bytes.new()
-        for b in d.view_of() { if b < 32 || b == 127 { shown.push_byte('^'); shown.push_byte(b ^ 64) } else { shown.push_byte(b) } }
+        let shown = pager_clean(d)
         let from: u64 = 0
         while text_width(shown.view_range(from, shown.len()), true) + ask.len() + 1 > l.screen.cols && from < shown.len() { from += 1; while from < shown.len() && shown.byte(from) & 0xc0 == 0x80 { from += 1 } }
         l.screen.out.push_bytes(shown.view_range(from, shown.len()))
@@ -682,7 +683,7 @@ priv fn less_ready(mut l: Less) needs { Sys, std.os.Libc } {
 
 priv fn less_sure(mut l: Less) -> bool needs { Sys, std.os.Libc } {
     l.screen.out.push_str("\r\x1b[K\"")
-    l.screen.out.push_bytes(l.text.name)
+    l.screen.out.push_bytes(pager_clean(l.text.name))
     l.screen.out.push_str("\" may be a binary file.  See it anyway? ")
     l.screen.send()
     loop { if less_key(mut l, false, -1) is .Some(b) { l.screen.out.push_str("\r\n"); return b == 'y' || b == 'Y' }; if l.over || l.text.broke { l.text.broke = false; return false } }
@@ -1129,13 +1130,13 @@ priv fn less_pour(mut c: Ctx, files: Vec<LessFile>) needs { Sys, std.os.Libc } {
     for f in files {
         let fd: i32 = 0
         if !std.bytes.eq(f.name, b"-") {
-            if path_info(f.name) is .Some(i) && i.mode & 0xf000 == 0x4000 { let m = f.name.clone(); m.push_str(" is a directory"); c.complain(m, 0); continue }
+            if path_info(f.name) is .Some(i) && i.mode & 0xf000 == 0x4000 { let m = pager_clean(f.name); m.push_str(" is a directory"); c.complain(m, 0); continue }
             fd = files_open(HERE, f.name, O_RDONLY, 0)
-            if fd < 0 { c.complain(f.name, -fd); continue }
+            if fd < 0 { c.complain(pager_clean(f.name), -fd); continue }
         }
         let buf = std.bytes.Bytes.new()
         let code: i32 = try { let _ = c.copy_rest(fd, std.u64.MAX, mut buf)?; 0 } catch { std.os.Errno { code } => code }
-        if code != 0 { c.complain(f.name, code) }
+        if code != 0 { c.complain(pager_clean(f.name), code) }
         if fd > 0 { c.close(fd) }
     }
 }
@@ -1168,16 +1169,16 @@ pub fn less(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         l.files.push(LessFile { name: own(b"-") })
     }
     if Sys.sys_isatty(1) != 1 {
-        if wrong.len() > 0 { c.complain(wrong, 0); return true }
+        if wrong.len() > 0 { c.complain(pager_clean(wrong), 0); return true }
         less_pour(mut c, l.files)
         return true
     }
     // The first file that can be opened.
     let told = std.bytes.Bytes.new()
-    if wrong.len() > 0 { told.push_bytes(wrong); told.push_byte('\n') }
+    if wrong.len() > 0 { told.push_bytes(pager_clean(wrong)); told.push_byte('\n') }
     while l.files.len() > 0 {
         if less_open(mut l) { break }
-        told.push_bytes(l.message)
+        told.push_bytes(pager_clean(l.message))
         told.push_byte('\n')
         l.message.clear()
         l.files = less_without(l.files, 0)

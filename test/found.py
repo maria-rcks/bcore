@@ -124,6 +124,17 @@ def _(w):
         write(d + "/out", b"1\n2\n"); p = subprocess.run(["bash", "-c", "ulimit -n 5; sort -m -o out out out"], cwd=d, env={**ENV, "PATH": WHO[w] + ":/usr/bin:/bin"}, capture_output=True); got.append(open(d + "/out", "rb").read() in (b"1\n2\n", b"1\n1\n2\n2\n") and (p.returncode == 0) == (len(open(d + "/out").read()) == 8))
     return got
 
+@example("names with control codes, as the original cleans them")
+def _(w):
+    got = []
+    for odd in (b"\x1b[31m", b"\x07", b"\x7f", b"\xc2\x9b31m", b"\xff", b"\xe2\x82", b"\xe2\x80\xa8", b"\xcd\xb8", b"\xc3\xa9", b"\xf0\x9f\x98\x80"):
+        name = b"a" + odd + b"z"
+        for loc in ("C.UTF-8", "C"):
+            with tempfile.TemporaryDirectory(dir=top) as d:
+                open(d.encode() + b"/" + name, "wb").write(b"hi\n"); write(d + "/list", name + b"\n")
+                for c in (["file", name], ["file", "-i", name], ["file", "-f", "list"], ["file", name + b"Q"]): p = subprocess.run([WHO[w] + "/" + c[0], *c[1:]], cwd=d, env={"LC_ALL": loc}, capture_output=True); got.append((p.returncode, p.stdout, p.stderr))
+    return got
+
 @example("file says what it can't read, and knows keys")
 def _(w):
     if not os.path.exists(WHO["gnu"] + "/file"): return []

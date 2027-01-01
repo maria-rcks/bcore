@@ -28,7 +28,14 @@ priv fn Unzip.worse(mut u: Unzip, status: i32) { if status > u.status { u.status
 /// A name as it may be shown.
 priv fn zip_shown(d: [u8]) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
-    for x in d { if x < 32 || x == 127 { b.push_byte('^'); b.push_byte(x ^ 64) } else { b.push_byte(x) } }
+    for i in 0..d.len() {
+        let x = d[i]
+        if x < 32 || x == 127 { b.push_byte('^'); b.push_byte(x ^ 64); continue }
+        // U+0080 to U+009F steer a terminal as well.
+        if x == 0xc2 && i + 1 < d.len() && d[i + 1] >= 0x80 && d[i + 1] < 0xa0 { b.push_bytes(pager_clean(d[i..i + 2])); continue }
+        if i > 0 && d[i - 1] == 0xc2 && x >= 0x80 && x < 0xa0 { continue }
+        b.push_byte(x)
+    }
     b
 }
 

@@ -230,6 +230,26 @@ pub fn PagerText.letter(mut t: PagerText, p: u64, first: i32, mut whole: std.byt
     if n == whole.len() { n } else { whole.truncate(1); 0 }
 }
 
+/// A name or a message with everything that could steer the terminal spelled out, as less does it: `ESC`, `^G` and `<U+009B>`.
+pub fn pager_clean(d: [u8]) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        i += 1
+        if b == 27 { o.push_str("ESC"); continue }
+        if b < 32 || b == 127 { o.push_byte('^'); o.push_byte(b ^ 64); continue }
+        if b < 128 { o.push_byte(b); continue }
+        let n = utf8_len(d, i - 1)
+        if b == 0xc2 && n == 2 && d[i] < 0xa0 { b = d[i]; i += 1; n = 0 }
+        if n > 1 { o.push_bytes(d[i - 1..i - 1 + n]); i += n - 1; continue }
+        o.push_str("<U+")
+        o.push_hex(b.to_u64(), 4, .Upper)
+        o.push_byte('>')
+    }
+    o
+}
+
 /// Whether a letter would steer the terminal or end a line there: U+0080 to U+009F, U+2028 and U+2029.
 priv fn pager_hidden(d: std.bytes.Bytes) -> bool {
     if d.len() == 2 { return d.byte(0) == 0xc2 && d.byte(1) < 0xa0 }

@@ -68,7 +68,7 @@ pub fn run_parts(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     }
     for dir in p.rest {
         let fd = files_open(HERE, dir, O_RDONLY | O_DIRECTORY, 0)
-        if fd < 0 { let m = own(b"failed to open directory "); m.push_bytes(dir); c.complain(m, -fd); continue }
+        if fd < 0 { let m = own(b"failed to open directory "); m.push_bytes(quoted(dir, false)); c.complain(m, -fd); continue }
         let room = std.bytes.Bytes.new()
         let n = files_names(fd, mut room)
         let _ = Sys.sys_close(fd)

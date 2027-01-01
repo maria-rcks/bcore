@@ -31,16 +31,16 @@ priv fn more_rows(mut m: More, n: u64) needs { Sys, std.os.Libc } {
     m.screen.send()
 }
 
-priv fn more_title(mut m: More, name: [u8]) { for w in [own(b"::::::::::::::"), own(name), own(b"::::::::::::::")] { m.screen.out.push_bytes(w); m.screen.out.push_str("\r\n") } }
+priv fn more_title(mut m: More, name: [u8]) { for w in [own(b"::::::::::::::"), pager_clean(name), own(b"::::::::::::::")] { m.screen.out.push_bytes(w); m.screen.out.push_str("\r\n") } }
 
 /// Opens the file at hand, with its name above it if there are several. False after a complaint.
 priv fn more_open(mut c: Ctx, mut m: More, title: bool) -> bool needs { Sys, std.os.Libc } {
     let name = m.names[m.which].clone()
     let t = pager_text()
     if std.bytes.eq(name, b"-") { t.fd = 0 } else {
-        if path_info(name) is .Some(i) && i.mode & 0xf000 == 0x4000 { m.screen.out.push_str("\r\n*** "); m.screen.out.push_bytes(name); m.screen.out.push_str(": directory ***\r\n\r\n"); m.screen.send(); return false }
+        if path_info(name) is .Some(i) && i.mode & 0xf000 == 0x4000 { m.screen.out.push_str("\r\n*** "); m.screen.out.push_bytes(pager_clean(name)); m.screen.out.push_str(": directory ***\r\n\r\n"); m.screen.send(); return false }
         t.fd = files_open(HERE, name, O_RDONLY | O_NOCTTY, 0)
-        if t.fd < 0 { let x = own(b"cannot open "); x.push_bytes(name); c.warn_code(x, -t.fd); return false }
+        if t.fd < 0 { let x = own(b"cannot open "); x.push_bytes(pager_clean(name)); c.warn_code(x, -t.fd); return false }
         t.name = name.clone()
     }
     t.pipe = !(file_info(t.fd) is .Some(i) && i.regular()) || t.fd == 0 || seek(t.fd, 0, std.os.SEEK_CUR) is .None
@@ -57,7 +57,7 @@ priv fn more_open(mut c: Ctx, mut m: More, title: bool) -> bool needs { Sys, std
 
 priv fn more_ask(mut m: More, next: bool, text: str) needs { Sys, std.os.Libc } {
     m.screen.out.push_str("\r\x1b[K\x1b[7m--More--")
-    if next { m.screen.out.push_str("(Next file: "); m.screen.out.push_bytes(m.names[m.which + 1]); m.screen.out.push_byte(')') }
+    if next { m.screen.out.push_str("(Next file: "); m.screen.out.push_bytes(pager_clean(m.names[m.which + 1])); m.screen.out.push_byte(')') }
     else if m.text.size() is .Some(n) && n > 0 && !m.text.pipe { m.screen.out.push_byte('('); m.screen.out.push_u64(if n < 1 << 56 { m.seen * 100 / n } else { m.seen / (n / 100) }); m.screen.out.push_str("%)") }
     if text.len() > 0 { m.screen.out.push_str(text) } else if m.hints { m.screen.out.push_str("[Press space to continue, 'q' to quit.]") }
     m.screen.out.push_str("\x1b[m")
@@ -326,7 +326,7 @@ pub fn more(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
                     }
                     if k == 'f' {
                         m.screen.out.push_byte('"')
-                        m.screen.out.push_bytes(m.names[m.which])
+                        m.screen.out.push_bytes(pager_clean(m.names[m.which]))
                         m.screen.out.push_str("\" line ")
                         if m.text.lines_before(m.at) is .Some(x) { m.screen.out.push_u64(x) }
                         m.screen.send()
