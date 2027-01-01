@@ -288,6 +288,15 @@ def guard(ours, seconds):
         if p.returncode == 0 and (os.path.islink(n) or os.stat(n).st_mode & 0o7777 != 0o600): wrong.append(("a link was taken", n))
     if open(top + "/mine").read() != "keep" or os.path.exists(top + "/many/nowhere"): wrong.append("something was written through a link")
     told("mktemp, names nobody else has", 3022, wrong); shutil.rmtree(top + "/many")
+    # No name for a file, whatever links or slashes lead to it, may put a link to itself in its place.
+    wrong = []; os.mkdir(top + "/same"); tries = 0
+    for opt in (["-sf"], ["-srf"], ["-sfn"], ["-sfT"], ["-f"], ["-fL"], ["-sfr", "-n"]):
+        for name in ("a", "a/", "./a", "a//", "a/.", "la", "la/", "dir/../a", "ld/../a/", "lla"):
+            for to in ([], ["a"], ["a/"], ["./a"], ["."], ["dir/.."], ["ld/.."]):
+                shutil.rmtree(top + "/same"); os.makedirs(top + "/same/dir"); open(top + "/same/a", "w").write("keep"); [os.symlink(x, f"{top}/same/{y}") for x, y in (("a", "la"), ("la", "lla"), ("dir", "ld"))]
+                subprocess.run(["ln", *opt, name, *to], executable=ours, cwd=top + "/same", capture_output=True); tries += 1
+                if os.path.islink(top + "/same/a") or open(top + "/same/a").read() != "keep": wrong.append((opt, name, to))
+    told("ln, a file that is its own target", tries, wrong)
     # What the disk refuses shows.
     wrong = [(a, e) for a in (["mine"], ["-d", "mine"], ["-f", "mine"]) for e in ("EIO", "ENOSPC", "EDQUOT") if subprocess.run([STRACE, "-qq", "-o", "/dev/null", "-e", "trace=fsync,fdatasync,syncfs", "-e", f"inject=fsync,fdatasync,syncfs:error={e}", ours, "sync", *a], cwd=top, capture_output=True).returncode != 1]
     told("sync, a write that fails", 9, wrong)

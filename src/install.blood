@@ -235,6 +235,8 @@ priv fn install_file(mut c: Ctx, mut i: Install, dir: i32, from: [u8], name: [u8
         let code = files_chown(-1, dir, name, i.uid, i.gid, NO_FOLLOW.to_u64())
         if code != 0 { c.complain(named("cannot change ownership of ", to), code); return }
     }
+    // A folder can give its files an access list of its own. Here the mode alone says who may do what.
+    CpBag.of(-1, dir, name).drop_(ACL)
     let code = files_chmod(dir, name, i.mode, NO_FOLLOW)
     if code != 0 { c.complain(named("cannot change permissions of ", to), code) }
 }
