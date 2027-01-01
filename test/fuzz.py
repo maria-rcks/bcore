@@ -4,7 +4,7 @@
 usage: fuzz.py OURS ORIGINALS_DIR [--tools head,cat] [--seconds 40] [--jobs N] [--seed N]
 OURS is the multi-call binary. Prints each distinct difference with the command that shows it.
 """
-import argparse, re, base64, collections, fcntl, hashlib, multiprocessing as mp, os, random, shutil, struct, subprocess, sys, tempfile, termios, time
+import argparse, re, base64, collections, fcntl, hashlib, json, multiprocessing as mp, os, random, shutil, struct, subprocess, sys, tempfile, termios, time
 
 WORDS = [b"a", b"b", b"foo", b"bar baz", b"", b"", b"\t", b" x", b"x ", b"10", b"9", b"-3", b"1.5", b"\\:", b"\\:\\:",
          b"\\:\\:\\:", b"a:b:c", b"a,b,,c", b":::", b"\xc3\xa9t\xc3\xa9", b"\xff\xfe", b"\x00", b"\r", b"A", b"Foo", b"\x7f\x01", b"one\ttwo\tthree", b"\xe2\x80\x83", b"\xe2\x80\xaf", b"\xc2\xa0", b"\xc2\x85", b"\xe3\x80", b"\xf0\x9f\x98\x80", b"\xe3\x80\x80"]
@@ -229,6 +229,48 @@ def g_basenc(r): return [r.choice(["--base64", "--base64url", "--base32", "--bas
 def g_factor(r):
     small = lambda: r.choice([2, 3, 5, 7, 11, 13, 97, 101, 65537, 1000003, 4294967291, 4294967311, 18446744073709551557]); big = lambda: r.choice([r.randrange(1 << r.randrange(1, 64)), r.randrange(1 << r.randrange(60, 76)), small() * small(), small() ** r.randrange(1, 5), 2 ** r.choice([31, 32, 63, 64, 127, 128]) + r.choice([-1, 0, 1]), r.randrange(10 ** 20)])
     return some(r, ["-h", "--exponents", "--exp", "--", "-x"], 1) + [r.choice([lambda: str(big()), lambda: str(big()), lambda: str(r.randrange(200)), lambda: r.choice(["", "x", "+5", " 7", "-3", "007", "1e3", "0x10", "5x", "1.5", "0", "1", "9" * 39, "9" * 45, "12 15"])])() for _ in range(r.choice([0, 1, 1, 2, 4]))]
+def g_getopt(r):
+    words = ["-a", "-b", "-ab", "-bx", "-c", "-cx", "--long", "--lo", "--req", "--req=5", "--re", "v", "--opt", "--opt=", "--opt=q", "-", "--", "x y", "it's", "", "-abc", "--bogus", "-z", "a!b", "c\\d", "n\nl", "--long=3", "-W", "long", "-Wlong", "-req", "-o", "-1", "t\tb", "é", "-:", "-?"]
+    shorts = ["ab:c::", "ab", "+ab:", "-ab:c", "a", "", "b:", "a:b::c", "ab:c::W;", ":ab:", "-+a", "a?b", "é"]; longs = ["long,req:,opt::", "long", "req:,rex", "opt::,optic", "long long2", "long,,req:", "a,b:", "", "long,lot:,lo"]
+    if r.random() < .2: return [r.choice(shorts)] + r.choices(words, k=r.randrange(6))
+    return flat([r.choice([["-o", r.choice(shorts)], ["-o", r.choice(shorts)], ["-l", r.choice(longs)], ["-l", r.choice(longs)], ["--options=" + r.choice(shorts)], ["-a"], ["-u"], ["-q"], ["-Q"], ["-n", "foo"], ["-s", r.choice(["sh", "bash", "csh", "tcsh", "zsh"])], ["-T"] if r.random() < .1 else ["-a"]]) for _ in range(r.randrange(1, 5))]) + r.choice([["--"], ["--"], []]) + r.choices(words, k=r.randrange(6))
+def g_file(r): return some(r, ["-b", "-i", "--mime-type", "--mime-encoding", "-L", "-h", "-N", "-F=", "-0", "-s"], 2) + [r.choice(["kind", "kind", "kind", "broken", "broken", "broken", "f1", "f2", "dir", "missing", "empty", "nums", "-"]) for _ in range(r.choice([1, 1, 2, 3]))]
+def kinds(r):
+    """A small file of a kind that programs write, whole."""
+    import bz2, gzip, io, lzma, sqlite3, tarfile, wave, zipfile, zlib
+    b = io.BytesIO(); w, h = r.randrange(1, 5000), r.randrange(1, 5000); text = blob(r)[:900]; k = r.randrange(17)
+    png = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    if k == 0: return b"\x89PNG\r\n\x1a\n" + png(b"IHDR", struct.pack(">IIBBBBB", w, h, *r.choice([(8, 2), (8, 6), (1, 0), (8, 3), (16, 4)]), 0, 0, r.randrange(2))) + png(b"IDAT", zlib.compress(text)) + png(b"IEND", b"")
+    if k == 1: return gzip.compress(text, r.choice([1, 6, 9]), mtime=r.choice([0, 1700000000]))
+    if k == 2: return bz2.compress(text, r.randrange(1, 10))
+    if k == 3: return lzma.compress(text, check=r.choice([0, 1, 4, 10]))
+    if k == 4:
+        with zipfile.ZipFile(b, "w") as z:
+            for n in r.choice([["a.txt"], ["d/", "d/x"], ["AndroidManifest.xml", "classes.dex"]]): z.writestr(zipfile.ZipInfo(n, (2024, 2, 3, 4, 5, 6)), b"" if n[-1] == "/" else text, r.choice([0, 8]))
+        return b.getvalue()
+    if k == 5:
+        with tarfile.open(fileobj=b, mode="w", format=r.choice([0, 1, 2])) as z: i = tarfile.TarInfo("x"); i.size = len(text); z.addfile(i, io.BytesIO(text))
+        return b.getvalue()
+    if k == 6:
+        with wave.open(b, "wb") as z: z.setnchannels(r.randrange(1, 4)); z.setsampwidth(r.randrange(1, 4)); z.setframerate(r.choice([8000, 44100, 48000])); z.writeframes(bytes(96))
+        return b.getvalue()
+    if k == 7: z = sqlite3.connect(":memory:"); z.execute("pragma user_version=%d" % r.randrange(3)); z.execute("create table t(a)"); z.commit(); return z.serialize()[:4096]
+    if k == 8: return r.choice([b"GIF87a", b"GIF89a"]) + struct.pack("<HH", w, h) + bytes(9)
+    if k == 9: return b"\xff\xd8\xff\xe0\0\x10JFIF\0\1\1" + bytes([r.randrange(3)]) + struct.pack(">HH", 72, 72) + b"\0\0" + r.choice([b"", b"\xff\xfe\0\7hallo"]) + b"\xff" + r.choice([b"\xc0", b"\xc2"]) + b"\0\x11\x08" + struct.pack(">HH", h, w) + b"\3\1\x22\0\2\x11\1\3\x11\1" + b"\xff\xd9"
+    if k == 10: return b"\xca\xfe\xba\xbe\0\0\0" + bytes([r.randrange(45, 68)]) + bytes(40)
+    if k == 11: return zlib.compress(text, r.choice([1, 6, 9]))
+    if k == 12: return json.dumps(r.choice([{"a": [1, 2, {"b": None}]}, [], [1.5, "é"], {}, [[["x"]]]]), ensure_ascii=r.random() < .5).encode() + r.choice([b"", b"\n"])
+    if k == 13: return r.choice([b"#!/bin/sh", b"#!/bin/bash -e", b"#! /usr/bin/env python3", b"#!/usr/bin/perl", b"#!/usr/bin/env node", b"#!/opt/x y"]) + r.choice([b"\n", b"\r\n"]) + r.choice([b"echo hi\n", "é\n".encode(), b"x\r\n"])
+    if k == 14: return b"\0\0\0\x18ftyp" + r.choice([b"isom", b"mp42", b"M4A ", b"qt  ", b"avif", b"heic", b"avc1", b"3gp5", b"iso7", b"XXXX"]) + bytes(40)
+    if k == 15: return r.choice([b"<!DOCTYPE html>\n<html></html>\n", b"<?xml version=\"1.0\"?>\n<a/>\n", b"<svg xmlns=\"x\"></svg>\n", b"%PDF-1.7\n%x\n", b"-----BEGIN CERTIFICATE-----\nabc\n", b"diff --git a/x b/x\n"[:0] + b"#include <a.h>\nint x;\n"])
+    return open(shutil.which("true", path="/usr/bin:/bin"), "rb").read()
+def broken(r, d):
+    """The same with some bytes changed or the end missing."""
+    d = bytearray(d)
+    if r.random() < .3: return bytes(d[:r.randrange(len(d) + 1)])
+    for _ in range(r.choice([1, 2, 4, 12])):
+        if d: at = r.randrange(min(len(d), r.choice([16, 64, 512, 4096]))); m = r.choice([1, 2, 4, 8]); d[at:at + m] = bytes([r.choice([0, 255, 127, 128, 1, r.randrange(256)])]) * m
+    return bytes(d)
 # Users for id and groups: with and without a name, and what only looks like one.
 WHO = ["root", "0", "+0", "daemon", "bin", "1", "nobody", "65534", "12345", "+12345", "nosuch", "", "00", " 0", "0 ", "-1", "4294967295", "4294967296", "9" * 21, "root:root", "odd1", "odd2", "77", "1e3"]
 globals()["g_["] = lambda r: g_test(r) + (["]"] if r.random() < .95 else [])
@@ -299,7 +341,7 @@ def work(a):
     base = tempfile.mkdtemp(prefix="bt-fuzz-", dir="/dev/shm")
     try:
         while time.time() < end:
-            data = {k: blob(r) for k in ["f1", "f2", "f3", "we ird", "it's"]}; data["empty"] = b""; data["b64"] = b64(r); data["nums"] = nums(r); data["sums"] = sums(r, data)
+            data = {k: blob(r) for k in ["f1", "f2", "f3", "we ird", "it's"]}; data["empty"] = b""; data["b64"] = b64(r); data["nums"] = nums(r); data["sums"] = sums(r, data); data["kind"] = kinds(r); data["broken"] = broken(r, data["kind"])
             d = os.path.join(base, "d"); setup(d if not os.mkdir(d) else d, data)
             for _ in range(40):
                 t = r.choice(tools); args = GEN[t](r); t = {"handover": "printf"}.get(t, t); inp = data["sums"] if t.startswith("sha") and r.random() < .7 else data["f2"][:1 << 20]; env = r.choice(LOCALES); mode = r.choice(["file", "pipe"]); env = plain(env) if t in ("env", "printenv", "nice", "timeout", "stdbuf") else env; inp = data["f2"][:1 << 20]
@@ -333,6 +375,8 @@ def work(a):
                 if t == "basenc" and g[0] == o[0] == 1 and any("url" in x or "hex" in x for x in args): g, o = (g[0], g[2]), (o[0], o[2])
                 # With both, the original tells wrong places and misses the last text.
                 if t == "od" and any(x.startswith(("-S", "--str")) for x in args) and any(x.startswith(("-N", "--read")) for x in args): continue
+                # What a broken file is, or one of random words, is a guess. It has to end well, and in no time.
+                if t == "file" and (full or {"broken", "f1", "f2", "nums", "-"} & set(args) or len(o) > 1 and b"zlib" in o[1]) and g[0] == o[0]: continue
                 # Help texts are our own.
                 if all(isinstance(x[1], bytes) and (b"Usage: " in x[1][:12] or b"coreutils) " in x[1][:40] or b" (bcore)" in x[1][:40]) for x in (g, o)) or t == "hostname" and all(isinstance(x[2], bytes) and x[2][:7] == b"Usage: " for x in (g, o)): g, o = g[:1], o[:1]
                 if g != o:
@@ -397,6 +441,7 @@ if __name__ == "__main__":
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2)); ap.add_argument("--seed", type=int, default=int(time.time())); ap.add_argument("--show", type=int, default=12)
     a = ap.parse_args(); print("seed", a.seed)
     if a.dates: sys.exit(1 if dates(os.path.abspath(a.ours), a.originals, a.dates, a.seed + os.getpid()) else 0)
+    a.tools = ",".join(t for t in a.tools.split(",") if os.path.exists(original(a.originals, {"handover": "printf"}.get(t, t))))
     with mp.Pool(a.jobs) as p: res = p.map(work, [(os.path.abspath(a.ours), a.originals, a.tools.split(","), a.seconds, a.seed * 1000 + i) for i in range(a.jobs)])
     n = collections.Counter(); bad = {}
     for c, b in res:

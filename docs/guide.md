@@ -217,6 +217,14 @@ A copy is readable for its owner alone until it has its mode. If it can't be fin
 
 `xxd` prints a file as numbers and letters, in the forms of the `xxd` that comes with vim, and `xxd -r` turns that back into bytes. `column` puts lines side by side, and `column -t` makes a table of them; it can name, hide, order, cut and wrap columns, draw a tree and print JSON.
 
+## Folders at a glance, and what a file is
+
+`tree` draws what is in a folder and below it. `-L 2` stops after two levels, `-a` shows hidden files, `-I 'node_modules|dist'` leaves names out, `--gitignore` leaves out what git ignores, and `-J` prints JSON. `file` tells what kind of data is in a file, whatever its name says; `-b` leaves the name out and `--mime-type` gives the type as browsers want it. See [what bcore answers](coverage.md) for the kinds it knows.
+
+## Options for shell scripts
+
+`getopt` takes the options of a script apart and quotes them for the shell, with all options of util-linux's.
+
 ## One screen at a time
 
 `less` shows a text forwards and backwards, and `more` forwards. `less -S` cuts long lines, `-N` numbers them, `-R` lets colors through, `-F` just prints what fits on one screen, and `-i` finds small and large letters. `/` and `?` search, `&` shows only the lines with a match, `F` waits for what is added to the file, and `h` lists all keys. Options you always want go into the variable `LESS`, or `MORE`.
