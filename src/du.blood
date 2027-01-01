@@ -309,7 +309,14 @@ priv fn du_visit(mut c: Ctx, mut d: Du, dir: i32, name: [u8], mut path: std.byte
 priv fn du_mounted(dir: i32, name: [u8]) -> bool needs { Sys, std.os.Libc } {
     let st = StatX {}
     let ok = try { let _ = Sys.sys_statx(332, dir.to_i64(), name, 0x900, 0xfff, mut st)?; true } catch { std.os.Errno { .. } => false }
-    ok && st.attributes & 0x2000 != 0
+    if ok && st.supported & 0x2000 != 0 { return st.attributes & 0x2000 != 0 }
+    // Linux before 5.8 and bernel don't say it there, but both have a list.
+    let fd = files_open(dir, name[..std.bytes.find_byte(name, 0, name.len(), 0)], O_PATH | O_NOFOLLOW, 0)
+    if fd < 0 { return false }
+    let device = std.bytes.Bytes.new()
+    let yes = place_mounted(place_of(fd), mut device) ?? false
+    let _ = Sys.sys_close(fd)
+    yes
 }
 
 /// When what `stat` shows of a file changed last.

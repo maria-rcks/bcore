@@ -359,6 +359,11 @@ def _(w):
                 got.append((start, rest, kb, p.returncode, p.stderr, src.tell(), src.read(16), dst.read() if kb else b""))
     return got
 
+@example("dd past the system's memory: the blocks begin at borders of pages, whatever the sizes")
+def _(w): return scenes(w, "\n".join("seq 50000 | head -c %d > a; dd if=a of=b status=none %s" % (size, o) for size in (262144, 200001) for o in (
+    "iflag=direct bs=4096", "oflag=direct bs=64k", "iflag=direct oflag=direct bs=1M", "iflag=direct ibs=4096 obs=12288", "ibs=1000 obs=4096 oflag=direct", "oflag=direct bs=4096 conv=ucase",
+    "iflag=direct oflag=direct bs=4096 skip=3 seek=2", "oflag=direct bs=4096 conv=sync", "oflag=direct bs=4096 conv=sparse")) + "".join(f"\ndd if=/dev/zero of=/dev/full count=1 status=none {o}" for o in ("", "bs=512", "obs=1024", "ibs=1024 obs=512")))
+
 # A file that changes while it is read.
 
 def cut(who, words, name, size, to, wait=.15):
