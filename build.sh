@@ -119,7 +119,10 @@ FNR == NR { part[$1] = $2; next }
 AWK
 ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'awk -f "$2/parts.awk" "$2/texts" "$1" > "$1.new" && mv "$1.new" "$1"' _ {} "$w"
 mkdir "$w/o"
-ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'clang -c '"$cflags"' -flto=full "$1" -o "$2/$(basename "$1").o"' _ {} "$w/o"
+# clang 19 makes now one thing and now another of the same file, depending on where it lies in memory. At a fixed place it is always the same,
+# and so is the link below if it has a single thread.
+fixed=; if setarch -R true 2>/dev/null; then fixed="setarch -R"; fi
+ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c "$fixed"' clang -c '"$cflags"' -flto=full "$1" -o "$2/$(basename "$1").o"' _ {} "$w/o"
 # Runs first, and says so on a processor that the rest isn't for.
 clang -c -O2 -march=x86-64 -mno-sse -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pic -fno-jump-tables $base "$here/src/start.c" -o "$w/o/start.o"
 # Copying and memory, in place of the C library's, passing files on, and checksums.
@@ -144,7 +147,7 @@ echo 'unsigned char room[512 << 10] __attribute__((aligned(64)));' | clang -c -O
   echo 'SECTIONS { .blood_blame : { *(.blood_blame) } .blood_cold : { *(.blood_cold.*) *(.rodata.*) } } INSERT AFTER .text;'
 } > "$w/layout.ld"
 m=${MUSL:-/usr/lib/x86_64-linux-musl}
-clang -O2 -march=$arch -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections -Wl,-O2 -Wl,-s -Wl,--build-id=none \
+$fixed clang -O2 -march=$arch -flto=full -fuse-ld=lld -static -nostdlib -Wl,--threads=1 -Wl,--gc-sections -Wl,-O2 -Wl,-s -Wl,--build-id=none \
   -Wl,-z,norelro -Wl,-z,noseparate-code -Wl,--no-rosegment -Wl,-e,core_start -Wl,-T,"$w/layout.ld" \
   -Wl,--symbol-ordering-file="$w/order" -Wl,--no-warn-symbol-ordering "$m/crt1.o" "$w"/o/*.o "$m/libc.a" "$(clang --print-libgcc-file-name)" "$w/room.o" -o "$out"
 # The first values of the variables move into start_image in start.c, see there.
