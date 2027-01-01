@@ -503,8 +503,9 @@ pub fn chown(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
                 let a = std.bytes.Bytes.new()
                 let b = std.bytes.Bytes.new()
                 if !chown_parse(mut c, j, v, mut u, mut g, mut a, mut b) { return true }
-                j.from_uid = u
-                j.from_gid = g
+                // Of several, each adds what the others don't say.
+                if u != CHOWN_KEEP { j.from_uid = u }
+                if g != CHOWN_KEEP { j.from_gid = g }
             }
             _ => j.walk = h.id
         }
