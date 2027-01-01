@@ -4,7 +4,7 @@
 usage: fuzz.py OURS ORIGINALS_DIR [--tools head,cat] [--seconds 40] [--jobs N] [--seed N]
 OURS is the multi-call binary. Prints each distinct difference with the command that shows it.
 """
-import argparse, re, base64, collections, fcntl, hashlib, multiprocessing as mp, os, random, shutil, subprocess, sys, tempfile, time
+import argparse, re, base64, collections, fcntl, hashlib, multiprocessing as mp, os, random, shutil, struct, subprocess, sys, tempfile, termios, time
 
 WORDS = [b"a", b"b", b"foo", b"bar baz", b"", b"", b"\t", b" x", b"x ", b"10", b"9", b"-3", b"1.5", b"\\:", b"\\:\\:",
          b"\\:\\:\\:", b"a:b:c", b"a,b,,c", b":::", b"\xc3\xa9t\xc3\xa9", b"\xff\xfe", b"\x00", b"\r", b"A", b"Foo", b"\x7f\x01", b"one\ttwo\tthree", b"\xe2\x80\x83", b"\xe2\x80\xaf", b"\xc2\xa0", b"\xc2\x85", b"\xe3\x80", b"\xf0\x9f\x98\x80", b"\xe3\x80\x80"]
@@ -196,6 +196,33 @@ def g_column(r): return flat(some(r, [lambda: ["-c", r.choice(["10", "40", "100"
 def g_whoami(r): return some(r, ["x", "--", "-x", "--foo"], 2)
 def g_tty(r): return some(r, ["-s", "--silent", "--quiet", "x", "-x"], 2)
 def g_nohup(r): return some(r, ["--", "-x"], 1) + r.choice([[], ["nosuch"], ["./f1"], ["./dir"], [""], ["sh", "-c", "echo a; echo b >&2; exit 5"], ["cat"], ["./scr", "x"]])
+def g_id(r): return flat(some(r, ["-u", "-g", "-G", "-n", "-r", "-z", "-un", "-Gn", "-gn", "-ru", "-Gz", "-Gnz", "-a", "-Z", "--user", "--groups", "--na", "-x"], 3)) + r.choice([[], [], [r.choice(WHO)], [r.choice(WHO), r.choice(WHO)]])
+def g_groups(r): return some(r, ["-x", "--", "-u"], 1) * (r.random() < .1) + [r.choice(WHO) for _ in range(r.choice([0, 0, 1, 1, 2]))]
+def g_uname(r): return some(r, ["-a", "-s", "-n", "-r", "-v", "-m", "-p", "-i", "-o", "-sr", "-pi", "--all", "--mach", "--kernel-r", "--os", "--proc", "--hard", "--k", "-x", "extra", "--nodename"], 4)
+def g_pwd(r): return some(r, ["-L", "-P", "-LP", "-PL", "--logical", "--phys", "--", "-x", "extra", "--l=1"], 3)
+# Nothing here that would set a name.
+def g_hostname(r): return r.choice([some(r, ["-s", "-d", "-f", "-i", "-I", "-a", "-A", "-y", "--short", "--dom", "--long", "--fqdn", "--ip", "--al", "--nis", "--yp"], 2), ["-F", "missing"], ["-x"], ["--bogus"], ["a", "b"], ["-F"], ["-h"], ["-s", "x"], ["-F", "empty"]])
+def g_numfmt(r):
+    sfx = lambda: r.choice(["", "", "", "K", "k", "M", "G", "T", "P", "E", "Z", "Y", "R", "Q", "Ki", "Mi", "Gi", "KiB", "x", "B", " K", "i"])
+    # Around every border where the unit or the number of digits changes, and halves.
+    near = lambda: r.choice(["", "", "-"]) + r.choice([lambda: str(r.choice([1, 10, 100, 999, 1000, 1023, 1024, 9999, 10240, 99999, 999999, 1048575, 1048576, 1e9, 2**30, 10**12, 2**40, 10**15, 2**50, 10**18, 2**60, 10**21, 10**24, 10**27, 10**30, 10**33]) // 1 + r.choice([-1, 0, 0, 1])).split(".")[0], lambda: str(r.choice([0, 1, 9, 10, 99, 100, 999, 1000, 1023, 1024])) + "." + r.choice(["5", "4", "49", "50", "51", "499999", "500001", "95", "94", "96", "949", "951", "05", "00", "0", "999", "9999999999", "25", "75", "125", ""]),
+        lambda: str(round(r.choice([1000, 1024]) ** r.randrange(1, 9) * r.choice([1, 9.95, 9.949, 9.951, 99.5, 99.499, 999.5, 999.499, 1023.5, 1.05, 1.5, 1.25]))), lambda: str(r.randrange(10 ** r.randrange(1, 35))), lambda: r.choice(["", "x", ".", ".5", "1.", "00012", "+5", " 7", "1e3", "0x10", "1,000", "--1", "9" * 34, "0." + "1" * 40, "-0", "-0.4", "0.5"])])()
+    o = flat(some(r, [lambda: "--to=" + r.choice(["si", "iec", "iec-i", "none", "auto"]), lambda: "--to=" + r.choice(["si", "iec", "iec-i"]), lambda: "--from=" + r.choice(["si", "iec", "iec-i", "auto", "none"]), lambda: "--round=" + r.choice(["up", "down", "from-zero", "towards-zero", "nearest", "n"]), lambda: "--from-unit=" + r.choice(["1", "512", "1000", "1K", "1Ki", "0", "x", "3"]), lambda: "--to-unit=" + r.choice(["1", "512", "1000", "1K", "1Ki", "0", "3", "7"]),
+        lambda: "--format=" + r.choice(["%f", "%.0f", "%.1f", "%.2f", "%.3f", "%10f", "%-10f|", "%010f", "%'f", "%%%f", "%", "%d", "%f%f", "a%.1fb", "% f", "%.f", "%5.1f"]), lambda: "--padding=" + r.choice(["10", "-10", "0", "x", "3"]), lambda: "--suffix=" + r.choice(["B", "b/s", "K"]), lambda: "--invalid=" + r.choice(["abort", "fail", "warn", "ignore"]), "--debug", "--grouping", lambda: "--field=" + r.choice(["1", "2", "1-2", "-", "2-", "-3", "0", "x"]), "--header", "--header=2", lambda: "-d" + r.choice([":", " ", ",", "xx"]), "-z"], 4))
+    return o + r.choice([[], ["--"] + [near() + sfx() for _ in range(r.randrange(1, 4))], ["--"] + [near() + sfx() for _ in range(r.randrange(1, 4))], ["--"] + [near()]])
+def g_stdbuf(r): return flat(some(r, [lambda: "-o" + r.choice(["L", "0", "1", "4096", "1K", "1KB", "2M", "x", "", "-1", "9" * 25, " 5", "l"]), lambda: "-e" + r.choice(["L", "0", "8"]), lambda: "-i" + r.choice(["0", "L", "1024", "1k"]), "--output=L", "--err=0", "--input=3", "-x"], 3)) + r.choice([g_run(r), ["env"], ["env"], ["uniq", "f1"], []])
+def g_sync(r): return some(r, ["-d", "-f", "--data", "--file", "-x", "--bogus", "-df"], 2) + [x for x in files(r) if x != "-"]
+def g_stty(r):
+    flag = lambda: r.choice(["", "", "-"]) + r.choice("parenb parodd cs5 cs6 cs7 cs8 hupcl cstopb cread clocal crtscts ignbrk brkint ignpar parmrk inpck istrip inlcr igncr icrnl ixon ixoff iuclc ixany imaxbel iutf8 opost olcuc ocrnl onlcr onocr onlret ofill ofdel nl0 nl1 cr0 cr1 cr2 cr3 tab0 tab1 tab2 tab3 bs0 bs1 vt0 vt1 ff0 ff1 isig icanon iexten echo echoe echok echonl noflsh xcase tostop echoprt echoctl echoke flusho extproc hup tandem crterase crtkill prterase ctlecho cmspar".split())
+    many = lambda: r.choice(["sane", "raw", "-raw", "cooked", "-cooked", "cbreak", "-cbreak", "nl", "-nl", "evenp", "-evenp", "oddp", "parity", "-parity", "pass8", "-pass8", "litout", "-litout", "ek", "dec", "crt", "lcase", "-lcase", "decctlq", "-decctlq", "tabs", "-tabs", "LCASE", "-sane", "drain", "-drain"])
+    key = lambda: [r.choice("intr quit erase kill eof eol eol2 swtch start stop susp rprnt werase lnext discard min time".split()), r.choice(["^C", "^?", "^-", "undef", "x", "", "^", "0", "3", "0x1b", "033", "255", "256", "-1", "^c", "M-a", "é", "1b"])]
+    size = lambda: [r.choice(["rows", "cols", "columns", "line", "ispeed", "ospeed"]), r.choice(["0", "24", "80", "132", "65535", "65536", "-1", "x", "", "0x20", "9600", "38400", "1k"])]
+    if r.random() < .3: return r.choice([["-a"], [], ["-g"], ["size"], ["speed"], ["--all"], ["--save"], ["-a", "-g"], ["-a", "echo"], ["-F", "missing"], ["-F", "f1"], ["--file=/dev/null"], ["-F/dev/null", "-a"], ["-g", "-a"], ["rows"], ["erase"]])
+    # Together with a speed the original finds fault with what it saved itself.
+    if r.random() < .03: return ["500:5:bf:8a3b:3:1c:7f:15:4:0:1:0:11:13:1a:0:12:f:17:16" + ":0" * 16]
+    return flat([r.choice([flag, flag, flag, flag, many, many, key, key, size, lambda: r.choice(["size", "speed", "9600", "0", "38400", "bogus", "-bogus", "1:2:3"])])() for _ in range(r.choice([1, 1, 2, 3, 5]))])
+# Users for id and groups: with and without a name, and what only looks like one.
+WHO = ["root", "0", "+0", "daemon", "bin", "1", "nobody", "65534", "12345", "+12345", "nosuch", "", "00", " 0", "0 ", "-1", "4294967295", "4294967296", "9" * 21, "root:root", "odd1", "odd2", "77", "1e3"]
 globals()["g_["] = lambda r: g_test(r) + (["]"] if r.random() < .95 else [])
 GEN = {k[2:]: v for k, v in list(globals().items()) if k.startswith("g_") and k not in ("g_paths", "g_run", "g_check", "g_number", "g_stops")}
 LOCALES = [{}, {"TZ": "America/New_York"}, {"TZ": "Asia/Kolkata"}, {"TZ": "Foo/Bar"}, {"LC_ALL": "C", "A": "0", "B": "b"}, {"LC_ALL": "C.UTF-8"}, {"LANG": "C.UTF-8"}, {"LANG": "en_US.UTF-8"}, {"LC_ALL": "xx_YY.UTF-8"}, {"LANG": "C.UTF-8", "LC_TIME": "xx_YY.UTF-8"}, {"LC_CTYPE": "C.UTF-8", "LANG": "xx_YY"},
@@ -208,7 +235,7 @@ def setup(d, data):
         with open(os.path.join(d, n), "wb") as f: f.write(b)
     open(os.path.join(d, "é"), "w").write("x\n")
     os.mkdir(os.path.join(d, "dir")); os.mkdir(os.path.join(d, "dir", "deep"))
-    for a, b in {"lnk": "f1", "loop": "loop", "dead": "gone/x", "deep": "dir/deep/", "up": "../d/dir/../lnk"}.items(): os.symlink(b, os.path.join(d, a))
+    for a, b in {"lnk": "f1", "loop": "loop", "dead": "gone/x", "deep": "dir/deep/", "up": "../d/dir/../lnk", "way": "."}.items(): os.symlink(b, os.path.join(d, a))
 
 def tree(d):
     out = {}
@@ -222,10 +249,21 @@ def plain(env):
     """bcore treats every locale of UTF-8 like C.UTF-8 and every other one like C, so that is what the original gets."""
     return {k: v if k[:2] != "LC" and k != "LANG" else "C.UTF-8" if v.lower().replace("-", "").endswith("utf8") else "C" for k, v in env.items()}
 
-def one(binary, name, args, d, inp, mode, env, full=False):
+def one(binary, name, args, d, inp, mode, env, full=False, who=None, state=None):
     e = {"PATH": "/usr/bin:/bin", **env}
     kw = dict(executable=binary, cwd=d, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if full: kw["stdout"] = FULL
+    if who: kw |= dict(user=who[0], group=who[1], extra_groups=who[2])
+    if state is not None:
+        # A terminal in some state: what it is afterwards counts as well.
+        a, b = os.openpty(); had = termios.tcgetattr(b); 
+        # It says no where it can't have all of it, and has the rest.
+        try: termios.tcsetattr(b, termios.TCSANOW, [x ^ y for x, y in zip(had[:4], state[0])] + had[4:])
+        except termios.error: pass
+        fcntl.ioctl(b, termios.TIOCSWINSZ, struct.pack("HHHH", *state[1], 0, 0))
+        try: p = subprocess.run([name] + args, stdin=b, timeout=4, **kw); return p.returncode, p.stdout, p.stderr, (termios.tcgetattr(b), fcntl.ioctl(b, termios.TIOCGWINSZ, bytes(8)))
+        except subprocess.TimeoutExpired: return ("timeout",) * 4
+        finally: os.close(a); os.close(b)
     try:
         if mode == "file":
             with open(os.path.join(d, "f1"), "rb") as f:
@@ -253,8 +291,13 @@ def work(a):
             data = {k: blob(r) for k in ["f1", "f2", "f3", "we ird", "it's"]}; data["empty"] = b""; data["b64"] = b64(r); data["nums"] = nums(r); data["sums"] = sums(r, data)
             d = os.path.join(base, "d"); setup(d if not os.mkdir(d) else d, data)
             for _ in range(40):
-                t = r.choice(tools); args = GEN[t](r); t = {"handover": "printf"}.get(t, t); inp = data["sums"] if t.startswith("sha") and r.random() < .7 else data["f2"][:1 << 20]; env = r.choice(LOCALES); mode = r.choice(["file", "pipe"]); env = plain(env) if t in ("env", "printenv", "nice", "timeout") else env; inp = data["f2"][:1 << 20]
-                full = r.random() < .06 and t not in ("nice", "timeout"); as_ = r.choice([t, t, "/usr/bin/" + t, "./x/" + t]); g = one(original(orig, t), as_, args, d, inp, mode, plain(env), full); o = one(ours, as_, args, d, inp, mode, env, full); n[t] += 1
+                t = r.choice(tools); args = GEN[t](r); t = {"handover": "printf"}.get(t, t); inp = data["sums"] if t.startswith("sha") and r.random() < .7 else data["f2"][:1 << 20]; env = r.choice(LOCALES); mode = r.choice(["file", "pipe"]); env = plain(env) if t in ("env", "printenv", "nice", "timeout", "stdbuf") else env; inp = data["f2"][:1 << 20]
+                full = r.random() < .06 and t not in ("nice", "timeout"); as_ = r.choice([t, t, "/usr/bin/" + t, "./x/" + t]); how = dict(full=full)
+                # With a PWD that is right, that only looks right, or that lies.
+                if t == "pwd": env = {**env, "PWD": r.choice([d, d + "/.", d + "/dir/..", d + "/", "/" + d, d + "//", d + "/way/", d + "/way", base + "/./d", base, "/", "", ".", "d", d + "/f1", d + "/missing", d + "/../d", base + "//d", "/tmp"]), **r.choice([{}, {}, {"POSIXLY_CORRECT": "1"}])}
+                if t in ("id", "groups", "whoami") and os.getuid() == 0 and r.random() < .7: how["who"] = r.choice([(12345, 54321, [54321]), (0, 12345, [0, 777]), (1, 1, []), (65534, 65534, [65534, 1, 2, 888]), (12345, 0, [5, 5, 4, 54321]), (77, 77, [77])])
+                if t == "stty": how["state"] = ([r.choice([0, 0, r.getrandbits(13) & m]) for m in (0x1fff & ~0x200, 0x1ffd, 0x0f00 & 0x340, 0x0fff & ~0x4)], r.choice([(24, 80), (0, 0), (50, 200), (3, 20)]))
+                g = one(original(orig, t), as_, args, d, inp, mode, plain(env), **how); o = one(ours, as_, args, d, inp, mode, env, **how); n[t] += 1
                 # How far `sort -c` or a failed read got into a file is nobody's business.
                 if t == "sort" or full: g, o = g[:3], o[:3]
                 # Whether `nl` knows why a write failed depends on which of stdio's buffers it was.
@@ -266,8 +309,13 @@ def work(a):
                 if t == "tac" and isinstance(g[2], bytes) and b"memory exhausted" in g[2]: continue
                 # The signal reaches a command twice, by itself and with its group. Whether a trap runs once or twice is a matter of luck.
                 if t == "timeout": g, o = ((x[0], x[1].replace(b"got\ngot\n", b"got\n")) + x[2:] if isinstance(x[1], bytes) else x for x in (g, o))
+                # Before a mode like -1 the original names an older failure. In UTF-8 numfmt takes one byte of a wide blank for a blank, and so spoils it.
+                if t == "stdbuf": g, o = ((*x[:2], x[2].replace(b": No such file or directory\n", b"\n") if isinstance(x[2], bytes) and b"invalid mode" in x[2] else x[2], *x[3:]) for x in (g, o))
+                if t == "numfmt" and any(x in y for x in (b"\xe2\x80\x83", b"\xe3\x80\x80", b"\xe2\x80\xaf") for y in (inp, data["f1"])): continue
+                # How far it got into a pipe before it stopped is luck.
+                if t == "numfmt" and mode == "pipe": g, o = g[:3], o[:3]
                 # Help texts are our own.
-                if all(isinstance(x[1], bytes) and (b"Usage: " in x[1][:12] or b"coreutils) " in x[1][:40] or b" (bcore)" in x[1][:40]) for x in (g, o)): g, o = g[:1], o[:1]
+                if all(isinstance(x[1], bytes) and (b"Usage: " in x[1][:12] or b"coreutils) " in x[1][:40] or b" (bcore)" in x[1][:40]) for x in (g, o)) or t == "hostname" and all(isinstance(x[2], bytes) and x[2][:7] == b"Usage: " for x in (g, o)): g, o = g[:1], o[:1]
                 if g != o:
                     what = [k for k, x, y in zip(("exit", "stdout", "stderr", "stdin position"), g, o) if x != y]
                     key = (t, tuple(what), tuple(sorted(x[:2] for x in args if x.startswith("-"))))

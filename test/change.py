@@ -11,7 +11,7 @@ change.py crash OURS ORIGINALS [DIR]           kills both at every file operatio
 """
 import collections, hashlib, multiprocessing as mp, os, pty, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 STRACE = shutil.which("strace") or "strace"
-TOOLS = ["mkdir", "rmdir", "touch", "tee", "ln", "chmod", "chown", "cp", "mv", "rm", "install", "truncate", "split", "csplit", "shred", "dd"]
+TOOLS = ["mkdir", "rmdir", "touch", "tee", "ln", "chmod", "chown", "cp", "mv", "rm", "install", "truncate", "split", "csplit", "shred", "dd", "mktemp", "mkfifo", "mknod"]
 
 def setup(d, r):
     os.makedirs(d + "/dir/sub/deep"); os.makedirs(d + "/full/x"); os.mkdir(d + "/shut"); os.mkdir(d + "/other")
@@ -110,6 +110,14 @@ def gen(t, r):
         return mix("-k", "-s", "-z", "--suppress-matched", "-n 3", "-f dir/", "-f y", "-f gone/x", "-b %d", "-b %03x", "-b %s", "--bogus") + [r.choice(["a", "b", "big", "x", "empty", "none", "dir", "-"])] + cuts
     if t == "shred": return ["--random-source=/dev/zero"] + mix("-u", "-z", "-v", "-x", "-f", "-n1", "-n7", "-n x", "-s 10", "-s 1K", "--remove=wipe", "--remove=unlink", "--remove=x", "--bogus") + [x for x in some() if x != "pipe"]
     if t == "dd": return ["status=" + r.choice(["none", "noxfer", "x"])] + mix("bs=3", "ibs=2", "obs=5", "count=2", "skip=1", "seek=2", "seek=3B", "conv=notrunc", "conv=excl", "conv=nocreat", "conv=sync", "conv=swab,ucase", "conv=sparse", "conv=fsync", "oflag=append", "iflag=fullblock", "bs=x", "bogus") + ["if=" + r.choice(["big", "empty", "dir"])] + ["of=" + x for x in some()[:1] if x != "pipe" and "big" not in x]
+    if t == "mktemp":
+        # Every template begins with mk-, so that what is chosen by chance can be told from the rest.
+        form = lambda: r.choice(["", "", "", "dir/", "gone/", "shut/", "dlink/", "./", "a/", "other//", "dead/"]) + "mk-" + "X" * r.choice([0, 1, 2, 3, 3, 4, 6, 10, 40]) + r.choice(["", "", "", ".txt", "-XX", "XX.XXX", "/x", ".é", " b"])
+        return mix("-d", "-d", "-u", "-q", "-t", "-t", "-p other", "-p gone", "-p", "-p dir/", "-p ", "--tmpdir", "--tmpdir=dir", "--tmpdir=", "--suffix=.c", "--suffix=", "--suffix=/x", "--suffix=X", "--directory", "--dry", "--bogus") + [form() for _ in range(r.choice([0, 1, 1, 1, 1, 2]))]
+    if t in ("mkfifo", "mknod"):
+        o = mix("-m 600", "-m 666", "-m " + (mode() or "755"), "--mode=" + mode(), "-m 1777", "-m u+x", "-Z", "--context=x", "--bogus")
+        if t == "mkfifo": return o + some()
+        return o + r.choice([[n(), "p"], [n(), "p"], [n(), "c", "1", "3"], [n(), "b", "7", "200"], [n(), "u", "0x1", "03"], [n(), "p", "1", "2"], [n(), "c", "1"], [n()], [n(), "x", "1", "2"], [n(), "c", "x", "1"], [n(), "c", "1", "99999999999"], [n(), "c", "-1", "2"], []])
     return opt("-f", "-f", "-rf", "-rf", "-r", "-R", "-fr", "-d", "-v", "-i", "-rfv", "-rv", "-dv", "-I", "-rI", "-ri", "--interactive=never", "--one-file-system", "--dir", "--bogus") + some()
 
 def limited(command, seconds, inp, **how):
@@ -120,7 +128,7 @@ def limited(command, seconds, inp, **how):
     return p.returncode, out, err
 
 def run(binary, t, args, d, umask, inp=b"to every place\n"):
-    return limited([t] + args, 1.5, inp, executable=binary, cwd=d, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TMPDIR": "/dev/shm"}, umask=umask)
+    return limited([t] + args, 1.5, inp, executable=binary, cwd=d, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TMPDIR": d + "/other" if t == "mktemp" else "/dev/shm"}, umask=umask)
 
 def fuzz(a):
     ours, orig, secs, base, seed = a; r = random.Random(seed); end = time.time() + secs; n = collections.Counter(); bad = {}
@@ -138,6 +146,11 @@ def fuzz(a):
             res.append((o, left)); wipe(up)
             if FAR: wipe(far_of(w))
         n[t] += 1
+        if t == "mktemp":
+            # The letters are left to chance, but how many they are and where isn't.
+            last = any("XX.XXX" in x for x in args); hide = lambda x: re.sub(r"(mk-X+\.)\w{3}(?=\w*)", r"\1XXX", y) if (y := re.sub(r"(mk-|tmp\.)(\w{3,})", lambda m: m[1] + "X" * len(m[2]), x)) and last else y
+            same = lambda x: hide(x) if isinstance(x, str) else hide(x.decode("latin1")).encode("latin1") if isinstance(x, bytes) else [same(y) for y in x] if isinstance(x, (list, tuple)) else x
+            res = [(tuple(same(o)), {same(k): same(e) for k, e in left.items()}) for o, left in res]
         # GNU prints an owner here that nobody ever looked up.
         if t == "chown": res = [(tuple(re.sub(rb"(failed to change ownership of [^\n]*) from [0-9a-z:]+ to ", rb"\1 to ", x) if isinstance(x, bytes) else x for x in o), left) for o, left in res]
         # Copying a folder into itself follows the order the disk lists names in, different for every folder.
@@ -252,6 +265,26 @@ def guard(ours, seconds):
     import ctypes, threading; libc = ctypes.CDLL(None, use_errno=True); bad = 0
     top = tempfile.mkdtemp(prefix="bt-guard-"); os.mkdir(top + "/bin"); [os.symlink(ours, f"{top}/bin/{t}") for t in ("cp", "mv", "rm", "chmod", "mkdir")]; go = lambda t, *a, **k: subprocess.run([t, *a], executable=ours, cwd=top, capture_output=True, env={"LC_ALL": "C", "PATH": "/none"}, **k)
     def told(what, n, wrong): nonlocal bad; bad += len(wrong); print(f"{what}: {n} tries, {len(wrong)} wrong"); [print("  ", x) for x in wrong[:5]]
+    # Names that nobody else gets: many at once, and where the first ones are taken, by files or by links that lead elsewhere.
+    import concurrent.futures as cf
+    os.mkdir(top + "/many"); open(top + "/mine", "w").write("keep"); wrong = []
+    for a in ([], ["-d"]):
+        with cf.ThreadPoolExecutor(30) as x: names = [p.stdout for p in x.map(lambda _: go("mktemp", *a, "many/t.XXX"), range(1500))]
+        wrong += [f"{len(names) - len(set(names))} names of {a} came twice"] if len(set(names)) < len(names) else []
+        call = "mkdir,mkdirat" if a else "openat,open"
+        p = subprocess.run([STRACE, "-qq", "-o", top + "/log", "-e", "trace=" + call, "-e", f"inject={call}:error=EEXIST:when=1..4", ours, "mktemp", *a, "x.XXXXXX"], cwd=top, capture_output=True); calls = [l for l in open(top + "/log") if '"x.' in l]
+        if p.returncode or len({l.split('"')[1] for l in calls}) < 2 or not a and any("O_EXCL" not in l or "O_CREAT" not in l for l in calls): wrong.append((a, p, calls))
+    for x in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz":
+        for y in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz":
+            for z in "0123456789abcdefghijklmnopqrstuvwxyz": os.symlink("../mine" if z > "h" else "nowhere", f"{top}/many/l{x}{y}{z}")
+    for _ in range(20):
+        p = go("mktemp", "many/lXXX"); n = f"{top}/{p.stdout.decode().strip()}"
+        if p.returncode == 0 and (os.path.islink(n) or os.stat(n).st_mode & 0o7777 != 0o600): wrong.append(("a link was taken", n))
+    if open(top + "/mine").read() != "keep" or os.path.exists(top + "/many/nowhere"): wrong.append("something was written through a link")
+    told("mktemp, names nobody else has", 3022, wrong); shutil.rmtree(top + "/many")
+    # What the disk refuses shows.
+    wrong = [(a, e) for a in (["mine"], ["-d", "mine"], ["-f", "mine"]) for e in ("EIO", "ENOSPC", "EDQUOT") if subprocess.run([STRACE, "-qq", "-o", "/dev/null", "-e", "trace=fsync,fdatasync,syncfs", "-e", f"inject=fsync,fdatasync,syncfs:error={e}", ours, "sync", *a], cwd=top, capture_output=True).returncode != 1]
+    told("sync, a write that fails", 9, wrong)
     # A folder in the tree and a link to one outside change places all the time.
     os.makedirs(top + "/out/sub"); open(top + "/out/key", "w").write("secret"); open(top + "/out/sub/key2", "w").write("secret"); os.chmod(top + "/out/key", 0o600); os.chmod(top + "/out/sub", 0o700); os.chmod(top + "/out", 0o700)
     def tree():
