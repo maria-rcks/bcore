@@ -1,0 +1,1398 @@
+/// `file`: what kind of data a file holds, for some hundred kinds that are common. Each is looked for here, without a list of rules to load.
+/// Whatever a file says about itself may be wrong, so its bytes are only read through `kind_u`, which has 0 for all beyond the end.
+namespace bcore
+
+priv const FILE_HELP: str = "Usage: file [OPTION]... FILE...\nTell what kind of data each FILE holds; - is standard input.\n\n  -b, --brief  without the names; -F, --separator=TEXT  behind a name, instead of :; -N, --no-pad; -0, --print0\n  -i, --mime  as a MIME type; --mime-type, --mime-encoding  one half of it\n  -L, --dereference; -h, --no-dereference  follow links or not\n  -f, --files-from=FILE  names from FILE, one a line\n  -s, --special-files  read devices as well; -E  end at a file that can't be read\n  -k, -n, -p, -r, -S  are taken, and change little or nothing\n"
+
+priv const KIND_HEAD: u64 = 1 << 20
+
+/// A file: its first megabyte, and a way to what is behind it.
+priv struct KindFile { fd: i32, size: u64, head: std.bytes.Bytes }
+
+priv struct Kind { text: std.bytes.Bytes, mime: str = "application/octet-stream", charset: str = "binary" }
+
+priv struct KindWay { brief: bool = false, pad: bool = true, zero: bool = false, mime: u8 = 0, follow: bool = false, special: bool = false, strict: bool = false, sep: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+pub fn file(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "brief", takes: .Nothing, id: 'b' }, Long { name: "mime", takes: .Nothing, id: 'i' }, Long { name: "mime-type", takes: .Nothing, id: 2 },
+        Long { name: "mime-encoding", takes: .Nothing, id: 3 }, Long { name: "dereference", takes: .Nothing, id: 'L' }, Long { name: "no-dereference", takes: .Nothing, id: 'h' },
+        Long { name: "separator", takes: .Value, id: 'F' }, Long { name: "files-from", takes: .Value, id: 'f' }, Long { name: "no-pad", takes: .Nothing, id: 'N' },
+        Long { name: "print0", takes: .Nothing, id: '0' }, Long { name: "special-files", takes: .Nothing, id: 's' }, Long { name: "keep-going", takes: .Nothing, id: 'k' },
+        Long { name: "no-buffer", takes: .Nothing, id: 'n' }, Long { name: "preserve-date", takes: .Nothing, id: 'p' }, Long { name: "raw", takes: .Nothing, id: 'r' },
+        Long { name: "no-sandbox", takes: .Nothing, id: 'S' }, Long { name: "version", takes: .Nothing, id: 'v' }, Long { name: "help", takes: .Nothing, id: 4 },
+    ]
+    let shorts: [u8] = b"biLhF:f:N0sknprSEv"
+    let .Some(p) = demand(mut c, 1, shorts, longs, FILE_HELP, 1) else { return true }
+    let w = KindWay { sep: own(b":"), follow: env_get("POSIXLY_CORRECT\0") is .Some(_) }
+    let names: Vec<std.bytes.Bytes> = []
+    let listed = false
+    for h in p.hits {
+        let v = h.value.clone() ?? std.bytes.Bytes.new()
+        match h.id {
+            'b' => { w.brief = true }
+            'i' => { w.mime = 1 }
+            2 => { w.mime = if w.mime == 0 || w.mime == 2 { 2 } else { 1 } }
+            3 => { w.mime = if w.mime == 0 || w.mime == 3 { 3 } else { 1 } }
+            'L' => { w.follow = true }
+            'h' => { w.follow = false }
+            'F' => { w.sep = move v }
+            'N' => { w.pad = false }
+            '0' => { w.zero = true }
+            's' => { w.special = true }
+            'E' => { w.strict = true }
+            'v' => { c.put(b"file (bcore)\n"); return true }
+            4 => { c.put(FILE_HELP); return true }
+            'f' => {
+                listed = true
+                let .Open(fd) = c.open(v, .Bare) else { return true }
+                let all = std.bytes.Bytes.new()
+                let n: u64 = 1
+                while n > 0 { n = try { fill_more(mut all, fd, 65536)? } catch { std.os.Errno { .. } => 0 } }
+                c.close(fd)
+                let i: u64 = 0
+                while i < all.len() { let end = std.bytes.find_byte(all, i, all.len(), '\n'); names.push(own(all.view_range(i, end))); i = end + 1 }
+            }
+            _ => {}
+        }
+    }
+    for r in p.rest { names.push(r.clone()) }
+    if names.len() == 0 && !listed { let _ = try write_all(2, FILE_HELP); c.status = 1; return true }
+    let wide: u64 = 0
+    let utf8 = utf8_locale() ?? false
+    if w.pad && !w.brief { for n in names { let x = text_width(kind_shown(n), utf8); if x > wide { wide = x } } }
+    for n in names {
+        let lost = false
+        let k = kind_named(w, n, mut lost)
+        if lost && w.strict { c.complain(k.text, 0); return true }
+        if !w.brief {
+            let shown = kind_shown(n)
+            kind_visible(mut c.out, shown, utf8)
+            if w.zero { c.out.push_byte(0) }
+            c.out.push_bytes(w.sep)
+            c.out.push_byte(' ')
+            if w.pad { for _k in text_width(shown, utf8)..wide { c.out.push_byte(' ') } }
+        }
+        if w.mime == 0 || lost { c.out.push_bytes(k.text) } else {
+            if w.mime != 3 { c.out.push_str(k.mime) }
+            if w.mime == 1 { c.out.push_str("; charset=") }
+            if w.mime != 2 { c.out.push_str(k.charset) }
+        }
+        c.out.push_byte('\n')
+        c.room()
+    }
+    true
+}
+
+priv fn kind_shown(name: [u8]) -> std.bytes.Bytes { if std.bytes.eq(name, b"-") { own(b"/dev/stdin") } else { own(name) } }
+
+/// Control letters become `\ooo`.
+priv fn kind_visible(mut out: std.bytes.Bytes, d: [u8], utf8: bool) {
+    for b in d {
+        if b >= 32 && b != 127 && (b < 128 || utf8) { out.push_byte(b); continue }
+        out.push_byte('\\')
+        for s in [6u8, 3, 0] { out.push_byte('0' + (b >> s & 7)) }
+    }
+}
+
+@inline(never)
+priv fn kind_of(text: [u8], mime: str) -> Kind { Kind { text: own(text), mime: mime.clone() } }
+
+priv fn kind_named(w: KindWay, name: [u8], mut lost: bool) -> Kind needs { Sys, std.os.Libc } {
+    if std.bytes.eq(name, b"-") { return kind_read(0, 0) }
+    let a = cp_look(HERE, cpath(name), if w.follow { 0 } else { NO_FOLLOW })
+    if a.code != 0 {
+        lost = true
+        let m = own(b"cannot open `")
+        kind_visible(mut m, name, true)
+        m.push_str("' (")
+        m.push_str(reason(a.code))
+        m.push_byte(')')
+        return kind_of(m, "")
+    }
+    let t = std.bytes.Bytes.new()
+    if a.mode & 0x800 != 0 { kind_say(mut t, "setuid, ") }
+    if a.mode & 0x400 != 0 { kind_say(mut t, "setgid, ") }
+    if a.mode & 0x200 != 0 { kind_say(mut t, "sticky, ") }
+    match a.kind() {
+        4 => { kind_say(mut t, "directory"); return kind_of(t, "inode/directory") }
+        10 => {
+            let room = std.bytes.Bytes.zeroed(4097)
+            let got: i64 = try { Sys.sys_readlinkat(HERE, cpath(name), mut room.slice_mut(0, 4096))? } catch { std.os.Errno { .. } => 0 }
+            kind_say(mut t, if cp_look(HERE, cpath(name), 0).code == 0 { "symbolic link to " } else { "broken symbolic link to " })
+            t.push_bytes(room.view_range(0, if got > 0 { got.to_u64() } else { 0 }))
+            return kind_of(t, "inode/symlink")
+        }
+        1 => { kind_say(mut t, "fifo (named pipe)"); return kind_of(t, "inode/fifo") }
+        12 => { kind_say(mut t, "socket"); return kind_of(t, "inode/socket") }
+        2 | 6 => {
+            if !w.special {
+                let (major, minor) = (a.rdev >> 8 & 0xfff, a.rdev & 0xff | a.rdev >> 12 & 0xfff00)
+                kind_say(mut t, if a.kind() == 2 { "character special (" } else { "block special (" })
+                t.push_u64(major)
+                t.push_byte('/')
+                t.push_u64(minor)
+                t.push_byte(')')
+                return kind_of(t, if a.kind() == 2 { "inode/chardevice" } else { "inode/blockdevice" })
+            }
+        }
+        _ => {}
+    }
+    if a.i.size == 0 && a.plain() && !a.i.memory && !w.special { kind_say(mut t, "empty"); return kind_of(t, "inode/x-empty") }
+    let fd = files_open(HERE, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0)
+    if fd < 0 {
+        kind_say(mut t, if a.mode & 0x92 != 0 { "writable, " } else { "" })
+        kind_say(mut t, if a.mode & 0x49 != 0 { "executable, " } else { "" })
+        kind_say(mut t, "regular file, no read permission")
+        return kind_of(t, "application/octet-stream")
+    }
+    let k = kind_read(fd, a.i.size)
+    let _ = Sys.sys_close(fd)
+    // In front of what was read there is no comma.
+    if t.len() > 1 { t.truncate(t.len() - 2); t.push_byte(' '); t.push_bytes(k.text); k.text = move t }
+    k
+}
+
+priv fn kind_read(fd: i32, size: u64) -> Kind needs { Sys, std.os.Libc } {
+    let f = KindFile { fd, size, head: std.bytes.Bytes.new() }
+    let n: u64 = 1
+    let failed: i32 = 0
+    while n > 0 && f.head.len() < KIND_HEAD { n = try { fill_more(mut f.head, fd, KIND_HEAD - f.head.len())? } catch { std.os.Errno { code } => { failed = code; 0 } } }
+    if failed != 0 && f.head.len() == 0 {
+        let m = own(b"ERROR: cannot read (")
+        m.push_str(reason(failed))
+        m.push_byte(')')
+        return kind_of(m, "application/octet-stream")
+    }
+    if f.size < f.head.len() { f.size = f.head.len() }
+    if f.head.len() == 0 { return kind_of(b"empty", "application/x-empty") }
+    if f.head.len() == 1 { return Kind { text: own(b"very short file (no magic)"), mime: "application/octet-stream" } }
+    let k = Kind { text: std.bytes.Bytes.new() }
+    if kind_binary(f, mut k) { return k }
+    kind_text(f.head)
+}
+
+// Numbers and words out of the data.
+
+/// Appends a word. Being its own function keeps the program small.
+@inline(never)
+priv fn kind_say(mut t: std.bytes.Bytes, w: str) { t.push_str(w) }
+
+/// `n` bytes from `at` on as a number, 0 where the data ends.
+@inline(never)
+priv fn kind_u(d: [u8], at: u64, n: u64, big: bool) -> u64 {
+    if at > d.len() || d.len() - at < n { return 0 }
+    let v: u64 = 0
+    for i in 0..n { v = v << 8 | d[at + (if big { i } else { n - 1 - i })].to_u64() }
+    v
+}
+
+@inline(never)
+priv fn kind_find(d: [u8], what: [u8]) -> Option<u64> { let at = std.bytes.find(d, 0, d.len(), what); if at < d.len() { .Some(at) } else { .None } }
+
+@inline(never)
+priv fn kind_has(d: [u8], at: u64, what: [u8]) -> bool { at <= d.len() && d.len() - at >= what.len() && std.bytes.eq(d[at..at + what.len()], what) }
+
+@inline(never)
+priv fn kind_cut(d: [u8], from: u64, to: u64) -> [u8] { let b = if to < d.len() { to } else { d.len() }; if from < b { d[from..b] } else { d[0..0] } }
+
+/// The text up to a NUL, `most` bytes at most, without what isn't a letter.
+@inline(never)
+priv fn kind_word(d: [u8], at: u64, most: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for b in kind_cut(d, at, at + most) { if b == 0 { break }; if b >= 32 && b < 127 { out.push_byte(b) } }
+    out
+}
+
+/// A piece of the file, wherever it is. Shorter or empty if the file is.
+priv fn KindFile.piece(f: KindFile, at: u64, n: u64) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let end = if n > std.u64.MAX - at { std.u64.MAX } else { at + n }
+    if end <= f.head.len() || f.fd == 0 || at >= f.size { return own(kind_cut(f.head, at, end)) }
+    let b = std.bytes.Bytes.new()
+    if seek(f.fd, at.to_i64(), std.os.SEEK_SET) is .None { return b }
+    let most = if n < KIND_HEAD { n } else { KIND_HEAD }
+    let got: u64 = 1
+    while got > 0 && b.len() < most { got = try { fill_more(mut b, f.fd, most - b.len())? } catch { std.os.Errno { .. } => 0 } }
+    b.truncate(if b.len() < most { b.len() } else { most })
+    b
+}
+
+@inline(never)
+priv fn kind_num(mut t: std.bytes.Bytes, before: str, n: u64, after: str) { kind_say(mut t, before); t.push_u64(n); kind_say(mut t, after) }
+
+/// A moment as the C library's asctime(3) writes it.
+@inline(never)
+priv fn kind_when(mut t: std.bytes.Bytes, at: u64, shape: [u8]) needs { Sys, std.os.Libc } {
+    if zone_parts(zone_load(.Some(own(b"UTC0"))), at.to_i64(), 0) is .Some(d) { let _ = date_format(mut t, shape, d) }
+}
+
+/// What begins with certain bytes and needs no closer look: where they are, they themselves, the text and the type.
+priv struct KindSign { at: u64, sign: str, text: str, mime: str }
+priv const KIND_SIGNS: [KindSign; 60] = [
+    KindSign { at: 0, sign: "\u{4}\"M\u{18}", text: "LZ4 compressed data (v1.4+)", mime: "application/x-lz4" },
+    KindSign { at: 0, sign: "Rar!\u{1a}\u{7}\u{1}\0", text: "RAR archive data, v5", mime: "application/x-rar" },
+    KindSign { at: 0, sign: "Rar!\u{1a}\u{7}\0", text: "RAR archive data, v4", mime: "application/x-rar" },
+    KindSign { at: 0, sign: "OTTO", text: "OpenType font data", mime: "application/vnd.ms-opentype" },
+    KindSign { at: 0, sign: "FLV\u{1}", text: "Macromedia Flash Video", mime: "video/x-flv" },
+    KindSign { at: 0, sign: "glTF", text: "glTF binary model", mime: "model/gltf-binary" },
+    KindSign { at: 0, sign: "070701", text: "ASCII cpio archive (SVR4 with no CRC)", mime: "application/x-cpio" },
+    KindSign { at: 0, sign: "070702", text: "ASCII cpio archive (SVR4 with CRC)", mime: "application/x-cpio" },
+    KindSign { at: 0, sign: "070707", text: "ASCII cpio archive (pre-SVR4 or odc)", mime: "application/x-cpio" },
+    KindSign { at: 0, sign: "# v2 git bundle\n", text: "Git bundle", mime: "application/x-git" },
+    KindSign { at: 0, sign: "# v3 git bundle\n", text: "Git bundle", mime: "application/x-git" },
+    KindSign { at: 0, sign: "SIMPLE  =", text: "FITS image data", mime: "image/fits" },
+    KindSign { at: 0, sign: "8BPS", text: "Adobe Photoshop Image", mime: "image/vnd.adobe.photoshop" },
+    KindSign { at: 0, sign: "\0\u{1}\0\0Standard Jet DB", text: "Microsoft Access Database", mime: "application/x-msaccess" },
+    KindSign { at: 0, sign: "MSCF\0\0\0\0", text: "Microsoft Cabinet archive data", mime: "application/vnd.ms-cab-compressed" },
+    KindSign { at: 0, sign: "!<arch>\ndebian-binary", text: "Debian binary package (format 2.0)", mime: "application/vnd.debian.binary-package" },
+    KindSign { at: 0, sign: "!<arch>\n", text: "current ar archive", mime: "application/x-archive" },
+    KindSign { at: 0, sign: "!<thin>\n", text: "thin archive", mime: "application/x-archive" },
+    KindSign { at: 0, sign: "MThd", text: "Standard MIDI data", mime: "audio/midi" },
+    KindSign { at: 0, sign: "dex\n035\0", text: "Dalvik dex file version 035", mime: "application/octet-stream" },
+    KindSign { at: 0, sign: "dex\n037\0", text: "Dalvik dex file version 037", mime: "application/octet-stream" },
+    KindSign { at: 0, sign: "dex\n038\0", text: "Dalvik dex file version 038", mime: "application/octet-stream" },
+    KindSign { at: 0, sign: "dex\n039\0", text: "Dalvik dex file version 039", mime: "application/octet-stream" },
+    KindSign { at: 257, sign: "ustar  \0", text: "POSIX tar archive (GNU)", mime: "application/x-tar" },
+    KindSign { at: 257, sign: "ustar\0", text: "POSIX tar archive", mime: "application/x-tar" },
+    KindSign { at: 32769, sign: "CD001", text: "", mime: "application/x-iso9660-image" },
+    KindSign { at: 0, sign: "fLaC", text: "", mime: "audio/flac" },
+    KindSign { at: 0, sign: "%PDF-", text: "", mime: "application/pdf" },
+    KindSign { at: 0, sign: "%!PS-Adobe-", text: "", mime: "application/postscript" },
+    KindSign { at: 0, sign: "-----BEGIN CERTIFICATE-----", text: "PEM certificate", mime: "application/x-pem-file" },
+    KindSign { at: 0, sign: "-----BEGIN CERTIFICATE REQ", text: "PEM certificate request", mime: "text/plain" },
+    KindSign { at: 0, sign: "-----BEGIN RSA PRIVATE", text: "PEM RSA private key", mime: "text/x-ssl-private-key" },
+    KindSign { at: 0, sign: "-----BEGIN DSA PRIVATE", text: "PEM DSA private key", mime: "text/x-ssl-private-key" },
+    KindSign { at: 0, sign: "-----BEGIN EC PRIVATE", text: "PEM EC private key", mime: "text/x-ssl-private-key" },
+    KindSign { at: 0, sign: "-----BEGIN OPENSSH PRIVATE KEY", text: "OpenSSH private key", mime: "application/x-pem-file" },
+    KindSign { at: 0, sign: "-----BEGIN PRIVATE KEY", text: "OpenSSH private key (no password)", mime: "text/x-ssh-private-key" },
+    KindSign { at: 0, sign: "-----BEGIN ENCRYPTED PRIVATE KEY", text: "OpenSSH private key (with password)", mime: "text/x-ssh-private-key" },
+    KindSign { at: 0, sign: "-----BEGIN PUBLIC KEY", text: "OpenSSH public key", mime: "text/x-ssh-public-key" },
+    KindSign { at: 0, sign: "-----BEGIN PGP MESSAGE", text: "PGP message", mime: "application/pgp" },
+    KindSign { at: 0, sign: "-----BEGIN PGP SIGNED MESSAGE", text: "PGP signed message", mime: "text/PGP" },
+    KindSign { at: 0, sign: "-----BEGIN PGP SIGNATURE", text: "PGP signature", mime: "application/pgp-signature" },
+    KindSign { at: 0, sign: "-----BEGIN PGP PUBLIC KEY BLOCK", text: "PGP public key block", mime: "application/pgp-keys" },
+    KindSign { at: 0, sign: "-----BEGIN PGP PRIVATE KEY BLOCK", text: "PGP private key block", mime: "application/pgp-keys" },
+    KindSign { at: 0, sign: "ssh-rsa ", text: "OpenSSH RSA public key", mime: "text/x-ssh-public-key" },
+    KindSign { at: 0, sign: "ssh-dss ", text: "OpenSSH DSA public key", mime: "text/x-ssh-public-key" },
+    KindSign { at: 0, sign: "ssh-ed25519 ", text: "OpenSSH ED25519 public key", mime: "text/x-ssh-public-key" },
+    KindSign { at: 0, sign: "ecdsa-sha2-nistp256 ", text: "OpenSSH ECDSA public key", mime: "text/x-ssh-public-key" },
+    KindSign { at: 0, sign: "{\\rtf1", text: "", mime: "text/rtf" },
+    KindSign { at: 0, sign: "MPQ\u{1a}", text: "MoPaQ (MPQ) archive", mime: "application/octet-stream" },
+    KindSign { at: 0, sign: "PAR1", text: "Apache Parquet", mime: "application/vnd.apache.parquet" },
+    KindSign { at: 0, sign: "wOFF", text: "", mime: "font/woff" },
+    KindSign { at: 0, sign: "wOF2", text: "", mime: "font/woff2" },
+    KindSign { at: 0, sign: "ITSF\u{3}", text: "MS Windows HtmlHelp Data", mime: "application/x-chm" },
+    KindSign { at: 0, sign: "L\0\0\0\u{1}\u{14}\u{2}\0", text: "MS Windows shortcut", mime: "application/x-ms-shortcut" },
+    KindSign { at: 0, sign: "xar!", text: "xar archive", mime: "application/x-xar" },
+    KindSign { at: 0, sign: "bplist00", text: "Apple binary property list", mime: "application/x-bplist" },
+    KindSign { at: 0, sign: "IWAD", text: "doom main IWAD data", mime: "application/x-doom" },
+    KindSign { at: 0, sign: "PWAD", text: "doom patch PWAD data", mime: "application/x-doom" },
+    KindSign { at: 0, sign: "\0\0\u{1}\u{b3}", text: "MPEG sequence", mime: "video/mpeg" },
+    KindSign { at: 0, sign: "%!", text: "PostScript document text", mime: "application/postscript" },
+]
+
+/// Always true: the answer is found.
+@inline(never)
+priv fn kind_set(mut k: Kind, text: [u8], mime: str) -> bool { k.text = own(text); k.mime = mime.clone(); true }
+
+/// Everything that isn't told by its words.
+priv fn kind_binary(f: KindFile, mut k: Kind) -> bool needs { Sys, std.os.Libc } {
+    let d: [u8] = f.head
+    let first = kind_u(d, 0, 4, true)
+    let t = std.bytes.Bytes.new()
+    match first {
+        0x7f454c46 => { k = kind_elf(f); return true }
+        0x89504e47 => { k = kind_png(d); return true }
+        0x504b0304 | 0x504b0506 => { k = kind_zip(f); return true }
+        0x28b52ffd => {
+            // The frame's first byte tells whether a dictionary's number follows.
+            let flags = kind_u(d, 4, 1, true)
+            let size: u64 = [0u64, 1, 2, 4][flags & 3]
+            kind_say(mut t, "Zstandard compressed data (v0.8+), Dictionary ID: ")
+            if size == 0 { kind_say(mut t, "None") } else { t.push_u64(kind_u(d, if flags & 0x20 != 0 { 5 } else { 6 }, size, false)) }
+            return kind_set(mut k, t, "application/zstd")
+        }
+        0xfd377a58 => {
+            kind_say(mut t, "XZ compressed data, checksum ")
+            kind_say(mut t, match kind_u(d, 7, 1, true) & 15 { 0 => "NONE", 1 => "CRC32", 4 => "CRC64", 10 => "SHA-256", _ => "unknown" })
+            return kind_set(mut k, t, "application/x-xz")
+        }
+        0x377abcaf => { kind_say(mut t, "7-zip archive data, version "); t.push_u64(kind_u(d, 6, 1, true)); kind_num(mut t, ".", kind_u(d, 7, 1, true), ""); return kind_set(mut k, t, "application/x-7z-compressed") }
+        0x4c5a4950 => { kind_num(mut t, "lzip compressed data, version: ", kind_u(d, 4, 1, true), ""); return kind_set(mut k, t, "application/x-lzip") }
+        0x0061736d => {
+            let v = kind_u(d, 4, 4, false)
+            kind_say(mut t, if v == 1 { "WebAssembly (wasm) binary module version 0x1 (MVP)" } else { "WebAssembly (wasm) binary module version 0x" })
+            if v != 1 { t.push_hex(v, 1, .Lower) }
+            return kind_set(mut k, t, "application/wasm")
+        }
+        0xcafebabe => { k = kind_java(d); return true }
+        0xfeedface | 0xfeedfacf | 0xcefaedfe | 0xcffaedfe => { k = kind_mach(d); return true }
+        0x52494646 => { k = kind_riff(d); return true }
+        0x49492a00 | 0x4d4d002a => {
+            let _ = kind_set(mut k, b"", "image/tiff")
+            let at = kind_u(d, 4, 4, first == 0x4d4d002a)
+            kind_tiff(mut k.text, d, if at >= d.len() { f.piece(at, 4096) } else { std.bytes.Bytes.new() })
+            return true
+        }
+        0x4f676753 => { k = kind_ogg(d); return true }
+        0x1a45dfa3 => {
+            let webm = kind_find(kind_cut(d, 0, 4096), b"\x42\x82").is_some() && kind_find(kind_cut(d, 0, 64), b"webm").is_some()
+            return if webm { kind_set(mut k, b"WebM", "video/webm") } else { kind_set(mut k, b"Matroska data", "video/x-matroska") }
+        }
+        0x5041434b => {
+            kind_num(mut t, "Git pack, version ", kind_u(d, 4, 4, true), "")
+            kind_num(mut t, ", ", kind_u(d, 8, 4, true), " objects")
+            return kind_set(mut k, t, "application/x-git")
+        }
+        0xff744f63 => { kind_num(mut t, "Git pack index, version ", kind_u(d, 4, 4, true), ""); return kind_set(mut k, t, "application/octet-stream") }
+        0x44495243 => {
+            kind_num(mut t, "Git index, version ", kind_u(d, 4, 4, true), "")
+            let n = kind_u(d, 8, 4, true)
+            if n > 0 { kind_num(mut t, ", ", n, " entries") }
+            return kind_set(mut k, t, "application/octet-stream")
+        }
+        0xde120495 | 0x950412de => {
+            let big = first == 0x950412de
+            kind_say(mut t, if big { "GNU message catalog (big endian), revision " } else { "GNU message catalog (little endian), revision " })
+            t.push_u64(kind_u(d, if big { 4 } else { 6 }, 2, big))
+            kind_num(mut t, ".", kind_u(d, if big { 6 } else { 4 }, 2, big), ", ")
+            let n = kind_u(d, 8, 4, big)
+            t.push_u64(n)
+            kind_say(mut t, if n == 1 { " message" } else { " messages" })
+            return kind_set(mut k, t, "application/x-gettext-translation")
+        }
+        0x545a6966 => { return kind_set(mut k, b"timezone data", "application/octet-stream") }
+        0x00000100 => { if kind_u(d, 4, 2, false) > 0 && kind_u(d, 9, 1, false) == 0 { k = kind_icon(d); return true } }
+        0x4243c0de => { return kind_set(mut k, b"LLVM IR bitcode", "application/octet-stream") }
+        0x00010000 | 0x74727565 => { if kind_u(d, 4, 2, true) > 0 && kind_u(d, 4, 2, true) < 50 && kind_u(d, 6, 2, true) % 16 == 0 { k = kind_font(d); return true } }
+        0x47494638 => {
+            kind_say(mut t, "GIF image data, version ")
+            t.push_bytes(kind_word(d, 3, 3))
+            kind_num(mut t, ", ", kind_u(d, 6, 2, false), "")
+            kind_num(mut t, " x ", kind_u(d, 8, 2, false), "")
+            return kind_set(mut k, t, "image/gif")
+        }
+        0x464f524d => {
+            if kind_has(d, 8, b"AIFF") { return kind_set(mut k, b"IFF data, AIFF audio", "audio/x-aiff") }
+            if kind_has(d, 8, b"AIFC") { return kind_set(mut k, b"IFF data, AIFF-C compressed audio", "audio/x-aiff") }
+        }
+        0x3026b275 => { return kind_set(mut k, b"Microsoft ASF", "video/x-ms-asf") }
+        0x68737173 => {
+            kind_say(mut t, "Squashfs filesystem, little endian, version ")
+            t.push_u64(kind_u(d, 28, 2, false))
+            kind_num(mut t, ".", kind_u(d, 30, 2, false), ", ")
+            kind_say(mut t, match kind_u(d, 20, 2, false) { 1 => "zlib", 2 => "lzma", 3 => "lzo", 4 => "xz", 5 => "lz4", 6 => "zstd", _ => "unknown" })
+            kind_num(mut t, " compressed, ", kind_u(d, 40, 8, false), " bytes, ")
+            kind_num(mut t, "", kind_u(d, 4, 4, false), " inodes, blocksize: ")
+            kind_num(mut t, "", kind_u(d, 12, 4, false), " bytes, created: ")
+            kind_when(mut t, kind_u(d, 8, 4, false), b"%a %b %e %H:%M:%S %Y")
+            return kind_set(mut k, t, "application/octet-stream")
+        }
+        0xd0cf11e0 => { return kind_set(mut k, b"Composite Document File V2 Document", "application/CDFV2") }
+        0x38425053 => {
+            kind_num(mut t, "Adobe Photoshop Image, ", kind_u(d, 18, 4, true), " x ")
+            kind_num(mut t, "", kind_u(d, 14, 4, true), ", ")
+            kind_say(mut t, match kind_u(d, 24, 2, true) { 0 => "bitmap", 1 => "grayscale", 2 => "indexed", 3 => "RGB", 4 => "CMYK", 7 => "multichannel", 8 => "duotone", 9 => "lab", _ => "unknown" })
+            kind_num(mut t, ", ", kind_u(d, 12, 2, true), "x ")
+            kind_num(mut t, "", kind_u(d, 22, 2, true), "-bit channels")
+            return kind_set(mut k, t, "image/vnd.adobe.photoshop")
+        }
+        _ => {}
+    }
+    match first >> 16 {
+        0x1f8b => { k = kind_gzip(f); return true }
+        0x1f9d => { kind_num(mut t, "compress'd data ", kind_u(d, 2, 1, true) & 31, " bits"); return kind_set(mut k, t, "application/x-compress") }
+        0xffd8 => { if d.len() > 2 && d[2] == 0xff { k = kind_jpeg(d); return true } }
+        0x424d => { if kind_bitmap(d) is .Some(x) { k = move x; return true } }
+        0x4d5a => { k = kind_dos(f); return true }
+        0xc771 => { return kind_set(mut k, b"cpio archive", "application/x-cpio") }
+        _ => {}
+    }
+    if kind_has(d, 0, b"BZh") && d.len() > 4 && d[3] >= '1' && d[3] <= '9' && (d[4] == '1' || d[4] == 0x17) {
+        kind_num(mut t, "bzip2 compressed data, block size = ", (d[3] - '0').to_u64(), "00k")
+        return kind_set(mut k, t, "application/x-bzip2")
+    }
+    if kind_has(d, 0, b"SQLite format 3\0") { k = kind_sqlite(d); return true }
+    if kind_has(d, 4, b"ftyp") || kind_has(d, 4, b"moov") || kind_has(d, 4, b"mdat") { k = kind_iso(d); return true }
+    if kind_has(d, 0, b"\0\0\0\x0cjP  \r\n\x87\n") {
+        return kind_set(mut k, if kind_has(d, 20, b"jp2 ") { "JPEG 2000 Part 1 (JP2)" } else { "JPEG 2000" }, "image/jp2")
+    }
+    if kind_has(d, 0, b"ID3") || first >> 21 == 0x7ff && first >> 16 != 0xfffe && kind_sound(d, 0).len() > 0 { k = kind_mpeg(d); return true }
+    if first == 0x1ba { return kind_set(mut k, b"MPEG sequence, v1, system multiplex", "video/mpeg") }
+    if d.len() > 400 && d[0] == 0x47 && d[188] == 0x47 && d[376] == 0x47 { return kind_set(mut k, b"MPEG transport stream data", "video/MP2T") }
+    if first & 0xffff == 0x0d0a && kind_u(d, 0, 2, false) >= 3390 && kind_u(d, 0, 2, false) < 3700 { k = kind_python(d); return true }
+    if d.len() > 8 && d[0] == 'P' && d[1] >= '1' && d[1] <= '6' && std.bytes.is_space(d[2]) {
+        let i: u64 = 2
+        let sides: [u64; 2] = [0, 0]
+        for k in 0..2 {
+            while i < d.len() && i < 4096 && (std.bytes.is_space(d[i]) || d[i] == '#') { if d[i] == '#' { i = std.bytes.find_byte(d, i, d.len(), '\n') } else { i += 1 } }
+            let end = lines_digits(d, i)
+            sides[k] = count_of(kind_cut(d, i, end)) ?? 0
+            i = end
+        }
+        if sides[0] > 0 && sides[1] > 0 {
+            kind_num(mut t, "Netpbm image data, size = ", sides[0], " x ")
+            kind_num(mut t, "", sides[1], if d[1] > '3' { ", rawbits, " } else { ", " })
+            let (word, mime): (str, str) = match (d[1] - '1') % 3 { 0 => ("bitmap", "image/x-portable-bitmap"), 1 => ("greymap", "image/x-portable-greymap"), _ => ("pixmap", "image/x-portable-pixmap") }
+            kind_say(mut t, word)
+            if d[1] <= '3' { k.charset = "us-ascii" }
+            return kind_set(mut k, t, mime)
+        }
+    }
+    for s in KIND_SIGNS {
+        if s.mime.len() == 0 || !kind_has(d, s.at, s.sign) { continue }
+        let _ = kind_set(mut k, s.text, s.mime)
+        kind_more(mut k.text, f, s.sign)
+        // What is made of letters is so for the second half as well.
+        let coding = kind_coding(kind_cut(d, 0, 65536)).charset.clone()
+        if s.sign.len() > 1 && s.at == 0 && coding != "binary" { k.charset = coding }
+        return true
+    }
+    if kind_u(d, 0, 2, true) >> 8 == 0x78 && (first >> 16) % 31 == 0 && d.len() > 2 && (d[1] == 1 || d[1] == 0x5e || d[1] == 0x9c || d[1] == 0xda) && kind_u(d, 2, 1, true) & 6 != 6 {
+        if !kind_plain(d[1]) || kind_coding(kind_cut(d, 0, 65536)).charset == "binary" { return kind_set(mut k, b"zlib compressed data", "application/zlib") }
+    }
+    if first >> 8 == 0x5d0000 && (kind_u(d, 5, 8, false) < 1 << 40 || kind_u(d, 5, 8, false) == std.u64.MAX) {
+        let n = kind_u(d, 5, 8, false)
+        if n == std.u64.MAX { kind_say(mut t, "LZMA compressed data, streamed") } else { kind_num(mut t, "LZMA compressed data, non-streamed, size ", n, "") }
+        return kind_set(mut k, t, "application/x-lzma")
+    }
+    if kind_u(d, 1080, 2, false) == 0xef53 { k = kind_ext(d); return true }
+    if kind_u(d, 510, 2, false) == 0xaa55 && (first >> 24 == 0xeb || first >> 24 == 0xe9 || first >> 24 == 0x33 || first >> 24 == 0xfa) { return kind_set(mut k, b"DOS/MBR boot sector", "application/octet-stream") }
+    if kind_tar(d) { return kind_set(mut k, b"tar archive", "application/x-tar") }
+    false
+}
+
+/// A header of the old form of `tar`, which has nothing but its sum to know it by.
+priv fn kind_tar(d: [u8]) -> bool {
+    if d.len() < 512 || d[0] == 0 { return false }
+    let sum: u64 = 0
+    for i in 0..512 { sum += if i >= 148 && i < 156 { 32 } else { d[i].to_u64() } }
+    let said: u64 = 0
+    let any = false
+    for b in d[148..156] { if b >= '0' && b <= '7' { said = said * 8 + (b - '0').to_u64(); any = true } else if b != ' ' && b != 0 { return false } }
+    any && said == sum
+}
+
+/// What a sign alone doesn't tell.
+priv fn kind_more(mut t: std.bytes.Bytes, f: KindFile, sign: str) needs { Sys, std.os.Libc } {
+    let d: [u8] = f.head
+    match sign {
+        "!<arch>\ndebian-binary" => {
+            // The second member is the one with what the package says about itself.
+            let n = kind_word(d, 72, 16)
+            let to = n.len()
+            while to > 0 && (n.byte(to - 1) == ' ' || n.byte(to - 1) == '/') { to -= 1 }
+            if std.bytes.starts_with(n, b"control.tar") {
+                kind_say(mut t, ", with ")
+                t.push_bytes(n.view_range(0, to))
+                let data = kind_find(d, b"data.tar.")
+                if data is .Some(at) { kind_say(mut t, " , data compression "); for b in kind_cut(d, at + 9, at + 13) { if b == ' ' || b == '/' { break }; t.push_byte(b) } }
+            }
+        }
+        "CD001" => { kind_say(mut t, "ISO 9660 CD-ROM filesystem data '"); let n = kind_word(d, 32808, 32); let to = n.len(); while to > 0 && n.byte(to - 1) == ' ' { to -= 1 }; t.push_bytes(n.view_range(0, to)); t.push_byte('\'') }
+        "fLaC" => {
+            let w = kind_u(d, 18, 8, true)
+            let rate = w >> 44
+            kind_num(mut t, "FLAC audio bitstream data, ", (w >> 36 & 31) + 1, " bit, ")
+            let n = (w >> 41 & 7) + 1
+            if n == 1 { kind_say(mut t, "mono, ") } else if n == 2 { kind_say(mut t, "stereo, ") } else { t.push_u64(n); kind_say(mut t, " channels, ") }
+            t.push_u64(rate / 1000)
+            if rate % 1000 > 0 { t.push_byte('.'); t.push_u64(rate % 1000 / 100) }
+            kind_say(mut t, " kHz, ")
+            if w & 0xf_ffff_ffff > 0 { t.push_u64(w & 0xf_ffff_ffff); kind_say(mut t, " samples") } else { kind_say(mut t, "length unknown") }
+        }
+        "%PDF-" => {
+            kind_say(mut t, "PDF document, version ")
+            t.push_bytes(kind_word(d, 5, 3))
+            if kind_find(d, b"/Count ") is .Some(at) {
+                let n = count_of(kind_cut(d, at + 7, lines_digits(d, at + 7))) ?? 0
+                if n > 0 { kind_num(mut t, ", ", n, " page(s)") }
+            }
+        }
+        "%!PS-Adobe-" => {
+            kind_say(mut t, "PostScript document text conforming DSC level ")
+            t.push_bytes(kind_word(d, 11, 3))
+            if kind_has(d, 14, b" EPSF") { kind_say(mut t, ", type EPS") }
+        }
+        "{\\rtf1" => { kind_say(mut t, "Rich Text Format data, version 1"); if kind_has(d, 6, b"\\ansi") { kind_say(mut t, ", ANSI") } }
+        "wOFF" | "wOF2" => {
+            kind_say(mut t, if sign == "wOFF" { "Web Open Font Format" } else { "Web Open Font Format (Version 2)" })
+            let flavor = kind_u(d, 4, 4, true)
+            kind_say(mut t, if flavor == 0x4f54544f { ", CFF" } else if flavor == 0x10000 { ", TrueType" } else { ", flavor unknown" })
+            kind_num(mut t, ", length ", kind_u(d, 8, 4, true), ", version ")
+            let at: u64 = if sign == "wOFF" { 20 } else { 24 }
+            kind_num(mut t, "", kind_u(d, at, 2, true), ".")
+            t.push_u64(kind_u(d, at + 2, 2, true))
+        }
+        _ => {}
+    }
+}
+
+priv fn kind_png(d: [u8]) -> Kind {
+    let t = own(b"PNG image data, ")
+    if !kind_has(d, 12, b"IHDR") { return kind_of(b"PNG image data", "image/png") }
+    kind_num(mut t, "", kind_u(d, 16, 4, true), " x ")
+    kind_num(mut t, "", kind_u(d, 20, 4, true), ", ")
+    t.push_u64(kind_u(d, 24, 1, true))
+    kind_say(mut t, match kind_u(d, 25, 1, true) { 0 => "-bit grayscale, ", 2 => "-bit/color RGB, ", 3 => "-bit colormap, ", 4 => "-bit gray+alpha, ", 6 => "-bit/color RGBA, ", _ => "-bit, " })
+    kind_say(mut t, if kind_u(d, 28, 1, true) == 0 { "non-interlaced" } else { "interlaced" })
+    if kind_has(d, 37, b"acTL") {
+        let n = kind_u(d, 41, 4, true)
+        kind_num(mut t, ", animated (", n, if n == 1 { " frame, " } else { " frames, " })
+        let plays = kind_u(d, 45, 4, true)
+        if plays == 0 { kind_say(mut t, "infinite repetitions)") } else { t.push_u64(plays); kind_say(mut t, if plays == 1 { " repetition)" } else { " repetitions)" }) }
+    }
+    kind_of(t, "image/png")
+}
+
+/// Walks from mark to mark up to the one with the size of the image.
+priv fn kind_jpeg(d: [u8]) -> Kind {
+    let t = own(b"JPEG image data")
+    let i: u64 = 2
+    let first = true
+    while i + 4 <= d.len() && d[i] == 0xff {
+        let m = d[i + 1]
+        if m == 0xff { i += 1; continue }
+        let size = kind_u(d, i + 2, 2, true)
+        let at = i + 4
+        if m == 0xe0 && kind_has(d, at, b"JFIF\0") {
+            kind_num(mut t, ", JFIF standard ", kind_u(d, at + 5, 1, true), ".0")
+            t.push_u64(kind_u(d, at + 6, 1, true))
+            kind_say(mut t, match kind_u(d, at + 7, 1, true) { 1 => ", resolution (DPI)", 2 => ", resolution (DPCM)", _ => ", aspect ratio" })
+            kind_num(mut t, ", density ", kind_u(d, at + 8, 2, true), "x")
+            kind_num(mut t, "", kind_u(d, at + 10, 2, true), ", segment length ")
+            t.push_u64(size)
+            let (x, y) = (kind_u(d, at + 12, 1, true), kind_u(d, at + 13, 1, true))
+            if x > 0 { kind_num(mut t, ", thumbnail ", x, "x"); t.push_u64(y) }
+        } else if m == 0xe1 && kind_has(d, at, b"Exif\0\0") {
+            kind_say(mut t, if first { ", Exif standard: [" } else { ", Exif Standard: [" })
+            kind_tiff(mut t, kind_cut(d, at + 6, at + size), b"")
+            t.push_byte(']')
+        } else if m == 0xfe && size > 2 {
+            kind_say(mut t, ", comment: \"")
+            for b in kind_cut(d, at, at + size - 2) { if b == 0 { break }; if b >= 32 && b < 127 { t.push_byte(b) } else { t.push_byte('\\'); for s in [6u8, 3, 0] { t.push_byte('0' + (b >> s & 7)) } } }
+            t.push_byte('"')
+        } else if m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc {
+            kind_say(mut t, match m { 0xc0 => ", baseline", 0xc1 => ", extended sequential", 0xc2 => ", progressive", 0xc3 => ", lossless", _ => ", other" })
+            kind_num(mut t, ", precision ", kind_u(d, at, 1, true), ", ")
+            kind_num(mut t, "", kind_u(d, at + 3, 2, true), "x")
+            kind_num(mut t, "", kind_u(d, at + 1, 2, true), ", components ")
+            t.push_u64(kind_u(d, at + 5, 1, true))
+            break
+        } else if m == 0xda || m == 0xd9 { break }
+        first = false
+        i += 2 + (if size < 2 { 2 } else { size })
+    }
+    kind_of(t, "image/jpeg")
+}
+
+/// A TIFF, alone or inside a photo: its first list of facts, which is `far` if it is behind what was read.
+priv fn kind_tiff(mut t: std.bytes.Bytes, head: [u8], far: [u8]) {
+    let big = kind_has(head, 0, b"MM")
+    kind_say(mut t, if big { "TIFF image data, big-endian" } else { "TIFF image data, little-endian" })
+    let base = if far.len() > 0 { kind_u(head, 4, 4, big) } else { 0 }
+    let at = kind_u(head, 4, 4, big) - base
+    let d = if far.len() > 0 { far } else { head }
+    let n = kind_u(d, at, 2, big)
+    kind_num(mut t, ", direntries=", n, "")
+    for k in 0..(if n < 200 { n } else { 200 }) {
+        let e = at + 2 + k * 12
+        let kind = kind_u(d, e + 2, 2, big)
+        let many = kind_u(d, e + 4, 4, big)
+        let v = if kind == 3 { kind_u(d, e + 8, 2, big) } else { kind_u(d, e + 8, 4, big) }
+        let word: str = match kind_u(d, e, 2, big) {
+            256 => "width", 257 => "height", 258 => "bps", 259 => "compression", 262 => "PhotometricInterpretation", 270 => "description", 271 => "manufacturer", 272 => "model"
+            274 => "orientation", 282 => "xresolution", 283 => "yresolution", 296 => "resolutionunit", 305 => "software", 306 => "datetime", 316 => "hostcomputer", 33432 => "copyright", 34853 => "GPS-Data", _ => ""
+        }
+        if word.len() == 0 { continue }
+        kind_say(mut t, ", ")
+        kind_say(mut t, word)
+        if word == "GPS-Data" { continue }
+        t.push_byte('=')
+        if kind == 2 { if many > 4 { t.push_bytes(if v >= base { kind_word(d, v - base, if many < 256 { many } else { 256 }) } else { kind_word(head, v, if many < 256 { many } else { 256 }) }) } else { t.push_bytes(kind_word(d, e + 8, 4)) }; continue }
+        let said: str = match word {
+            "compression" => match v { 1 => "none", 2 => "huffman", 3 => "bi-level group 3", 4 => "bi-level group 4", 5 => "LZW", 6 => "JPEG (old)", 7 => "JPEG", 8 => "deflate", 32773 => "PackBits", _ => "" }
+            "PhotometricInterpretation" => match v { 0 => "WhiteIsZero", 1 => "BlackIsZero", 2 => "RGB", 3 => "RGB Palette", 4 => "Transparency Mask", 5 => "CMYK", 6 => "YCbCr", 8 => "CIELab", _ => "" }
+            "orientation" => match v { 1 => "upper-left", 2 => "upper-right", 3 => "lower-right", 4 => "lower-left", 5 => "upper-left", 6 => "upper-right", 7 => "lower-right", 8 => "lower-left", _ => "" }
+            _ => ""
+        }
+        if said.len() > 0 { kind_say(mut t, said) } else { t.push_u64(v) }
+    }
+}
+
+priv fn kind_riff(d: [u8]) -> Kind {
+    let t = own(b"RIFF (little-endian) data")
+    if kind_has(d, 8, b"WEBP") {
+        kind_say(mut t, ", Web/P image")
+        if kind_has(d, 12, b"VP8 ") {
+            kind_num(mut t, ", VP8 encoding, ", kind_u(d, 26, 2, false) & 0x3fff, "x")
+            kind_num(mut t, "", kind_u(d, 28, 2, false) & 0x3fff, ", Scaling: [none]x[none], YUV color, decoders should clamp")
+        } else if kind_has(d, 12, b"VP8L") { kind_say(mut t, ", lossless"); if kind_u(d, 24, 1, false) & 0x10 != 0 { kind_say(mut t, ", with alpha") } } else if kind_has(d, 12, b"VP8X") {
+            let flags = kind_u(d, 20, 1, false)
+            if flags & 0x20 != 0 { kind_say(mut t, ", ICC profile") }
+            if flags & 0x10 != 0 { kind_say(mut t, ", with alpha") }
+            if flags & 8 != 0 { kind_say(mut t, ", EXIF metadata") }
+            if flags & 4 != 0 { kind_say(mut t, ", XMP metadata") }
+            if flags & 2 != 0 { kind_say(mut t, ", animated") }
+            kind_num(mut t, ", ", kind_u(d, 24, 3, false), "+1x")
+            kind_num(mut t, "", kind_u(d, 27, 3, false), "+1")
+        }
+        return kind_of(t, "image/webp")
+    }
+    if kind_has(d, 8, b"WAVE") {
+        kind_say(mut t, ", WAVE audio")
+        // Other parts can stand in front of the one with the format.
+        let i: u64 = 12
+        for _k in 0..64 {
+            if kind_has(d, i, b"fmt ") || i + 8 > d.len() { break }
+            i += 8 + kind_u(d, i + 4, 4, false) + kind_u(d, i + 4, 4, false) % 2
+        }
+        if kind_has(d, i, b"fmt ") {
+            kind_say(mut t, match kind_u(d, i + 8, 2, false) { 1 => ", Microsoft PCM", 2 => ", Microsoft ADPCM", 3 => ", IEEE Float", 6 => ", ITU G.711 A-law", 7 => ", ITU G.711 mu-law", 0x11 => ", IMA ADPCM", 0x55 => ", MPEG Layer 3", 0xfffe => ", WAVE_FORMAT_EXTENSIBLE", _ => "" })
+            if kind_u(d, i + 22, 2, false) > 0 { kind_num(mut t, ", ", kind_u(d, i + 22, 2, false), " bit") }
+            let n = kind_u(d, i + 10, 2, false)
+            kind_say(mut t, ", ")
+            if n == 1 { kind_say(mut t, "mono") } else if n == 2 { kind_say(mut t, "stereo") } else { t.push_u64(n); kind_say(mut t, " channels") }
+            kind_num(mut t, " ", kind_u(d, i + 12, 4, false), " Hz")
+        }
+        return kind_of(t, "audio/x-wav")
+    }
+    if kind_has(d, 8, b"AVI ") {
+        kind_say(mut t, ", AVI")
+        if kind_has(d, 24, b"avih") {
+            kind_num(mut t, ", ", kind_u(d, 64, 4, false), " x ")
+            t.push_u64(kind_u(d, 68, 4, false))
+            let per = kind_u(d, 32, 4, false)
+            if per > 0 { let r = 100000000 / per; kind_num(mut t, ", ", r / 100, "."); t.push_byte('0' + (r % 100 / 10).to_u8()); t.push_byte('0' + (r % 10).to_u8()); kind_say(mut t, " fps") }
+        }
+        return kind_of(t, "video/x-msvideo")
+    }
+    if kind_has(d, 8, b"RMID") { kind_say(mut t, ", MIDI"); return kind_of(t, "audio/mid") }
+    kind_of(t, "application/octet-stream")
+}
+
+priv fn kind_bitmap(d: [u8]) -> Option<Kind> {
+    let size = kind_u(d, 14, 4, false)
+    let word: str = match size { 12 => "OS/2 1.x format", 40 => "Windows 3.x format", 108 => "Windows 95/NT4 and newer format", 124 => "Windows 98/2000 and newer format", 64 => "OS/2 2.x format", _ => "" }
+    if word.len() == 0 { return .None }
+    let t = own(b"PC bitmap, ")
+    kind_say(mut t, word)
+    let small: u64 = if size == 12 { 2 } else { 4 }
+    kind_num(mut t, ", ", kind_u(d, 18, small, false), " x ")
+    let high = kind_u(d, 18 + small, small, false)
+    // A picture from the top down has a height below 0.
+    if high >> 31 == 1 { t.push_byte('-'); high = (1 << 32) - high }
+    kind_num(mut t, "", high, " x ")
+    t.push_u64(kind_u(d, 20 + 2 * small, 2, false))
+    if kind_u(d, 2, 4, false) > 0 { kind_num(mut t, ", cbSize ", kind_u(d, 2, 4, false), "") }
+    kind_num(mut t, ", bits offset ", kind_u(d, 10, 4, false), "")
+    .Some(kind_of(t, "image/bmp"))
+}
+
+/// A side of 256 doesn't fit, and is told as 0.
+priv fn kind_side(n: u64) -> u64 { if n == 0 { 256 } else { n } }
+
+priv fn kind_icon(d: [u8]) -> Kind {
+    let n = kind_u(d, 4, 2, false)
+    let t = own(b"MS Windows icon resource - ")
+    t.push_u64(n)
+    kind_say(mut t, if n == 1 { " icon" } else { " icons" })
+    for k in 0..(if n < 2 { n } else { 2 }) {
+        let at = 6 + k * 16
+        kind_num(mut t, ", ", kind_side(kind_u(d, at, 1, false)), "x")
+        t.push_u64(kind_side(kind_u(d, at + 1, 1, false)))
+        if kind_has(d, kind_u(d, at + 12, 4, false), b"\x89PNG") { kind_say(mut t, " with PNG image data, "); let p = kind_png(kind_cut(d, kind_u(d, at + 12, 4, false), d.len())); t.push_bytes(kind_cut(p.text, 16, p.text.len())) }
+        if kind_u(d, at + 6, 2, false) > 0 { kind_num(mut t, ", ", kind_u(d, at + 6, 2, false), " bits/pixel") }
+    }
+    kind_of(t, "image/vnd.microsoft.icon")
+}
+
+priv fn kind_font(d: [u8]) -> Kind {
+    let t = own(b"TrueType Font data, ")
+    let n = kind_u(d, 4, 2, true)
+    t.push_u64(n)
+    kind_say(mut t, " tables, 1st \"")
+    t.push_bytes(kind_word(d, 12, 4))
+    t.push_byte('"')
+    for k in 0..n {
+        let e = 12 + k * 16
+        if !kind_has(d, e, b"name") { continue }
+        let at = kind_u(d, e + 8, 4, true)
+        kind_num(mut t, ", ", kind_u(d, at + 2, 2, true), " names")
+        kind_say(mut t, match kind_u(d, at + 6, 2, true) { 0 => ", Unicode", 1 => ", Macintosh", 3 => ", Microsoft", _ => "" })
+    }
+    kind_of(t, "font/sfnt")
+}
+
+priv fn kind_java(d: [u8]) -> Kind {
+    let major = kind_u(d, 6, 2, true)
+    let minor = kind_u(d, 4, 2, true)
+    // The same four bytes begin a program for several processors of Apple's, whose count is small.
+    if kind_u(d, 4, 4, true) < 30 {
+        let t = own(b"Mach-O universal binary with ")
+        let n = kind_u(d, 4, 4, true)
+        kind_num(mut t, "", n, if n == 1 { " architecture: [" } else { " architectures: [" })
+        for k in 0..n {
+            if k > 0 { kind_say(mut t, "] [") }
+            let at = kind_u(d, 16 + k * 20, 4, true)
+            kind_say(mut t, kind_apple(kind_u(d, 8 + k * 20, 4, true)))
+            if kind_cut(d, at, at + 4).len() == 4 { t.push_byte(':'); t.push_bytes(kind_mach(kind_cut(d, at, d.len())).text) }
+        }
+        t.push_byte(']')
+        return kind_of(t, "application/x-mach-binary")
+    }
+    let t = own(b"compiled Java class data, version ")
+    t.push_u64(major)
+    kind_num(mut t, ".", minor, "")
+    if major >= 53 { kind_num(mut t, " (Java SE ", major - 44, ")") } else if major >= 46 { kind_num(mut t, " (Java 1.", major - 44, ")") }
+    kind_of(t, "application/x-java-applet")
+}
+
+priv fn kind_apple(cpu: u64) -> str { match cpu { 7 => "i386", 0x1000007 => "x86_64", 12 => "arm", 0x100000c => "arm64", 18 => "ppc", 0x1000012 => "ppc64", _ => "unknown" } }
+
+priv fn kind_mach(d: [u8]) -> Kind {
+    let big = d.len() > 0 && d[0] == 0xfe
+    let wide = kind_u(d, 0, 4, big) == 0xfeedfacf
+    let t = std.bytes.Bytes.new()
+    kind_say(mut t, if wide { "Mach-O 64-bit " } else { "Mach-O " })
+    kind_say(mut t, kind_apple(kind_u(d, 4, 4, big)))
+    kind_say(mut t, match kind_u(d, 12, 4, big) { 1 => " object", 2 => " executable", 4 => " core", 5 => " preload executable", 6 => " dynamically linked shared library", 7 => " dynamic linker", 8 => " bundle", 9 => " dynamically linked shared library stub", 10 => " dSYM companion file", 11 => " kext bundle", _ => "" })
+    let flags = kind_u(d, 24, 4, big)
+    if flags != 0 {
+        kind_say(mut t, ", flags:<")
+        let words = [
+            "NOUNDEFS", "INCRLINK", "DYLDLINK", "BINDATLOAD", "PREBOUND", "SPLIT_SEGS", "LAZY_INIT", "TWOLEVEL", "FORCE_FLAT", "NOMULTIDEFS", "NOFIXPREBINDING", "PREBINDABLE", "ALLMODSBOUND", "SUBSECTIONS_VIA_SYMBOLS"
+            "CANONICAL", "WEAK_DEFINES", "BINDS_TO_WEAK", "ALLOW_STACK_EXECUTION", "ROOT_SAFE", "SETUID_SAFE", "NO_REEXPORTED_DYLIBS", "PIE", "DEAD_STRIPPABLE_DYLIB", "HAS_TLV_DESCRIPTORS", "NO_HEAP_EXECUTION", "APP_EXTENSION_SAFE",
+        ]
+        for k in 0..words.len() { if flags >> k & 1 == 1 { if t.byte(t.len() - 1) != '<' || k > 0 && flags & ((1 << k) - 1) == 0 { t.push_byte('|') }; kind_say(mut t, words[k]) } }
+        t.push_byte('>')
+    }
+    kind_of(t, "application/x-mach-binary")
+}
+
+priv fn kind_ogg(d: [u8]) -> Kind {
+    let at = 27 + kind_u(d, 26, 1, false)
+    let t = own(b"Ogg data")
+    if kind_has(d, at, b"\x01vorbis") {
+        let n = kind_u(d, at + 11, 1, false)
+        kind_say(mut t, ", Vorbis audio, ")
+        if n == 1 { kind_say(mut t, "mono") } else if n == 2 { kind_say(mut t, "stereo") } else { t.push_u64(n); kind_say(mut t, " channels") }
+        kind_num(mut t, ", ", kind_u(d, at + 12, 4, false), " Hz")
+        let rate = kind_u(d, at + 20, 4, false)
+        if rate > 0 && rate < 1 << 31 { kind_num(mut t, ", ~", rate, " bps") }
+        return kind_of(t, "audio/ogg")
+    }
+    if kind_has(d, at, b"OpusHead") {
+        kind_num(mut t, ", Opus audio, version 0.", kind_u(d, at + 8, 1, false), ", ")
+        let n = kind_u(d, at + 9, 1, false)
+        if n == 1 { kind_say(mut t, "mono") } else if n == 2 { kind_say(mut t, "stereo") } else { t.push_u64(n); kind_say(mut t, " channels") }
+        kind_num(mut t, ", ", kind_u(d, at + 12, 4, false), " Hz (Input Sample Rate)")
+        return kind_of(t, "audio/ogg")
+    }
+    if kind_has(d, at, b"\x7fFLAC") { kind_say(mut t, ", FLAC audio"); return kind_of(t, "audio/ogg") }
+    if kind_has(d, at, b"\x80theora") { kind_say(mut t, ", Theora video"); return kind_of(t, "video/ogg") }
+    kind_of(t, "application/ogg")
+}
+
+priv fn kind_iso(d: [u8]) -> Kind {
+    let t = own(b"ISO Media")
+    if !kind_has(d, 4, b"ftyp") { kind_say(mut t, ", Apple QuickTime movie"); return kind_of(t, "video/quicktime") }
+    let brand = kind_word(d, 8, 4)
+    let (word, mime): (str, str) = match brand.to_str() ?? "" {
+        "isom" => (", MP4 Base Media v1 [ISO 14496-12:2003]", "video/mp4"), "iso2" => (", MP4 Base Media v2 [ISO 14496-12:2005]", "video/mp4"), "iso4" => (", MP4 Base Media v4", "video/mp4")
+        "iso5" => (", MP4 Base Media v5", "video/mp4"), "iso6" => (", MP4 Base Media v6", "video/mp4"), "mp41" => (", MP4 v1 [ISO 14496-1:ch13]", "video/mp4"), "mp42" => (", MP4 v2 [ISO 14496-14]", "video/mp4")
+        "avc1" => (", MPEG v4 system, 3GPP JVT AVC [ISO 14496-12:2005]", "video/mp4"), "M4A " => (", Apple iTunes ALAC/AAC-LC (.M4A) Audio", "audio/x-m4a"), "M4V " => (", Apple iTunes Video (.M4V) Video", "video/x-m4v")
+        "M4B " => (", Apple iTunes ALAC/AAC-LC (.M4B) Audio Book", "audio/mp4"), "qt  " => (", Apple QuickTime movie, Apple QuickTime (.MOV/QT)", "video/quicktime"), "dash" => (", MPEG v4 system, Dynamic Adaptive Streaming over HTTP", "video/mp4")
+        "avif" => (", AVIF Image", "image/avif"), "avis" => (", AVIF Image Sequence", "image/avif"), "heic" => (", HEIF Image HEVC Main or Main Still Picture Profile", "image/heic"), "heix" => (", HEIF Image HEVC Main 10 Profile", "image/heic")
+        "mif1" => (", HEIF Image", "image/heif"), "3gp4" => (", MPEG v4 system, 3GPP", "video/3gpp"), "3gp5" => (", MPEG v4 system, 3GPP", "video/3gpp"), "3gp6" | "3gp7" | "3gs7" => (", MPEG v4 system, 3GPP", "video/3gpp")
+        "iso3" | "iso7" | "iso8" | "iso9" => (", MP4 Base Media", "video/mp4"), "M4VP" => (", Apple iTunes Video (.M4V) Video, Apple iPhone (.M4V)", "video/x-m4v"), "M4P " => (", Apple iTunes ALAC/AAC-LC (.M4P) AES Protected Audio", "video/mp4")
+        "hevc" => (", HEIF Image Sequence HEVC Main or Main Still Picture Profile", "image/heic-sequence"), "hevx" => (", HEIF Image Sequence HEVC Main 10 Profile", "image/heic-sequence"), "msf1" => (", HEIF Image Sequence", "image/heif-sequence")
+        "3g2a" => (", MPEG v4 system, 3GPP2 C.S0050-0 V1.0", "video/3gpp2"), "3g2b" => (", MPEG v4 system, 3GPP2 C.S0050-0-A V1.0.0", "video/3gpp2"), "jp2 " => (", JPEG 2000", "image/jp2"), "F4V " => (", Video for Adobe Flash Player 9+ (.F4V)", "video/mp4")
+        "MSNV" => (", MPEG-4 (.MP4) for SonyPSP", "audio/mp4"), "cmfc" => (", CMAF Track Format", "application/octet-stream"), "msdh" => (", Media Segment conforming to ISO base media file format.", "application/octet-stream")
+        _ => ("", "application/octet-stream")
+    }
+    kind_say(mut t, word)
+    kind_of(t, mime)
+}
+
+/// One frame of MPEG sound, or nothing if it can't be one.
+priv fn kind_sound(d: [u8], at: u64) -> std.bytes.Bytes {
+    let w = kind_u(d, at, 4, true)
+    let t = std.bytes.Bytes.new()
+    if w >> 21 != 0x7ff { return t }
+    let version = w >> 19 & 3
+    let layer = w >> 17 & 3
+    if version == 1 { return t }
+    if layer == 0 {
+        // Without a layer it is AAC.
+        if w >> 20 != 0xfff { return t }
+        let rates = [(96u64, 0u64), (88, 2), (64, 0), (48, 0), (44, 1), (32, 0), (24, 0), (22, 5), (16, 0), (12, 0), (11, 2), (8, 0)]
+        let k = w >> 10 & 15
+        if k >= 12 { return t }
+        kind_say(mut t, if version == 2 { "MPEG ADTS, AAC, v4 " } else { "MPEG ADTS, AAC, v2 " })
+        kind_say(mut t, match w >> 14 & 3 { 0 => "Main", 1 => "LC", 2 => "SSR", _ => "LTP" })
+        kind_num(mut t, ", ", rates[k].0, "")
+        if rates[k].1 > 0 { kind_num(mut t, ".", rates[k].1, "") }
+        kind_say(mut t, " kHz")
+        let n = w >> 6 & 7
+        kind_say(mut t, match n { 1 => ", monaural", 2 => ", stereo", _ => ", surround" })
+        return t
+    }
+    let rate = w >> 12 & 15
+    let pace = w >> 10 & 3
+    if rate == 15 || rate == 0 || pace == 3 { return t }
+    let table: [u64; 15] = if version == 3 {
+        if layer == 3 { [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448] } else if layer == 2 { [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384] } else { [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320] }
+    } else if layer == 3 { [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256] } else { [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160] }
+    kind_say(mut t, match layer { 3 => "MPEG ADTS, layer I, ", 2 => "MPEG ADTS, layer II, ", _ => "MPEG ADTS, layer III, " })
+    kind_say(mut t, match version { 3 => "v1, ", 2 => "v2, ", _ => "v2.5, " })
+    kind_num(mut t, "", table[rate], " kbps, ")
+    kind_say(mut t, match version { 3 => ["44.1", "48", "32"][pace], 2 => ["22.05", "24", "16"][pace], _ => ["11.025", "12", "8"][pace] })
+    kind_say(mut t, match w >> 6 & 3 { 0 => " kHz, Stereo", 1 => " kHz, JntStereo", 2 => " kHz, 2x Monaural", _ => " kHz, Monaural" })
+    t
+}
+
+priv fn kind_mpeg(d: [u8]) -> Kind {
+    let t = std.bytes.Bytes.new()
+    let at: u64 = 0
+    if kind_has(d, 0, b"ID3") {
+        kind_num(mut t, "Audio file with ID3 version 2.", kind_u(d, 3, 1, true), ".")
+        t.push_u64(kind_u(d, 4, 1, true))
+        for k in 6..10 { at = at << 7 | kind_u(d, k, 1, true) & 127 }
+        at += 10
+        let s = kind_sound(d, at)
+        if s.len() > 0 { kind_say(mut t, ", contains: "); t.push_bytes(s) }
+        return kind_of(t, "audio/mpeg")
+    }
+    t = kind_sound(d, 0)
+    let aac = std.bytes.starts_with(t, b"MPEG ADTS, AAC")
+    kind_of(t, if aac { "audio/x-hx-aac-adts" } else { "audio/mpeg" })
+}
+
+priv fn kind_sqlite(d: [u8]) -> Kind {
+    let t = own(b"SQLite 3.x database")
+    let id = kind_u(d, 68, 4, true)
+    if id != 0 { kind_num(mut t, ", application id ", id, "") }
+    let user = kind_u(d, 60, 4, true)
+    if user != 0 { kind_num(mut t, ", user version ", user, " (0x"); t.push_hex(user, 1, .Lower); t.push_byte(')') }
+    kind_num(mut t, ", last written using SQLite version ", kind_u(d, 96, 4, true), "")
+    if kind_u(d, 16, 2, true) != 4096 { let p = kind_u(d, 16, 2, true); kind_num(mut t, ", page size ", if p == 1 { 65536 } else { p }, "") }
+    if kind_u(d, 18, 1, true) != 1 { kind_num(mut t, ", writer version ", kind_u(d, 18, 1, true), "") }
+    if kind_u(d, 19, 1, true) != 1 { kind_num(mut t, ", read version ", kind_u(d, 19, 1, true), "") }
+    if kind_u(d, 20, 1, true) != 0 { kind_num(mut t, ", unused bytes ", kind_u(d, 20, 1, true), "") }
+    kind_num(mut t, ", file counter ", kind_u(d, 24, 4, true), "")
+    kind_num(mut t, ", database pages ", kind_u(d, 28, 4, true), "")
+    if kind_u(d, 32, 4, true) != 0 { kind_num(mut t, ", 1st free page ", kind_u(d, 32, 4, true), ""); kind_num(mut t, ", free pages ", kind_u(d, 36, 4, true), "") }
+    kind_say(mut t, ", cookie 0x")
+    t.push_hex(kind_u(d, 40, 4, true), 1, .Lower)
+    kind_num(mut t, ", schema ", kind_u(d, 44, 4, true), "")
+    if kind_u(d, 48, 4, true) != 0 { kind_num(mut t, ", cache page size ", kind_u(d, 48, 4, true), "") }
+    if kind_u(d, 52, 4, true) != 0 { kind_num(mut t, ", largest root page ", kind_u(d, 52, 4, true), "") }
+    kind_say(mut t, match kind_u(d, 56, 4, true) { 1 => ", UTF-8", 2 => ", UTF-16 little endian", 3 => ", UTF-16 big endian", _ => "" })
+    if kind_u(d, 64, 4, true) != 0 { kind_num(mut t, ", vacuum mode ", kind_u(d, 64, 4, true), "") }
+    kind_num(mut t, ", version-valid-for ", kind_u(d, 92, 4, true), "")
+    kind_of(t, "application/vnd.sqlite3")
+}
+
+priv fn kind_python(d: [u8]) -> Kind needs { Sys, std.os.Libc } {
+    let n = kind_u(d, 0, 2, false)
+    let t = own(b"Byte-compiled Python module for CPython 3.")
+    let v: u64 = if n >= 3600 { 14 } else if n >= 3550 { 13 } else if n >= 3500 { 12 } else if n >= 3450 { 11 } else if n >= 3430 { 10 } else if n >= 3420 { 9 } else if n >= 3400 { 8 } else if n >= 3390 { 7 } else { 0 }
+    if v == 0 { return kind_of(b"data", "application/octet-stream") }
+    t.push_u64(v)
+    kind_say(mut t, if v < 10 { " or newer (magic: " } else { " (magic: " })
+    t.push_u64(n)
+    let flags = kind_u(d, 4, 4, false)
+    if flags & 1 == 0 {
+        kind_say(mut t, "), timestamp-based, .py timestamp: ")
+        kind_when(mut t, kind_u(d, 8, 4, false), b"%a %b %e %H:%M:%S %Y")
+        kind_num(mut t, " UTC, .py size: ", kind_u(d, 12, 4, false), " bytes")
+    } else { kind_say(mut t, if flags & 2 != 0 { "), hash-based, check-source flag set" } else { "), hash-based, check-source flag unset" }) }
+    kind_of(t, "application/x-bytecode.python")
+}
+
+priv fn kind_ext(d: [u8]) -> Kind {
+    let t = own(b"Linux rev ")
+    t.push_u64(kind_u(d, 1100, 4, false))
+    kind_num(mut t, ".", kind_u(d, 1086, 2, false), "")
+    let (fit, must) = (kind_u(d, 1116, 4, false), kind_u(d, 1120, 4, false))
+    kind_say(mut t, if must & 0x2c0 != 0 { " ext4" } else if fit & 4 != 0 { " ext3" } else { " ext2" })
+    kind_say(mut t, " filesystem data")
+    if kind_u(d, 1082, 2, false) & 1 == 0 { kind_say(mut t, " (mounted or unclean)") }
+    kind_say(mut t, ", UUID=")
+    for k in 0..16 { if k == 4 || k == 6 || k == 8 || k == 10 { t.push_byte('-') }; t.push_hex(kind_u(d, 1128 + k, 1, true), 2, .Lower) }
+    let name = kind_word(d, 1144, 16)
+    if name.len() > 0 { kind_say(mut t, ", volume name \""); t.push_bytes(name); t.push_byte('"') }
+    if must & 4 != 0 { kind_say(mut t, " (needs journal recovery)") }
+    if must & 0x40 != 0 { kind_say(mut t, " (extents)") }
+    if must & 0x80 != 0 { kind_say(mut t, " (64bit)") }
+    if kind_u(d, 1124, 4, false) & 2 != 0 { kind_say(mut t, " (large files)") }
+    if kind_u(d, 1124, 4, false) & 8 != 0 { kind_say(mut t, " (huge files)") }
+    kind_of(t, "application/octet-stream")
+}
+
+priv fn kind_gzip(f: KindFile) -> Kind needs { Sys, std.os.Libc } {
+    let d: [u8] = f.head
+    let t = own(b"gzip compressed data")
+    let flags = kind_u(d, 3, 1, true)
+    let at: u64 = 10
+    if flags & 1 != 0 { kind_say(mut t, ", ASCII") }
+    if flags & 2 != 0 { kind_say(mut t, ", has CRC") }
+    if flags & 4 != 0 { kind_say(mut t, ", extra field"); at += 2 + kind_u(d, 10, 2, false) }
+    if flags & 8 != 0 { kind_say(mut t, ", was \""); t.push_bytes(kind_word(d, at, 256)); t.push_byte('"') }
+    if flags & 16 != 0 { kind_say(mut t, ", has comment") }
+    if flags & 32 != 0 { kind_say(mut t, ", encrypted") }
+    let when = kind_u(d, 4, 4, false)
+    if when != 0 { kind_say(mut t, ", last modified: "); kind_when(mut t, when, b"%a %b %e %H:%M:%S %Y") }
+    kind_say(mut t, match kind_u(d, 8, 1, true) { 2 => ", max compression", 4 => ", max speed", _ => "" })
+    kind_say(mut t, match kind_u(d, 9, 1, true) { 0 => ", from FAT filesystem (MS-DOS, OS/2, NT)", 3 => ", from Unix", 7 => ", from MacOS", 10 => ", from NTFS filesystem (NT)", 11 => ", from NTFS filesystem (NT)", 19 => ", from MacOS X", _ => "" })
+    let end = f.piece(if f.size > 4 { f.size - 4 } else { 0 }, 4)
+    kind_num(mut t, ", original size modulo 2^32 ", kind_u(end, 0, 4, false), "")
+    kind_of(t, "application/gzip")
+}
+
+@inline(never)
+priv fn kind_two(mut t: std.bytes.Bytes, before: str, n: u64) { kind_say(mut t, before); t.push_byte('0' + (n / 10 % 10).to_u8()); t.push_byte('0' + (n % 10).to_u8()) }
+
+priv fn kind_zip(f: KindFile) -> Kind needs { Sys, std.os.Libc } {
+    let d: [u8] = f.head
+    if kind_has(d, 0, b"PK\x05\x06") { return kind_of(b"Zip archive data (empty)", "application/zip") }
+    let size = kind_u(d, 26, 2, false)
+    let name = own(kind_cut(d, 30, 30 + size))
+    if std.bytes.eq(name, b"mimetype") && kind_u(d, 28, 2, false) == 0 {
+        let m = kind_cut(d, 38, 138)
+        if std.bytes.starts_with(m, b"application/epub+zip") { return kind_of(b"EPUB document", "application/epub+zip") }
+        for (word, text, mime) in [
+            ("text", "OpenDocument Text", "application/vnd.oasis.opendocument.text"), ("spreadsheet", "OpenDocument Spreadsheet", "application/vnd.oasis.opendocument.spreadsheet")
+            ("presentation", "OpenDocument Presentation", "application/vnd.oasis.opendocument.presentation"), ("graphics", "OpenDocument Drawing", "application/vnd.oasis.opendocument.graphics")
+        ] {
+            let whole = own(b"application/vnd.oasis.opendocument.")
+            whole.push_str(word)
+            if std.bytes.starts_with(m, whole) { return kind_of(text, mime) }
+        }
+    }
+    if std.bytes.eq(name, b"AndroidManifest.xml") { return kind_of(b"Android package (APK), with AndroidManifest.xml", "application/vnd.android.package-archive") }
+    if std.bytes.eq(name, b"classes.dex") { return kind_of(b"Android package (APK), with classes.dex", "application/vnd.android.package-archive") }
+    if std.bytes.starts_with(name, b"META-INF/com/android/build/gradle/") { return kind_of(b"Android package (APK), with gradle app-metadata.properties", "application/vnd.android.package-archive") }
+    if std.bytes.starts_with(name, b"META-INF/") && kind_u(d, 30 + size, 2, false) == 0xcafe { return kind_of(b"Java archive data (JAR)", "application/java-archive") }
+    if std.bytes.eq(name, b"[Content_Types].xml") || std.bytes.eq(name, b"_rels/.rels") || std.bytes.starts_with(name, b"docProps") {
+        // Which of the three it is shows in the names of what follows.
+        for (word, text, mime) in [
+            ("word/", "Microsoft Word 2007+", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"), ("ppt/", "Microsoft PowerPoint 2007+", "application/vnd.openxmlformats-officedocument.presentationml.presentation")
+            ("xl/", "Microsoft Excel 2007+", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        ] { if kind_member(d, word) { return kind_of(text, mime) } }
+        return kind_of(b"Microsoft OOXML", "application/vnd.openxmlformats-officedocument")
+    }
+    let t = own(b"Zip archive data")
+    // What made it is only told at the end, in the list of contents.
+    let tail = f.piece(if f.size > 66000 { f.size - 66000 } else { 0 }, 66000)
+    let k = tail.len()
+    let list: Option<u64> = .None
+    while k >= 22 { k -= 1; if kind_has(tail, k, b"PK\x05\x06") { list = .Some(kind_u(tail, k + 16, 4, false)); break } }
+    let version = kind_u(d, 4, 2, false)
+    if list is .Some(at) {
+        let e = f.piece(at, 46)
+        if kind_has(e, 0, b"PK\x01\x02") {
+            kind_num(mut t, ", made by v", kind_u(e, 4, 1, false) / 10, ".")
+            t.push_u64(kind_u(e, 4, 1, false) % 10)
+            kind_say(mut t, match kind_u(e, 5, 1, false) { 0 => "", 3 => " UNIX", 10 => " Windows NTFS", 19 => " OS X", _ => "" })
+            version = kind_u(e, 6, 2, false)
+        }
+    }
+    kind_num(mut t, ", extract using at least v", version / 10, ".")
+    t.push_u64(version % 10)
+    let (clock, day) = (kind_u(d, 10, 2, false), kind_u(d, 12, 2, false))
+    kind_say(mut t, ", last modified ")
+    let month = day >> 5 & 15
+    kind_say(mut t, if month >= 1 && month <= 12 { ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][month - 1] } else { "???" })
+    kind_two(mut t, " ", day & 31)
+    kind_num(mut t, " ", 1980 + (day >> 9), "")
+    kind_two(mut t, " ", clock >> 11)
+    kind_two(mut t, ":", clock >> 5 & 63)
+    kind_two(mut t, ":", (clock & 31) * 2)
+    kind_num(mut t, ", uncompressed size ", kind_u(d, 22, 4, false), ", method=")
+    kind_say(mut t, match kind_u(d, 8, 2, false) { 0 => "store", 8 => "deflate", 9 => "deflate64", 12 => "bzip2", 14 => "lzma", 93 => "zstd", 95 => "xz", _ => "unknown" })
+    kind_of(t, "application/zip")
+}
+
+/// Whether a part of the archive that is in the first megabyte has a name that begins so.
+priv fn kind_member(d: [u8], word: [u8]) -> bool {
+    let i: u64 = 0
+    for _k in 0..1000 {
+        let rest = kind_cut(d, i, d.len())
+        let .Some(at) = kind_find(rest, b"PK\x03\x04") else { return false }
+        i += at
+        if kind_has(d, i + 30, word) { return true }
+        i += 30
+        if i >= d.len() { return false }
+    }
+    false
+}
+
+priv fn kind_dos(f: KindFile) -> Kind needs { Sys, std.os.Libc } {
+    let d: [u8] = f.head
+    let at = kind_u(d, 60, 4, false)
+    let p = f.piece(at, 1024)
+    if !kind_has(p, 0, b"PE\0\0") { return kind_of(b"MS-DOS executable", "application/x-dosexec") }
+    let wide = kind_u(p, 24, 2, false) == 0x20b
+    let t = std.bytes.Bytes.new()
+    kind_say(mut t, if wide { "PE32+ executable" } else { "PE32 executable" })
+    let flags = kind_u(p, 22, 2, false)
+    let sub = kind_u(p, 92, 2, false)
+    kind_say(mut t, match sub { 1 => " for MS Windows", 2 => " for MS Windows", 3 => " for MS Windows", 10 => " for EFI (application)", 11 => " for EFI (boot service driver)", _ => "" })
+    if sub >= 1 && sub <= 3 { kind_num(mut t, " ", kind_u(p, 72, 2, false), "."); let n = kind_u(p, 74, 2, false); if n < 10 { t.push_byte('0') }; t.push_u64(n) }
+    kind_say(mut t, match (sub, flags & 0x2000 != 0) { (1, _) => " (native)", (2, false) => " (GUI)", (2, true) => " (DLL)", (3, false) => " (console)", (3, true) => " (DLL)", _ => "" })
+    if kind_u(p, 24 + (if wide { 224 } else { 208 }), 4, false) != 0 && kind_u(p, 24 + (if wide { 92 + 16 } else { 92 }), 4, false) > 14 { kind_say(mut t, " Mono/.Net assembly") }
+    kind_say(mut t, match kind_u(p, 4, 2, false) { 0x14c => ", Intel i386", 0x8664 => ", x86-64", 0xaa64 => ", ARM64", 0x1c4 => ", ARMv7 Thumb", _ => "" })
+    kind_num(mut t, ", ", kind_u(p, 6, 2, false), " sections")
+    kind_of(t, "application/vnd.microsoft.portable-executable")
+}
+
+priv fn kind_elf(f: KindFile) -> Kind needs { Sys, std.os.Libc } {
+    let d: [u8] = f.head
+    let wide = kind_u(d, 4, 1, true) == 2
+    let big = kind_u(d, 5, 1, true) == 2
+    let t = own(b"ELF ")
+    kind_say(mut t, match kind_u(d, 4, 1, true) { 1 => "32-bit ", 2 => "64-bit ", _ => "invalid class " })
+    kind_say(mut t, match kind_u(d, 5, 1, true) { 1 => "LSB ", 2 => "MSB ", _ => "invalid byte order " })
+    let a: u64 = if wide { 8 } else { 4 }
+    let kind = kind_u(d, 16, 2, big)
+    let machine = kind_u(d, 18, 2, big)
+    let flags = kind_u(d, if wide { 48 } else { 36 }, 4, big)
+    // The program's own table: what it is loaded with, the interpreter, and notes.
+    let (ph, pn) = (kind_u(d, 24 + a, a, big), kind_u(d, if wide { 56 } else { 44 }, 2, big))
+    let (sh, sn) = (kind_u(d, 24 + 2 * a, a, big), kind_u(d, if wide { 60 } else { 48 }, 2, big))
+    let (pe, se): (u64, u64) = if wide { (56, 64) } else { (32, 40) }
+    let interp = std.bytes.Bytes.new()
+    let notes = std.bytes.Bytes.new()
+    let dynamic = false
+    let pie = false
+    let table = f.piece(ph, (if pn < 2048 { pn } else { 2048 }) * pe)
+    for k in 0..table.len() / pe {
+        let e = k * pe
+        let (from, size) = if wide { (kind_u(table, e + 8, 8, big), kind_u(table, e + 32, 8, big)) } else { (kind_u(table, e + 4, 4, big), kind_u(table, e + 16, 4, big)) }
+        match kind_u(table, e, 4, big) {
+            2 => {
+                dynamic = true
+                let y = f.piece(from, if size < 65536 { size } else { 65536 })
+                let i: u64 = 0
+                while i + 2 * a <= y.len() {
+                    if kind_u(y, i, a, big) == 0x6ffffffb && kind_u(y, i + a, a, big) & 0x8000000 != 0 { pie = true }
+                    i += 2 * a
+                }
+            }
+            3 => { interp = kind_word(f.piece(from, if size < 1024 { size } else { 1024 }), 0, 1024) }
+            4 => { if kind != 4 { kind_notes(mut notes, f.piece(from, if size < 65536 { size } else { 65536 }), big) } }
+            _ => {}
+        }
+    }
+    let debug = false
+    let symbols = false
+    let sections = f.piece(sh, sn * se)
+    for k in 0..sections.len() / se {
+        let e = k * se
+        let what = kind_u(sections, e + 4, 4, big)
+        let (from, size) = if wide { (kind_u(sections, e + 24, 8, big), kind_u(sections, e + 32, 8, big)) } else { (kind_u(sections, e + 16, 4, big), kind_u(sections, e + 20, 4, big)) }
+        if what == 2 { symbols = true }
+        if what == 7 && pn == 0 { kind_notes(mut notes, f.piece(from, if size < 65536 { size } else { 65536 }), big) }
+    }
+    if sn > 0 {
+        let e = kind_u(d, if wide { 62 } else { 50 }, 2, big) * se
+        let from = if wide { kind_u(sections, e + 24, 8, big) } else { kind_u(sections, e + 16, 4, big) }
+        let size = if wide { kind_u(sections, e + 32, 8, big) } else { kind_u(sections, e + 20, 4, big) }
+        let names = f.piece(from, if size < 65536 { size } else { 65536 })
+        debug = kind_find(names, b".debug_info\0").is_some()
+    }
+    let (word, mime): (str, str) = match kind {
+        1 => ("relocatable", "application/x-object"), 2 => ("executable", "application/x-executable")
+        3 => if pie { ("pie executable", "application/x-pie-executable") } else { ("shared object", "application/x-sharedlib") }
+        4 => ("core file", "application/x-coredump"), _ => ("no file type", "application/octet-stream")
+    }
+    kind_say(mut t, word)
+    kind_say(mut t, ", ")
+    kind_say(mut t, match machine {
+        3 => "Intel i386", 8 => "MIPS", 20 => "PowerPC or cisco 4500", 21 => "64-bit PowerPC or cisco 7500", 22 => "IBM S/390", 40 => "ARM", 42 => "Renesas SH", 43 => "SPARC V9", 62 => "x86-64", 183 => "ARM aarch64"
+        243 => "UCB RISC-V", 247 => "eBPF", 258 => "LoongArch", _ => "unknown arch"
+    })
+    if machine == 40 && flags >> 24 > 0 { kind_num(mut t, ", EABI", flags >> 24, "") }
+    if machine == 8 { kind_say(mut t, match flags >> 28 { 0 => ", MIPS-I", 1 => ", MIPS-II", 2 => ", MIPS-III", 5 => ", MIPS32", 6 => ", MIPS64", 7 => ", MIPS32 rel2", 8 => ", MIPS64 rel2", 9 => ", MIPS32 rel6", 10 => ", MIPS64 rel6", _ => "" }) }
+    if machine == 21 { kind_say(mut t, match flags & 3 { 1 => ", Power ELF V1 ABI", 2 => ", OpenPOWER ELF V2 ABI", _ => ", Unspecified or Power ELF V1 ABI" }) }
+    if machine == 243 { if flags & 1 != 0 { kind_say(mut t, ", RVC") }; kind_say(mut t, match flags >> 1 & 3 { 0 => ", soft-float ABI", 1 => ", single-float ABI", 2 => ", double-float ABI", _ => ", quad-float ABI" }) }
+    kind_num(mut t, if machine == 40 && flags >> 24 > 0 || machine == 8 { " version " } else { ", version " }, kind_u(d, 20, 4, big), "")
+    kind_say(mut t, match kind_u(d, 7, 1, true) { 0 => " (SYSV)", 2 => " (NetBSD)", 3 => " (GNU/Linux)", 6 => " (Solaris)", 9 => " (FreeBSD)", 12 => " (OpenBSD)", 97 => " (ARM)", _ => "" })
+    if kind != 1 && kind != 4 { kind_say(mut t, if !dynamic { ", statically linked" } else if interp.len() == 0 && pie { ", static-pie linked" } else { ", dynamically linked" }) }
+    if interp.len() > 0 { kind_say(mut t, ", interpreter "); t.push_bytes(interp) }
+    t.push_bytes(notes)
+    if debug { kind_say(mut t, ", with debug_info") }
+    let last = sh.wrapping_add(sn * se)
+    if sh > 0 && (sh > f.size || last > f.size) { kind_num(mut t, ", missing section headers at ", last, "") } else if kind != 4 { kind_say(mut t, if symbols { ", not stripped" } else { ", stripped" }) }
+    kind_of(t, mime)
+}
+
+priv fn kind_notes(mut t: std.bytes.Bytes, d: [u8], big: bool) {
+    let i: u64 = 0
+    while i + 12 <= d.len() {
+        let (n, size, what) = (kind_u(d, i, 4, big), kind_u(d, i + 4, 4, big), kind_u(d, i + 8, 4, big))
+        let at = i + 12 + (n + 3) / 4 * 4
+        if n > d.len() || size > d.len() || at + size > d.len() { return }
+        if n == 4 && kind_has(d, i + 12, b"GNU\0") {
+            if what == 3 && kind_find(t, b"BuildID").is_none() {
+                kind_say(mut t, match size { 20 => ", BuildID[sha1]=", 16 => ", BuildID[md5/uuid]=", 8 => ", BuildID[xxHash]=", _ => ", BuildID=" })
+                for k in 0..size { t.push_hex(d[at + k].to_u64(), 2, .Lower) }
+            } else if what == 1 && size >= 16 && kind_find(t, b", for ").is_none() {
+                kind_say(mut t, match kind_u(d, at, 4, big) { 0 => ", for GNU/Linux ", 1 => ", for GNU/Hurd ", 2 => ", for GNU/Solaris ", 3 => ", for GNU/kFreeBSD ", _ => ", for GNU/unknown " })
+                kind_num(mut t, "", kind_u(d, at + 4, 4, big), ".")
+                kind_num(mut t, "", kind_u(d, at + 8, 4, big), ".")
+                t.push_u64(kind_u(d, at + 12, 4, big))
+            }
+        } else if n == 4 && kind_has(d, i + 12, b"Go\0\0") && what == 4 { kind_say(mut t, ", Go BuildID="); t.push_bytes(kind_word(d, at, size)) }
+        i = at + (size + 3) / 4 * 4
+    }
+}
+
+// Text.
+
+priv fn kind_plain(b: u8) -> bool { b >= 32 && b < 127 || b >= 7 && b <= 13 || b == 27 }
+
+/// The encoding of a text: how it is called and the name for `-i`, `binary` if it is none. `wide` is how many bytes a letter has.
+priv struct KindCoding { text: str, charset: str, wide: u64 = 1, big: bool = false }
+
+priv fn kind_coding(d: [u8]) -> KindCoding {
+    if kind_has(d, 0, b"\xff\xfe\0\0") { return KindCoding { text: "Unicode text, UTF-32, little-endian", charset: "utf-32le", wide: 4 } }
+    if kind_has(d, 0, b"\0\0\xfe\xff") { return KindCoding { text: "Unicode text, UTF-32, big-endian", charset: "utf-32be", wide: 4, big: true } }
+    if kind_has(d, 0, b"\xff\xfe") { return KindCoding { text: "Unicode text, UTF-16, little-endian text", charset: "utf-16le", wide: 2 } }
+    if kind_has(d, 0, b"\xfe\xff") { return KindCoding { text: "Unicode text, UTF-16, big-endian text", charset: "utf-16be", wide: 2, big: true } }
+    let none = KindCoding { text: "data", charset: "binary" }
+    let high = false
+    let odd = false
+    let foreign = false
+    for b in d { if b < 128 { if !kind_plain(b) { return none } } else { high = true; if b != 0x85 { foreign = true; if b < 160 { odd = true } } } }
+    if !high || !foreign { return KindCoding { text: "ASCII text", charset: "us-ascii" } }
+    // The last letter can be cut off where the looking ends.
+    let end = d.len()
+    if end == 65536 { while end > 65532 && d[end - 1] >= 128 { end -= 1 } }
+    if std.bytes.is_valid_utf8(d[..end]) {
+        return if kind_has(d, 0, b"\xef\xbb\xbf") { KindCoding { text: "Unicode text, UTF-8 (with BOM) text", charset: "utf-8" } } else { KindCoding { text: "Unicode text, UTF-8 text", charset: "utf-8" } }
+    }
+    if odd { KindCoding { text: "Non-ISO extended-ASCII text", charset: "unknown-8bit" } } else { KindCoding { text: "ISO-8859 text", charset: "iso-8859-1" } }
+}
+
+priv fn kind_text(all: [u8]) -> Kind {
+    let d = kind_cut(all, 0, 65536)
+    let e = kind_coding(d)
+    if e.charset == "binary" { return kind_of(b"data", "application/octet-stream") }
+    let plain = std.bytes.Bytes.new()
+    if e.wide > 1 {
+        // Two or four bytes a letter; for the words only those of ASCII count.
+        let i = e.wide
+        while i + e.wide <= d.len() { let v = kind_u(d, i, e.wide, e.big); plain.push_byte(if v < 128 { v.to_u8() } else { '?' }); i += e.wide }
+    } else { plain = own(if kind_has(d, 0, b"\xef\xbb\xbf") { d[3..] } else { d }) }
+    let k = Kind { text: std.bytes.Bytes.new(), mime: "text/plain", charset: e.charset.clone() }
+    let (said, mime, whole, runs) = kind_words(plain, all)
+    kind_say(mut k.text, said)
+    if mime.len() > 0 { k.mime = mime }
+    if plain.len() > 2 && plain.byte(0) == '#' && plain.byte(1) == '!' && said.len() == 0 {
+        // Another program than the known ones is told as it is written.
+        let from: u64 = 2
+        while from < plain.len() && (plain.byte(from) == ' ' || plain.byte(from) == '\t') { from += 1 }
+        if std.bytes.starts_with(plain.view_range(from, plain.len()), b"/usr/bin/env ") { from += 13 }
+        let to = std.bytes.find_byte(plain, from, plain.len(), '\n')
+        if to > from && plain.byte(to - 1) == '\r' { to -= 1 }
+        kind_say(mut k.text, "a ")
+        k.text.push_bytes(plain.view_range(from, if to < from + 80 { to } else { from + 80 }))
+        kind_say(mut k.text, " script")
+        runs = true
+    }
+    if whole { return k }
+    if k.text.len() > 0 { kind_say(mut k.text, if std.bytes.ends_with(k.text, b"CSV") || std.bytes.ends_with(k.text, b"JSON") { " " } else { ", " }) }
+    kind_say(mut k.text, e.text)
+    if runs { kind_say(mut k.text, " executable") }
+    if e.wide == 4 { return k }
+    // How the lines are.
+    let (lf, cr, crlf, nel, longest, from) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let (escapes, struck) = (false, false)
+    for i in 0..plain.len() {
+        let b = plain.byte(i)
+        if b == 27 { escapes = true }
+        if b == 8 { struck = true }
+        if b != '\n' && b != '\r' && !(b == 0x85 && e.charset != "utf-8") { continue }
+        if b == 0x85 { nel += 1 } else if b == '\r' { if i + 1 < plain.len() && plain.byte(i + 1) == '\n' { continue }; cr += 1 } else if i > 0 && plain.byte(i - 1) == '\r' { crlf += 1 } else { lf += 1 }
+        let n = kind_letters(plain.view_range(from, i), e)
+        if n > longest { longest = n }
+        from = i + 1
+    }
+    let n = kind_letters(plain.view_range(from, plain.len()), e)
+    if n > longest { longest = n }
+    if longest >= 300 { kind_num(mut k.text, ", with very long lines (", longest, ")") }
+    if lf + cr + crlf + nel == 0 { kind_say(mut k.text, ", with no line terminators") } else if cr + crlf + nel > 0 {
+        kind_say(mut k.text, ", with")
+        let some = false
+        for (word, n) in [(" CRLF", crlf), (" CR", cr), (" LF", lf), (" NEL", nel)] { if n > 0 { if some { k.text.push_byte(',') }; kind_say(mut k.text, word); some = true } }
+        kind_say(mut k.text, " line terminators")
+    }
+    if escapes { kind_say(mut k.text, ", with escape sequences") }
+    if struck { kind_say(mut k.text, ", with overstriking") }
+    k
+}
+
+priv fn kind_letters(d: [u8], e: KindCoding) -> u64 {
+    if e.charset != "utf-8" { return d.len() }
+    let n: u64 = 0
+    for b in d { if b & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// What the words say: the text, the type, whether that is all there is to say, and whether it can be run.
+priv fn kind_words(d: [u8], all: [u8]) -> (str, str, bool, bool) {
+    if kind_has(d, 0, b"#!") {
+        let end = std.bytes.find_byte(d, 0, d.len(), '\n')
+        if end == d.len() { return ("", "text/plain", false, false) }
+        let line = kind_cut(d, 2, if end < 200 { end } else { 200 })
+        let i: u64 = 0
+        while i < line.len() && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+        let to = i
+        while to < line.len() && line[to] != ' ' && line[to] != '\r' { to += 1 }
+        let name = files_base(line[i..to])
+        if std.bytes.eq(name, b"env") {
+            i = to
+            while i < line.len() && line[i] == ' ' { i += 1 }
+            to = i
+            while to < line.len() && line[to] != ' ' && line[to] != '\r' { to += 1 }
+            name = own(line[i..to])
+        }
+        while name.len() > 1 && (name.byte(name.len() - 1) >= '0' && name.byte(name.len() - 1) <= '9' || name.byte(name.len() - 1) == '.') { name.truncate(name.len() - 1) }
+        if std.bytes.starts_with(name, b"perl5") { name = own(b"perl") }
+        return match name.to_str() ?? "" {
+            "sh" => ("POSIX shell script", "text/x-shellscript", false, true), "bash" => ("Bourne-Again shell script", "text/x-shellscript", false, true), "dash" => ("Dash shell script", "text/x-shellscript", false, true)
+            "zsh" => ("Paul Falstad's zsh script", "text/x-shellscript", false, true), "ksh" => ("Korn shell script", "text/x-shellscript", false, true), "fish" => ("fish shell script", "text/x-shellscript", false, true)
+            "python" => ("Python script", "text/x-script.python", false, true), "perl" => ("Perl script text executable", "text/x-perl", true, true), "ruby" => ("Ruby script", "text/x-ruby", false, true)
+            "node" => ("Node.js script executable", "application/javascript", false, false), "lua" => ("Lua script", "text/x-lua", false, true), "tclsh" => ("Tcl/Tk script", "text/x-tcl", false, true)
+            "awk" | "gawk" | "mawk" => ("awk script", "text/x-awk", false, true), _ => ("", "text/plain", false, false)
+        }
+    }
+    let i: u64 = 0
+    while i < d.len() && std.bytes.is_space(d[i]) { i += 1 }
+    if i < d.len() && (d[i] == '{' || d[i] == '[') {
+        let at = i
+        if kind_json(all, mut at, 0) {
+            while at < all.len() && std.bytes.is_space(all[at]) { at += 1 }
+            if at >= all.len() { return ("JSON text data", "application/json", true, false) }
+            let many = false
+            while at < all.len() && kind_json(all, mut at, 0) { many = true; while at < all.len() && std.bytes.is_space(all[at]) { at += 1 } }
+            if many && at >= all.len() { return ("New Line Delimited JSON text data", "application/x-ndjson", true, false) }
+        } else if all.len() >= KIND_HEAD && at + 8 >= all.len() { return ("JSON text data", "application/json", true, false) }
+    }
+    let low = std.bytes.Bytes.new()
+    for b in kind_cut(d, 0, 4096) { low.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    if kind_has(d, 0, b"<?xml") {
+        if kind_find(low, b"<svg").is_some() { return ("SVG Scalable Vector Graphics image", "image/svg+xml", false, false) }
+        if kind_find(low, b"dtd xhtml").is_some() { return ("XHTML document text (version 1.0)", "application/xhtml+xml", false, false) }
+        return ("XML 1.0 document", "text/xml", false, false)
+    }
+    if kind_has(low, i, b"<svg") { return ("SVG Scalable Vector Graphics image", "image/svg+xml", false, false) }
+    if kind_has(low, i, b"<!doctype html") || kind_has(low, i, b"<html") || kind_has(low, i, b"<head") || kind_has(low, i, b"<title") || kind_has(low, i, b"<body") { return ("HTML document", "text/html", false, false) }
+    if kind_has(low, i, b"<?php") { return ("PHP script", "text/x-php", false, false) }
+    if kind_has(d, 0, b"diff --git ") || kind_has(d, 0, b"--- ") && kind_find(kind_cut(d, 0, 4096), b"\n+++ ").is_some() { return ("unified diff output", "text/x-diff", false, false) }
+    if kind_has(d, 0, b"*** ") && kind_find(kind_cut(d, 0, 4096), b"\n--- ").is_some() { return ("context diff output", "text/x-diff", false, false) }
+    if kind_has(d, 0, b"#EXTM3U") { return ("M3U playlist", "audio/x-mpegurl", false, false) }
+    if kind_has(d, 0, b"WEBVTT") { return ("WebVTT subtitles", "text/vtt", false, false) }
+    if kind_has(low, 0, b"@echo off") { return ("DOS batch file", "text/x-msdos-batch", false, false) }
+    if kind_has(d, 0, b"BEGIN:VCALENDAR") { return ("vCalendar calendar file", "text/x-vcalendar", true, false) }
+    if kind_has(d, 0, b"BEGIN:VCARD") { return ("vCard visiting card", "text/vcard", true, false) }
+    if kind_has(d, 0, b"From ") && kind_find(kind_cut(d, 0, 4096), b"\nFrom: ").is_some() { return ("Mailbox text", "application/mbox", false, false) }
+    if kind_has(d, 0, b"1\n00:") || kind_has(d, 0, b"1\r\n00:") { return ("SubRip", "application/x-subrip", false, false) }
+    if kind_has(d, 0, b"dnl ") { return ("M4 macro processor script", "text/x-m4", false, false) }
+    if kind_has(d, 0, b"Received:") || kind_has(d, 0, b"Return-Path:") { return ("SMTP mail", "message/rfc822", false, false) }
+    if kind_has(d, i, b"\\documentclass") || kind_has(d, i, b"\\documentstyle") { return ("LaTeX 2e document", "text/x-tex", false, false) }
+    if kind_has(d, 0, b".\\\"") || kind_has(d, 0, b"'\\\"") || kind_has(d, 0, b".TH ") { return ("troff or preprocessor input", "text/troff", false, false) }
+    if kind_has(d, 0, b"/* XPM */") { return ("X pixmap image text", "image/x-xpixmap", false, false) }
+    kind_source(d)
+}
+
+/// Program text, told by how its lines begin.
+priv fn kind_source(d: [u8]) -> (str, str, bool, bool) {
+    if kind_has(d, 0, b"\"\"\"") { return ("Python script", "text/x-script.python", false, true) }
+    let (c, cpp, java, js, python, make) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let i: u64 = 0
+    let lines: u64 = 0
+    while i < d.len() && lines < 400 {
+        let end = std.bytes.find_byte(d, i, d.len(), '\n')
+        let l = d[i..end]
+        i = end + 1
+        lines += 1
+        if l.len() < 3 { continue }
+        if std.bytes.starts_with(l, "#include ") || std.bytes.starts_with(l, "#include<") || std.bytes.starts_with(l, "#define ") || std.bytes.starts_with(l, "#ifndef ") || std.bytes.starts_with(l, "#ifdef ") || std.bytes.starts_with(l, "#pragma ") || std.bytes.starts_with(l, "int main(") { c += 2 }
+        if std.bytes.starts_with(l, "using namespace ") || std.bytes.starts_with(l, "template <") || std.bytes.starts_with(l, "template<") || std.bytes.starts_with(l, "namespace ") && l[l.len() - 1] == '{' || std.bytes.starts_with(l, "#include <iostream>") || std.bytes.starts_with(l, "#include <string>") || std.bytes.starts_with(l, "#include <vector>") { cpp += 1 }
+        if std.bytes.starts_with(l, "import java") || std.bytes.starts_with(l, "package ") && l[l.len() - 1] == ';' { java += 2 }
+        if std.bytes.starts_with(l, "module.exports") || std.bytes.starts_with(l, "export default ") || std.bytes.starts_with(l, "export const ") || std.bytes.starts_with(l, "export function ") || std.bytes.starts_with(l, "export interface ") || std.bytes.starts_with(l, "import type ") || std.bytes.starts_with(l, "import {") || (std.bytes.starts_with(l, "const ") || std.bytes.starts_with(l, "var ") || std.bytes.starts_with(l, "let ")) && kind_find(l, b"require(").is_some() || std.bytes.starts_with(l, "import ") && kind_find(l, b" from '").is_some() { js += 1 }
+        if (std.bytes.starts_with(l, "def ") || std.bytes.starts_with(l, "class ")) && l[l.len() - 1] == ':' || std.bytes.starts_with(l, "from ") && kind_find(l, b" import ").is_some() || std.bytes.starts_with(l, "if __name__ ==") { python += 1 }
+        if std.bytes.starts_with(l, "import ") && std.bytes.find_byte(l, 7, l.len(), ' ') == l.len() && l[l.len() - 1] != ';' && std.bytes.find_byte(l, 0, l.len(), '"') == l.len() { python += 1 }
+        if std.bytes.starts_with(l, ".PHONY") || l[l.len() - 1] == ':' && i < d.len() && d[i] == '\t' { make += 1 }
+    }
+    if java >= 2 { return ("Java source", "text/x-java", false, false) }
+    if cpp > 0 && c > 0 { return ("C++ source", "text/x-c++", false, false) }
+    if c > 0 { return ("C source", "text/x-c", false, false) }
+    if js > 0 && python == 0 { return ("JavaScript source", "application/javascript", false, false) }
+    if python > 0 { return ("Python script", "text/x-script.python", false, true) }
+    if make > 0 { return ("makefile script", "text/x-makefile", false, false) }
+    if kind_table(d) { return ("CSV", "text/csv", false, false) }
+    ("", "", false, false)
+}
+
+/// Whether the first ten lines all have as many commas, and more than one.
+priv fn kind_table(d: [u8]) -> bool {
+    let want: u64 = 0
+    let lines: u64 = 0
+    let i: u64 = 0
+    while i < d.len() && lines < 10 {
+        let end = std.bytes.find_byte(d, i, d.len(), '\n')
+        if end == d.len() { break }
+        let n: u64 = 0
+        let inside = false
+        for b in d[i..end] { if b == '"' { inside = !inside } else if b == ',' && !inside { n += 1 } }
+        if lines == 0 { want = n } else if n != want { return false }
+        lines += 1
+        i = end + 1
+    }
+    want > 1 && lines > 1
+}
+
+/// Reads one value of JSON and moves `at` behind it. Depth is limited, as a file can have any.
+@inline(never)
+priv fn kind_json(d: [u8], mut at: u64, depth: u64) -> bool {
+    while at < d.len() && std.bytes.is_space(d[at]) { at += 1 }
+    if at >= d.len() || depth > 100 { return false }
+    let b = d[at]
+    if b == '{' || b == '[' {
+        let close: u8 = if b == '{' { '}' } else { ']' }
+        at += 1
+        loop {
+            while at < d.len() && std.bytes.is_space(d[at]) { at += 1 }
+            if at >= d.len() { return false }
+            if d[at] == close { at += 1; return true }
+            if b == '{' {
+                if d[at] != '"' || !kind_json(d, mut at, depth + 1) { return false }
+                while at < d.len() && std.bytes.is_space(d[at]) { at += 1 }
+                if at >= d.len() || d[at] != ':' { return false }
+                at += 1
+            }
+            if !kind_json(d, mut at, depth + 1) { return false }
+            while at < d.len() && std.bytes.is_space(d[at]) { at += 1 }
+            if at >= d.len() { return false }
+            if d[at] == ',' { at += 1; continue }
+            if d[at] != close { return false }
+            continue()
+        }
+    }
+    if b == '"' {
+        at += 1
+        while at < d.len() && d[at] != '"' { at += if d[at] == '\\' { 2 } else { 1 } }
+        if at >= d.len() { at = d.len(); return false }
+        at += 1
+        return true
+    }
+    for w in ["true", "false", "null"] { if kind_has(d, at, w) { at += w.len(); return true } }
+    let from = at
+    while at < d.len() && (d[at] >= '0' && d[at] <= '9' || d[at] == '-' || d[at] == '+' || d[at] == '.' || d[at] | 32 == 'e') { at += 1 }
+    at > from
+}
