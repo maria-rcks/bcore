@@ -220,7 +220,9 @@ def g_stty(r):
     if r.random() < .3: return r.choice([["-a"], [], ["-g"], ["size"], ["speed"], ["--all"], ["--save"], ["-a", "-g"], ["-a", "echo"], ["-F", "missing"], ["-F", "f1"], ["--file=/dev/null"], ["-F/dev/null", "-a"], ["-g", "-a"], ["rows"], ["erase"]])
     # Together with a speed the original finds fault with what it saved itself.
     if r.random() < .03: return ["500:5:bf:8a3b:3:1c:7f:15:4:0:1:0:11:13:1a:0:12:f:17:16" + ":0" * 16]
-    return flat([r.choice([flag, flag, flag, flag, many, many, key, key, size, lambda: r.choice(["size", "speed", "9600", "0", "38400", "bogus", "-bogus", "1:2:3"])])() for _ in range(r.choice([1, 1, 2, 3, 5]))])
+    all = flat([r.choice([flag, flag, flag, flag, many, many, key, key, size, lambda: r.choice(["size", "speed", "9600", "0", "38400", "bogus", "-bogus", "1:2:3"])])() for _ in range(r.choice([1, 1, 2, 3, 5]))])
+    if r.random() < .1: all.insert(r.randrange(len(all) + 1), "--"); all += r.choice([[], ["-a"], ["-g"], ["sane"], ["--"]])
+    return all
 # Users for id and groups: with and without a name, and what only looks like one.
 WHO = ["root", "0", "+0", "daemon", "bin", "1", "nobody", "65534", "12345", "+12345", "nosuch", "", "00", " 0", "0 ", "-1", "4294967295", "4294967296", "9" * 21, "root:root", "odd1", "odd2", "77", "1e3"]
 globals()["g_["] = lambda r: g_test(r) + (["]"] if r.random() < .95 else [])

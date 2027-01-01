@@ -176,12 +176,19 @@ priv fn hundreds_fill(mut out: [u8], steps: [u8], from: u64, count: u64, sep: u8
         let at = h * size
         let x = from + h * 100
         if h == 0 || x % 1000 == 0 { hundreds_spell(mut out, at, size / 100, x, sep); continue }
-        let k: u64 = 0
-        while k < size {
-            let v = std.simd.u8x32.load_slice(out, at - size + k) + std.simd.u8x32.load_slice(steps, k)
-            std.simd.u8x32.store_slice(v, mut out, at + k)
-            k += 32
-        }
+        hundreds_step(mut out, steps, at, size)
+    }
+}
+
+/// One hundred from the one before it. Inside a larger function this loop runs out of registers.
+@inline(never)
+@overflow(wrap)
+priv fn hundreds_step(mut out: [u8], steps: [u8], at: u64, size: u64) {
+    let k: u64 = 0
+    while k < size {
+        let v = std.simd.u8x32.load_slice(out, at - size + k) + std.simd.u8x32.load_slice(steps, k)
+        std.simd.u8x32.store_slice(v, mut out, at + k)
+        k += 32
     }
 }
 

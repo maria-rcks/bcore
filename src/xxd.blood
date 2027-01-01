@@ -15,6 +15,8 @@ priv struct Xxd {
     skips: bool = false, decimal: bool = false, large: bool = false, ebcdic: bool = false, big_names: bool = false, name: Option<std.bytes.Bytes> = .None, color: bool = false
     /// For `skips`: how many lines of zeros there were in a row, and the second of them.
     zeros: i64 = 0, second: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Room for one line, the same for all.
+    line: std.bytes.Bytes = std.bytes.Bytes.new(), cells: Vec<u8> = [], paint: Vec<u8> = []
 }
 
 /// Ends with a message, and the status that says what went wrong.
@@ -57,6 +59,32 @@ priv fn xxd_number(d: [u8]) -> i64 {
     if minus { 0 - v.to_i64() } else { v.to_i64() }
 }
 
+/// A place as 64 bits, so that one from the upper half counts from below 0. Too large ones are the last of all, whatever their sign.
+@overflow(wrap)
+priv fn xxd_offset(d: [u8]) -> i64 {
+    let at: u64 = 0
+    while at < d.len() && std.bytes.is_space(d[at]) { at += 1 }
+    let minus = at < d.len() && d[at] == '-'
+    if at < d.len() && (d[at] == '-' || d[at] == '+') { at += 1 }
+    let base: u64 = 10
+    if at < d.len() && d[at] == '0' {
+        base = 8
+        if at + 2 < d.len() && d[at + 1] | 32 == 'x' && say_hex(d[at + 2]) < 16 { base = 16; at += 2 }
+    }
+    let v: u64 = 0
+    let far = false
+    while at < d.len() {
+        let x = say_hex(d[at]).to_u64()
+        if x >= base { break }
+        if v > (std.u64.MAX - x) / base { far = true }
+        v = v * base + x
+        at += 1
+    }
+    if far { return -1 }
+    if minus { v = 0 - v }
+    if v > std.i64.MAX.to_u64() { -((std.u64.MAX - v).to_i64()) - 1 } else { v.to_i64() }
+}
+
 /// Writes a line, or only a star for several of zeros. `how` is 1 for one with other bytes, 0 for one of zeros and -1 at the end.
 priv fn xxd_line(mut c: Ctx, mut x: Xxd, line: [u8], how: i64) needs { Sys, std.os.Libc } {
     if how == 0 && x.zeros == 1 { x.second = own(line) }
@@ -87,14 +115,15 @@ priv fn xxd_color(x: Xxd, b: u8) -> u8 {
 
 /// Prints the bytes of one line.
 priv fn xxd_show(mut c: Ctx, mut x: Xxd, d: [u8], place: i64, last: bool) needs { Sys, std.os.Libc } {
-    let line = std.bytes.Bytes.new()
+    let line = std.mem.take(mut x.line)
+    line.clear()
     if x.decimal {
         let n = std.bytes.Bytes.new()
-        n.push_u64((if place < 0 { 0 - place } else { place }).to_u64())
+        n.push_u64(if place < 0 { (-(place + 1)).to_u64() + 1 } else { place.to_u64() })
         if place < 0 { line.push_byte('-') }
         for _k in line.len() + n.len()..8 { line.push_byte('0') }
         line.push_bytes(n)
-    } else { line.push_hex((if place < 0 { std.u64.MAX - (0 - place - 1).to_u64() } else { place.to_u64() }), 8, .Lower) }
+    } else { line.push_hex((if place < 0 { std.u64.MAX - (-(place + 1)).to_u64() } else { place.to_u64() }), 8, .Lower) }
     line.push_byte(':')
     let base = line.len() + 1
     let cols = x.cols.to_u64()
@@ -104,8 +133,10 @@ priv fn xxd_show(mut c: Ctx, mut x: Xxd, d: [u8], place: i64, last: bool) needs 
     let words = base + (unit * all - 1) / group + 2
     let zero = true
     // One cell for each letter on the screen, and its color.
-    let cells: Vec<u8> = Vec.filled(words + d.len() + 16 * group + 8, ' ')
-    let paint: Vec<u8> = Vec.filled(cells.len(), 0)
+    let need = words + d.len() + 16 * group + 8
+    let cells = std.mem.take(mut x.cells)
+    let paint = std.mem.take(mut x.paint)
+    if cells.len() < need { cells = Vec.filled(need, ' '); paint = Vec.filled(need, 0) } else { for i in 0..need { cells[i] = ' ' }; if x.color { for i in 0..need { paint[i] = 0 } } }
     for k in 0..d.len() {
         let b = d[k]
         if b != 0 { zero = false }
@@ -142,6 +173,7 @@ priv fn xxd_show(mut c: Ctx, mut x: Xxd, d: [u8], place: i64, last: bool) needs 
     }
     line.push_byte(' ')
     let k = base
+    if !x.color { line.push_bytes(cells[base..words + d.len()]); k = words + d.len() }
     while k < words + d.len() {
         if paint[k] == 0 { line.push_byte(cells[k]); k += 1; continue }
         line.push_str("\x1b[1;3")
@@ -154,6 +186,9 @@ priv fn xxd_show(mut c: Ctx, mut x: Xxd, d: [u8], place: i64, last: bool) needs 
     }
     line.push_byte('\n')
     xxd_line(mut c, mut x, line, if !x.skips || last || !zero { 1 } else { 0 })
+    x.line = move line
+    x.cells = move cells
+    x.paint = move paint
 }
 
 priv fn xxd_dump(mut c: Ctx, mut x: Xxd, title: Option<std.bytes.Bytes>) needs { Sys, std.os.Libc } {
@@ -368,7 +403,7 @@ pub fn xxd(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             'v' => { let _ = try write_all(2, "xxd 2024-12-07 (bcore)\n"); return true }
             'c' => { x.cols = xxd_number(v); if x.cols < 0 { x.cols = -2 } }
             'g' => { x.group = xxd_number(v) }
-            'o' => { x.offset = xxd_number(v) }
+            'o' => { x.offset = xxd_offset(v) }
             'l' => { x.length = xxd_number(v) }
             'n' => { x.name = .Some(move v) }
             's' => {

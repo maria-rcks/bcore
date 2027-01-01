@@ -38,7 +38,9 @@ A blank behind a number that `numfmt` may not scale makes GNU's read on past the
 
 Where GNU's goes wrong, it isn't copied: after a file that is missing, its `od` can add a row of zeros that is in no file. `b2sum -c` takes a line with two hexadecimal digits and a NUL for a checksum of a file without a name. `column` lets bytes through that only look like UTF-8, beyond U+10FFFF, and here they are shown as `\xf7`.
 
-In UTF-8 `numfmt` ends a field only at ASCII blanks. GNU's also takes wide ones such as U+3000 for an end, and then prints them without their first byte. `stty` takes a speed together with what `stty -g` printed, where GNU's finds fault with the speeds. `mktemp` and `mktemp -d` make files with mode 0600 and folders with 0700 as GNU's do, and like there a umask can take away more of that, never less.
+`seq` counts past 64 bits exactly, where GNU's rounds: from 99999999999999999999 on its numbers repeat or skip.
+
+In UTF-8 `numfmt` ends a field only at ASCII blanks. GNU's also takes wide ones such as U+3000 for an end, and then prints them without their first byte. `stty` takes a speed together with what `stty -g` printed, where GNU's finds fault with the speeds. As with GNU's, `--` in front of the settings makes it ignore all of them: `stty -- sane` only prints how the terminal is set. `mktemp` and `mktemp -d` make files with mode 0600 and folders with 0700 as GNU's do, and like there a umask can take away more of that, never less.
 
 `xargs` passes on every argument as it got it, and splits long lists as GNU's does. Where the system refuses a list that `-s` allowed, both try again with fewer, and a batch can then have one argument more or less than with GNU's. Different on purpose: `-t` shows each command as it is run, where GNU's shows the whole list at every try. An item for `-I` that is too long for the system ends it, where GNU's first runs the command without the item. `-I ''` is an error, where GNU's can go on for ever. With `-I` and a tiny `-s`, "argument list too long" can stand for "command too long".
 

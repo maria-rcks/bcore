@@ -203,6 +203,14 @@ pub fn stty(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     while k < c.words.len() {
         let w = c.words[k].clone()
         k += 1
+        if std.bytes.eq(w, b"--") {
+            // In front of all settings it ends the words that count. Behind one it is a setting, and no option follows.
+            if !real { break }
+            real = true
+            rest.push(move w)
+            while k < c.words.len() { rest.push(c.words[k].clone()); k += 1 }
+            break
+        }
         if std.bytes.eq(w, b"--help") { c.put(STTY_HELP); return true }
         if std.bytes.eq(w, b"--version") { c.put(b"stty (bcore)\n"); return true }
         if std.bytes.eq(w, b"-a") || std.bytes.eq(w, b"--all") { all = true; continue }

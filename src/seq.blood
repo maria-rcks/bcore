@@ -143,7 +143,11 @@ priv fn seq_number(w: [u8], endless: bool) -> SeqNumber {
     let t = w[i..]
     let r = SeqNumber { text: own(t), whole: .None, digits: 0, behind: .None }
     let from: u64 = if t[0] == '-' { 1 } else { 0 }
-    if endless || t.len() > from + 1 && t[from] == '0' && t[from + 1] | 32 == 'x' { return r }
+    if endless || t.len() > from + 1 && t[from] == '0' && t[from + 1] | 32 == 'x' {
+        // A whole one has no decimals, and its digits don't count towards the width.
+        if !endless && std.bytes.find_byte(t, 0, t.len(), '.') == t.len() && std.bytes.find_byte(t, 0, t.len(), 'p') == t.len() && std.bytes.find_byte(t, 0, t.len(), 'P') == t.len() { r.behind = .Some(0); r.digits = 1 }
+        return r
+    }
     let e = lines_digits(t, from)
     if e == t.len() && e - from <= 17 && !(from == 1 && std.bytes.count_byte(t, '0') == t.len() - 1) {
         let v: i64 = 0
