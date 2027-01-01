@@ -253,6 +253,7 @@ priv fn od_run(mut c: Ctx, mut o: Od, names: Vec<std.bytes.Bytes>, skip: u64, li
             }
         }
         while !over && (skip_left > 0 || left > 0) {
+            if skip_left == 0 && o.odd is .Some(m) { c.warn(m); o.odd = .None }
             buf.clear()
             let most = if skip_left > 0 { skip_left } else { left }
             let failed: i32 = 0
@@ -261,7 +262,6 @@ priv fn od_run(mut c: Ctx, mut o: Od, names: Vec<std.bytes.Bytes>, skip: u64, li
             if n == 0 { break }
             if skip_left > 0 { o.offset += n; skip_left -= n; continue }
             left -= n
-            if o.odd is .Some(m) { c.warn(m); o.odd = .None }
             if texts is .Some(least) { od_texts(mut c, mut o, buf, mut held, least) } else { od_block(mut c, mut o, buf, mut held) }
             c.tick(fd)
         }

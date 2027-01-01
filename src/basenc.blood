@@ -53,7 +53,7 @@ priv fn basenc_run(mut c: Ctx, only: u8, help: str) -> bool needs { Sys, std.os.
     if kind == 0 { return usage(mut c, "missing encoding type", 1) }
     if p.rest.len() > 1 { return extra(mut c, p.rest[1], 1) }
     let .Open(fd) = c.open(if p.rest.len() == 1 { p.rest[0].clone() } else { own(b"-") }, .Bare) else { return true }
-    let code: i32 = try { if back { basenc_back(mut c, fd, basenc_code(kind), lax)? } else { basenc_there(mut c, fd, basenc_code(kind), wrap)? }; 0 } catch { std.os.Errno { code } => code }
+    let code: i32 = try { if back { basenc_back(mut c, fd, basenc_code(kind), lax, only == '3')? } else { basenc_there(mut c, fd, basenc_code(kind), wrap)? }; 0 } catch { std.os.Errno { code } => code }
     if code != 0 { c.complain("read error", code) }
     true
 }
@@ -109,7 +109,7 @@ priv fn basenc_groups(d: [u8], k: Code, mut out: std.bytes.Bytes) {
     }
 }
 
-priv fn basenc_back(mut c: Ctx, fd: i32, k: Code, lax: bool) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+priv fn basenc_back(mut c: Ctx, fd: i32, k: Code, lax: bool, alone: bool) needs { Sys, std.os.Libc } fails { std.os.Errno } {
     let table: Vec<u8> = Vec.filled(256, 255)
     let letters: [u8] = k.letters
     for i in 0..letters.len() { table[letters[i].to_u64()] = i.to_u8() }
@@ -119,12 +119,16 @@ priv fn basenc_back(mut c: Ctx, fd: i32, k: Code, lax: bool) needs { Sys, std.os
     let out = std.bytes.Bytes.new()
     let total: u64 = 0
     let line_end = false
+    // The original reads so much at a time, and behind a wrong letter the rest is left from there on.
+    let block: u64 = match k.kind { '3' | 'h' => if alone { 8192 } else { 6720 }, '6' => 8400, 'm' | 'l' => 33600, 'z' => 5250, _ => 5600 }
     loop {
-        let got = fill(mut raw, fd, 65536)?
+        let held = text.len()
+        let got = fill(mut raw, fd, 65536 / block * block)?
         total += got
         if got > 0 { line_end = raw.byte(got - 1) == '\n' }
         for b in raw.view_of() {
-            if b == '\n' || lax && table[b.to_u64()] == 255 && b != '=' { continue }
+            // In Z85 a NUL doesn't pass for garbage.
+            if b == '\n' || lax && table[b.to_u64()] == 255 && b != '=' && !(b == 0 && k.kind == 'z') { continue }
             text.push_byte(b)
         }
         let whole = if got == 0 { text.len() } else { text.len() / k.size * k.size }
@@ -139,7 +143,16 @@ priv fn basenc_back(mut c: Ctx, fd: i32, k: Code, lax: bool) needs { Sys, std.os
             at = end
         }
         c.put(out)
-        if !good { c.complain("invalid input", 0); return }
+        if !good {
+            // Which byte of the input the wrong group begins with.
+            let left = if at > k.size + held { at - k.size - held } else { 0 }
+            let i: u64 = 0
+            while i < got && (left > 0 || raw.byte(i) == '\n') { if !(raw.byte(i) == '\n' || lax && table[raw.byte(i).to_u64()] == 255 && raw.byte(i) != '=') { left -= 1 }; i += 1 }
+            let stop = ((total - got + i) / block + 1) * block
+            if stop < total { let _ = seek(fd, stop.to_i64() - total.to_i64(), std.os.SEEK_CUR) }
+            c.complain("invalid input", 0)
+            return
+        }
         text.consume(whole)
         if got == 0 { return }
         c.tick(fd)
@@ -148,7 +161,7 @@ priv fn basenc_back(mut c: Ctx, fd: i32, k: Code, lax: bool) needs { Sys, std.os
 }
 
 /// One group of letters, or what the end left of one, for which the `=` may be missing altogether. Of a wrong one what it can give is
-/// still printed. A line end at the end of the input makes up for the last `=`.
+/// still printed. A line end at the end of the input makes up for those that are missing behind the first `=`.
 priv fn basenc_group(g: [u8], k: Code, table: Vec<u8>, line_end: bool, mut out: std.bytes.Bytes) -> bool {
     let n: u64 = 0
     while n < g.len() && table[g[n].to_u64()] != 255 { n += 1 }
@@ -173,8 +186,8 @@ priv fn basenc_group(g: [u8], k: Code, table: Vec<u8>, line_end: bool, mut out: 
     // Only some numbers of letters make whole bytes, and the bits left over have to be 0.
     let bytes = n * k.bits / 8
     for i in 0..bytes { out.push_byte((v >> ((k.bytes - 1 - i) * 8) & 255).to_u8()) }
-    if g.len() < k.size && g.len() > n && g[n] == '=' && g[g.len() - 1] == '=' && !(g.len() + 1 == k.size && line_end) && k.size == 8 { out.truncate(out.len() - bytes) }
+    if g.len() < k.size && g.len() > n && g[g.len() - 1] == '=' && !line_end && k.size == 8 { out.truncate(out.len() - bytes) }
     let fits = bytes > 0 && (bytes * 8 + k.bits - 1) / k.bits == n
     for i in n..g.len() { if g[i] != '=' { return false } }
-    fits && (g.len() == k.size || g.len() == n || g.len() + 1 == k.size && line_end) && v & ((1 << ((k.bytes - bytes) * 8)) - 1) == 0
+    fits && (g.len() == k.size || g.len() == n || line_end) && v & ((1 << ((k.bytes - bytes) * 8)) - 1) == 0
 }

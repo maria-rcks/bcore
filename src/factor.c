@@ -124,3 +124,141 @@ long factor_parts(word low, word high, word *out) {
     for (int i = 0; i < count; i++) { out[2 * i] = all[i]; out[2 * i + 1] = all[i] >> 64; }
     return count;
 }
+
+/* The same for a number of any length, in `m` words, the lowest first. */
+static int large_order(const word *a, const word *b, long m) { while (m-- > 0) if (a[m] != b[m]) return a[m] < b[m] ? -1 : 1; return 0; }
+static int large_is(const word *a, word v, long m) { for (long i = 1; i < m; i++) if (a[i]) return 0; return a[0] == v; }
+static void large_copy(word *to, const word *a, long m) { for (long i = 0; i < m; i++) to[i] = a[i]; }
+static word large_less(word *r, const word *a, const word *b, long m) {
+    word owed = 0;
+    for (long i = 0; i < m; i++) { const wide v = (wide)a[i] - b[i] - owed; r[i] = v; owed = (v >> 64) & 1; }
+    return owed;
+}
+/* r = a + b modulo n */
+static void large_plus(word *r, const word *a, const word *b, const word *n, long m) {
+    word over = 0;
+    for (long i = 0; i < m; i++) { const wide v = (wide)a[i] + b[i] + over; r[i] = v; over = v >> 64; }
+    if (over || large_order(r, n, m) >= 0) large_less(r, r, n, m);
+}
+/* r = a * b / 2^(64 m) modulo n */
+static void large_times(word *r, const word *a, const word *b, const word *n, word back, long m) {
+    word t[m + 2];
+    for (long i = 0; i < m + 2; i++) t[i] = 0;
+    for (long i = 0; i < m; i++) {
+        wide v = 0;
+        for (long k = 0; k < m; k++) { v = (wide)a[i] * b[k] + t[k] + (word)(v >> 64); t[k] = v; }
+        v = (wide)t[m] + (word)(v >> 64); t[m] = v; t[m + 1] = v >> 64;
+        const word f = t[0] * back;
+        v = (wide)f * n[0] + t[0];
+        for (long k = 1; k < m; k++) { v = (wide)f * n[k] + t[k] + (word)(v >> 64); t[k - 1] = v; }
+        v = (wide)t[m] + (word)(v >> 64); t[m - 1] = v; t[m] = t[m + 1] + (word)(v >> 64);
+    }
+    if (t[m] || large_order(t, n, m) >= 0) large_less(r, t, n, m); else large_copy(r, t, m);
+}
+static word large_over(word *a, word by, long m) { word rest = 0; while (m-- > 0) { const wide v = (wide)rest << 64 | a[m]; a[m] = v / by; rest = v % by; } return rest; }
+static void large_half(word *a, long m) { for (long i = 0; i < m; i++) a[i] = a[i] >> 1 | (i + 1 < m ? a[i + 1] << 63 : 0); }
+/* g = what a and the odd n have in common */
+static void large_common(word *g, const word *from, const word *n, long m) {
+    word a[m];
+    large_copy(a, from, m); large_copy(g, n, m);
+    while (!large_is(a, 0, m)) {
+        while (!(a[0] & 1)) large_half(a, m);
+        if (large_order(a, g, m) < 0) { word t[m]; large_copy(t, a, m); large_copy(a, g, m); large_copy(g, t, m); }
+        large_less(a, a, g, m);
+    }
+}
+/* n / by, which leaves nothing */
+static void large_part(word *q, const word *n, const word *by, long m) {
+    word r[m];
+    for (long i = 0; i < m; i++) r[i] = q[i] = 0;
+    for (long i = m * 64 - 1; i >= 0; i--) {
+        const word over = r[m - 1] >> 63;
+        for (long k = m - 1; k > 0; k--) r[k] = r[k] << 1 | r[k - 1] >> 63;
+        r[0] = r[0] << 1 | (n[i / 64] >> (i % 64) & 1);
+        if (over || large_order(r, by, m) >= 0) { large_less(r, r, by, m); q[i / 64] |= 1UL << (i % 64); }
+    }
+}
+static word large_back(const word *n) { word back = n[0]; for (int k = 0; k < 6; k++) back *= 2 - n[0] * back; return -back; }
+/* 2^(64 m) modulo n */
+static void large_one(word *r, const word *n, long m) { for (long i = 0; i < m; i++) r[i] = 0; r[0] = 1; for (long i = 0; i < m * 64; i++) large_plus(r, r, r, n, m); }
+static int large_prime(const word *n, long m) {
+    static const unsigned char small[] = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97};
+    const word back = large_back(n);
+    word one[m], minus[m], d[m], x[m], base[m], e[m];
+    large_one(one, n, m); large_less(minus, n, one, m); large_copy(d, n, m); d[0]--;
+    long twos = 0;
+    while (!(d[0] & 1)) { large_half(d, m); twos++; }
+    for (word k = 0; k < sizeof small; k++) {
+        for (long i = 0; i < m; i++) base[i] = 0;
+        for (int i = 0; i < small[k]; i++) large_plus(base, base, one, n, m);
+        large_copy(x, one, m);
+        for (large_copy(e, d, m); !large_is(e, 0, m); large_half(e, m)) { if (e[0] & 1) large_times(x, x, base, n, back, m); large_times(base, base, base, n, back, m); }
+        if (!large_order(x, one, m) || !large_order(x, minus, m)) continue;
+        long i = 1;
+        for (; i < twos; i++) { large_times(x, x, x, n, back, m); if (!large_order(x, minus, m)) break; }
+        if (i == twos) return 0;
+    }
+    return 1;
+}
+static void large_apart(word *r, const word *a, const word *b, long m) { if (large_order(a, b, m) >= 0) large_less(r, a, b, m); else large_less(r, b, a, m); }
+static void large_split(word *g, const word *n, long m) {
+    const word back = large_back(n);
+    word one[m], add[m], x[m], y[m], q[m], kept[m], t[m];
+    large_one(one, n, m);
+    for (long i = 0; i < m; i++) add[i] = 0;
+    for (;;) {
+        large_plus(add, add, one, n, m);
+        large_plus(y, one, one, n, m); large_copy(q, one, m);
+        for (long i = 0; i < m; i++) g[i] = !i;
+        for (word r = 1; large_is(g, 1, m); r <<= 1) {
+            large_copy(x, y, m);
+            for (word k = 0; k < r; k++) { large_times(y, y, y, n, back, m); large_plus(y, y, add, n, m); }
+            for (word k = 0; k < r && large_is(g, 1, m); k += 128) {
+                large_copy(kept, y, m);
+                for (word i = 0; i < 128 && i < r - k; i++) { large_times(y, y, y, n, back, m); large_plus(y, y, add, n, m); large_apart(t, x, y, m); large_times(q, q, t, n, back, m); }
+                large_common(g, q, n, m);
+            }
+        }
+        if (!large_order(g, n, m)) do { large_times(kept, kept, kept, n, back, m); large_plus(kept, kept, add, n, m); large_apart(t, x, kept, m); large_common(g, t, n, m); } while (large_is(g, 1, m));
+        if (large_order(g, n, m)) return;
+    }
+}
+static long large_show(char *out, const word *a, long m) {
+    word v[m]; char d[m * 20 + 1]; long n = 0;
+    large_copy(v, a, m);
+    do d[n++] = '0' + large_over(v, 10, m); while (!large_is(v, 0, m));
+    for (long i = 0; i < n; i++) out[i] = d[n - 1 - i];
+    return n;
+}
+/* Takes the number as its digits and writes its primes in order, each behind a blank. `m` words have to hold it, `work` has room for
+ * 4 m + 4 numbers, and `out` for 128 letters a word and 64 more. Answers the length. */
+long factor_large(const char *text, long m, word *work, char *out) {
+    word n[m]; long size = 0, count = 0, open = 0;
+    for (long i = 0; i < m; i++) n[i] = 0;
+    for (; *text; text++) { word over = *text - '0'; for (long i = 0; i < m; i++) { const wide v = (wide)n[i] * 10 + over; n[i] = v; over = v >> 64; } }
+    for (word p = 2; p < 1 << 17; p += p == 2 ? 1 : p % 6 == 1 ? 4 : 2) {
+        for (;;) { word t[m]; large_copy(t, n, m); if (large_over(t, p, m)) break; large_copy(n, t, m); out[size++] = ' '; word one[1] = { p }; size += large_show(out + size, one, 1); }
+    }
+    if (large_is(n, 1, m)) return size;
+    /* Those before `count` are primes, in order, and those behind may be split. */
+    large_copy(work, n, m); open = 1;
+    while (open > count) {
+        word *const a = work + (open - 1) * m;
+        /* A shorter number needs less work. */
+        long s = m; while (s > 1 && !a[s - 1]) s--;
+        if ((s == 1 && a[0] < 1UL << 34) || large_prime(a, s)) {
+            word t[m]; large_copy(t, a, m); open--;
+            for (long k = open; k > count; k--) large_copy(work + k * m, work + (k - 1) * m, m);
+            long at = count++; open++;
+            for (; at > 0 && large_order(work + (at - 1) * m, t, m) > 0; at--) large_copy(work + at * m, work + (at - 1) * m, m);
+            large_copy(work + at * m, t, m);
+            continue;
+        }
+        word g[m], q[m];
+        for (long i = s; i < m; i++) g[i] = q[i] = 0;
+        large_split(g, a, s); large_part(q, a, g, s);
+        large_copy(a, g, m); large_copy(a + m, q, m); open++;
+    }
+    for (long k = 0; k < count; k++) { out[size++] = ' '; size += large_show(out + size, work + k * m, m); }
+    return size;
+}

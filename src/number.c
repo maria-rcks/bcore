@@ -105,6 +105,58 @@ long number_row(char *out, word room, const char *first, const char *step, const
 float strtof(const char *, char **);
 double strtod(const char *, char **);
 
+/* The fewest digits from 18 on that read back as `v`, as `%Lg` writes them. The library gives 36 digits once, and whether fewer do
+ * is told by exact numbers: half the distance to the next one is v / 2m, with m the 64 bits of v. 0 where that leaves a doubt. */
+static long brief(char *out, word room, long double v) {
+    union { long double v; struct { word low; unsigned short high; } bits; } n;
+    n.v = v;
+    const word m = n.bits.low;
+    const int power = n.bits.high & 0x7fff;
+    if (!power || power == 0x7fff || m <= (word)1 << 63) return 0;
+    char t[64];
+    const int minus = n.bits.high >> 15;
+    if (snprintf(t, sizeof t, "%.35Le", minus ? -v : v) > 50) return 0;
+    unsigned __int128 all = t[0] - '0', unit = 1;
+    for (int k = 2; k < 37; k++) all = all * 10 + (t[k] - '0');
+    int ten = 0;
+    for (const char *e = t + 39; *e; e++) ten = ten * 10 + (*e - '0');
+    if (t[38] == '-') ten = -ten;
+    /* What the last of 18 digits counts. */
+    for (int k = 0; k < 18; k++) unit *= 10;
+    for (int p = 18; p <= 21; p++, unit /= 10) {
+        const unsigned __int128 rest = all % unit;
+        /* So near to the middle, the digits that were left out decide. */
+        if (rest + 1 >= unit / 2 && rest <= unit / 2 + 1) return 0;
+        const int up = rest > unit / 2;
+        const unsigned __int128 off = up ? unit - rest : rest;
+        const unsigned __int128 far = off * m * 2, doubt = (unsigned __int128)m * 4;
+        if (p < 21) { if (far > all + doubt) continue; if (far + doubt > all) return 0; }
+        unsigned __int128 d = all / unit + up;
+        char digits[24]; int count = p;
+        for (int k = p - 1; k >= 0; k--) { digits[k] = '0' + (int)(d % 10); d /= 10; }
+        if (d) { for (int k = p - 1; k > 0; k--) digits[k] = digits[k - 1]; digits[0] = '1'; ten++; }
+        while (count > 1 && digits[count - 1] == '0') count--;
+        long at = 0;
+        if (minus) out[at++] = '-';
+        if (ten < -4 || ten >= p) {
+            out[at++] = digits[0];
+            if (count > 1) { out[at++] = '.'; for (int k = 1; k < count; k++) out[at++] = digits[k]; }
+            out[at++] = 'e'; out[at++] = ten < 0 ? '-' : '+';
+            const int e = ten < 0 ? -ten : ten;
+            for (int by = e >= 1000 ? 1000 : e >= 100 ? 100 : 10; by; by /= 10) out[at++] = '0' + e / by % 10;
+        } else if (ten < 0) {
+            out[at++] = '0'; out[at++] = '.';
+            for (int k = -1; k > ten; k--) out[at++] = '0';
+            for (int k = 0; k < count; k++) out[at++] = digits[k];
+        } else {
+            for (int k = 0; k <= ten || k < count; k++) { if (k == ten + 1) out[at++] = '.'; out[at++] = k < count ? digits[k] : '0'; }
+        }
+        out[at] = 0;
+        return at;
+    }
+    return 0;
+}
+
 /* The shortest decimals that are read back as the same number, from the bytes of a `float` (4), a `double` (8), a `long
  * double` (16), or of half a `float` in two ways: as IEEE has it (2) or as its upper half (3). */
 long number_short(char *out, word room, const unsigned char *bytes, long kind) {
@@ -126,7 +178,7 @@ long number_short(char *out, word room, const unsigned char *bytes, long kind) {
         for (int p = a < 0x1p-1022 ? 1 : 15; ; p++) { size = snprintf(out, room, "%.*g", p, v); if (p >= 17 || strtod(out, 0) == v) break; }
     } else {
         const long double v = n.l, a = v < 0 ? -v : v;
-        for (int p = a < 0x1p-16382L ? 1 : 18; ; p++) { size = snprintf(out, room, "%.*Lg", p, v); if (p >= 21 || strtold(out, 0) == v) break; }
+        if (!(size = brief(out, room, v))) for (int p = a < 0x1p-16382L ? 1 : 18; ; p++) { size = snprintf(out, room, "%.*Lg", p, v); if (p >= 21 || strtold(out, 0) == v) break; }
     }
     return size;
 }

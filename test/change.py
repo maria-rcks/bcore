@@ -11,7 +11,7 @@ change.py crash OURS ORIGINALS [DIR]           kills both at every file operatio
 """
 import collections, hashlib, multiprocessing as mp, os, pty, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 STRACE = shutil.which("strace") or "strace"
-TOOLS = ["mkdir", "rmdir", "touch", "tee", "ln", "chmod", "chown", "cp", "mv", "rm", "install", "truncate", "split", "csplit", "shred", "dd", "mktemp", "mkfifo", "mknod"]
+TOOLS = ["mkdir", "rmdir", "touch", "tee", "ln", "chmod", "chown", "cp", "mv", "rm", "install", "truncate", "split", "csplit", "shred", "dd", "mktemp", "mkfifo", "mknod", "chgrp"]
 
 def setup(d, r):
     os.makedirs(d + "/dir/sub/deep"); os.makedirs(d + "/full/x"); os.mkdir(d + "/shut"); os.mkdir(d + "/other")
@@ -90,6 +90,10 @@ def gen(t, r):
         us = r.choice(["", "", ":", ":" + str(os.getgid()), ":27", ":users", ":+27", ":sudo", ":nogroupx", ".27"]) if os.getuid() else r.choice(["", ":", ":0", ":1", ":5", ":root", ":daemon", ":+9", ":x", ".2"])
         o = mix("-R", "-R", "-R", "-v", "-v", "-c", "-f", "-h", "-H", "-L", "-P", "--dereference", "--no-dereference", "--from=" + r.choice(["0", "1", ":27", "1000:100", "maria", ":0", "1:1", "2:3", "x"]), "--preserve-root", "--bogus", "-Rv", "-Rh")
         return o + r.choice([[me + us]] * 6 + [["--reference=" + n()]]) + some()
+    if t == "chgrp":
+        who = lambda: r.choice(["0", "1", "2", "5", "root", "daemon", "bin", "", "+7", "65533", "x", "users", ":1", "1:", "4294967295", "4294967296", "-1", "01", "+daemon", str(os.getgid())])
+        o = mix("-R", "-R", "-R", "-v", "-v", "-c", "-f", "-h", "-H", "-L", "-P", "--dereference", "--no-dereference", "--preserve-root", "--no-preserve-root", "--from=:0", "--from=1", "--bogus", "-Rv", "-Rh", "-RLv", "-RH", "--rec", "--quiet", "--changes")
+        return o + r.choice([[who()]] * 6 + [["--reference=" + n()]]) + some()
     into = lambda: r.choice([[], [], [], ["-t", r.choice(["other", "dir", "full", "dlink", n()] + (["far"] * 3 if FAR else []))]])
     if t == "cp": return mix("-f", "-r", "-r", "-r", "-R", "-p", "-a", "-a", "-n", "-i", "-v", "-v", "-T", "-L", "-P", "-H", "-d", "-u", "-l", "-s", "-b", "-x", "--parents", "--preserve", "--preserve=mode", "--preserve=links", "--preserve=timestamps", "--preserve=all", "--no-preserve=mode", "--no-preserve=all", "--update=none", "--update=none-fail", "--update=older", "--reflink=auto", "--reflink=never", "--reflink", "--sparse=always", "--sparse=never", "--remove-destination", "--attributes-only", "--copy-contents", "--keep-directory-symlink", "--backup=numbered", "--backup=simple", "-S .old", "-rT", "-av", "-rp", "-rL", "-al", "--rec", "--pre", "--bogus", "-q") + into() + two()
     if t == "mv": return mix("-f", "-f", "-n", "-i", "-v", "-v", "-T", "-u", "-b", "--backup=t", "--update=none", "--update=none-fail", "--no-copy", "-S .old", "--exchange", "--bogus") + into() + two()
@@ -152,7 +156,9 @@ def fuzz(a):
             same = lambda x: hide(x) if isinstance(x, str) else hide(x.decode("latin1")).encode("latin1") if isinstance(x, bytes) else [same(y) for y in x] if isinstance(x, (list, tuple)) else x
             res = [(tuple(same(o)), {same(k): same(e) for k, e in left.items()}) for o, left in res]
         # GNU prints an owner here that nobody ever looked up.
-        if t == "chown": res = [(tuple(re.sub(rb"(failed to change ownership of [^\n]*) from [0-9a-z:]+ to ", rb"\1 to ", x) if isinstance(x, bytes) else x for x in o), left) for o, left in res]
+        if t in ("chown", "chgrp"): res = [(tuple(re.sub(rb"(failed to change (?:ownership|group) of [^\n]*) from [0-9a-z:]+ to ", rb"\1 to ", x) if isinstance(x, bytes) else x for x in o), left) for o, left in res]
+        # Through a tree with every link followed, and the links themselves changed, it names the group of what is behind them.
+        if t in ("chown", "chgrp") and any(re.match(r"-[A-Za-z]*L", x) for x in args) and any(x == "--no-dereference" or re.match(r"-[A-Za-z]*h", x) for x in args): res = [((o[0], o[2]) if len(o) > 2 else o, left) for o, left in res]
         # Copying a folder into itself follows the order the disk lists names in, different for every folder.
         # An empty target counts as the folder at hand for some of cp's and mv's options, and here never.
         # And where a backup makes GNU lose sight of its source, or leaves the old file under the backup's name, here nothing changes.

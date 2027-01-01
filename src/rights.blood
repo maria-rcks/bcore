@@ -137,7 +137,7 @@ priv fn rights_line(mut c: Ctx, move line: std.bytes.Bytes) needs { Sys, std.os.
 priv fn rights_missed(mut c: Ctx, j: RightsJob, path: [u8]) needs { Sys, std.os.Libc } {
     if !j.all { return }
     if !j.own { rights_line(mut c, ending(named("", path), " could not be accessed")); return }
-    let m = named(if j.by_group { "failed to change group of " } else { "failed to change ownership of " }, path)
+    let m = named(if j.by_group && j.gid != CHOWN_KEEP { "failed to change group of " } else { "failed to change ownership of " }, path)
     if j.uid != CHOWN_KEEP || j.gid != CHOWN_KEEP {
         m.push_str(" to ")
         m.push_bytes(chown_spec(j))

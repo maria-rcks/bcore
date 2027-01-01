@@ -194,6 +194,7 @@ pub shareable extern service Sys {
     /// Ours, in `scale.c`: a number for `numfmt`.
     @target(os: "linux") fn sys_scale_number(@ptr mut how: [i64], @ptr text: [u8], @ptr mut out: [u8], room: u64) -> i64 = "scale_number";
     /// Ours, in `factor.c`: the primes of a number of 128 bits, in two words each.
+    @target(os: "linux") fn sys_factor_large(@ptr text: [u8], words: i64, @ptr mut work: [u64], @ptr mut out: [u8]) -> i64 = "factor_large";
     @target(os: "linux") fn sys_factor_parts(low: u64, high: u64, @ptr mut out: [u64]) -> i64 = "factor_parts";
     @target(os: "linux") fn sys_chroot(nr: i64, ...@ptr path: [u8]) -> i64 fails { std.os.Errno } = "syscall";
     @target(os: "linux") fn sys_groups_set(nr: i64, ...size: u64, @ptr groups: [u32]) -> i64 fails { std.os.Errno } = "syscall";

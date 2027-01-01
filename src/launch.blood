@@ -361,10 +361,6 @@ pub fn env(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
     let sets = at
     while at < p.rest.len() && std.bytes.find_byte(p.rest[at].view_of(), 0, p.rest[at].len(), '=') < p.rest[at].len() { at += 1 }
     let runs = at < p.rest.len()
-    if runs && end == 0 { return usage(mut c, "cannot specify --null (-0) with command", 125) }
-    if !runs && folder is .Some(_) { return usage(mut c, "must specify command with --chdir (-C)", 125) }
-    if !runs && as_ is .Some(_) { return usage(mut c, "must specify command with --argv0 (-a)", 125) }
-
     let same = !empty && gone.len() == 0 && at == sets
     let vars: Vec<std.bytes.Bytes> = []
     if !empty && !(same && runs) { vars = env_entries() ?? [] }
@@ -384,6 +380,11 @@ pub fn env(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         while k < vars.len() && !env_sets(vars[k], key) { k += 1 }
         if k < vars.len() { vars[k] = own(new) } else { vars.push(own(new)) }
     }
+
+    // Said only after the changes are told, as the original does.
+    if runs && end == 0 { return usage(mut c, "cannot specify --null (-0) with command", 125) }
+    if !runs && folder is .Some(_) { return usage(mut c, "must specify command with --chdir (-C)", 125) }
+    if !runs && as_ is .Some(_) { return usage(mut c, "must specify command with --argv0 (-a)", 125) }
 
     if !runs {
         c.werr_status = 125

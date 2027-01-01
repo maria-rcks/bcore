@@ -36,7 +36,7 @@ A blank behind a number that `numfmt` may not scale makes GNU's read on past the
 
 `column -t` agrees with Debian's on all options, but where several columns have to become narrower to fit into the line, it can share out the room a few letters differently. `xxd -e -R always` keeps its lines whole where `-c` is no multiple of `-g`; the original's run into each other there. `xxd` prints its own words for `-h` and `-v`.
 
-Where GNU's goes wrong, it isn't copied: after a file that is missing, its `od` can add a row of zeros that is in no file. `b2sum -c` takes a line with two hexadecimal digits and a NUL for a checksum of a file without a name. `column` lets bytes through that only look like UTF-8, beyond U+10FFFF, and here they are shown as `\xf7`.
+Where GNU's goes wrong, it isn't copied: after a file that is missing, its `od` can add a row of zeros that is in no file, and with `-S` and `-N` together it tells wrong places, such as 1777777777777777777777, and misses the last text. Its `chgrp -RL -h` names the group of the file behind a link as the one that was changed, not that of the link. Before `basenc -d` says that its input is wrong, it prints what was right in front of the mistake; for base64url and base32hex GNU's prints nothing of that block or something made from the wrong letters. `b2sum -c` takes a line with two hexadecimal digits and a NUL for a checksum of a file without a name. `column` lets bytes through that only look like UTF-8, beyond U+10FFFF, and here they are shown as `\xf7`.
 
 `seq` counts past 64 bits exactly, where GNU's rounds: from 99999999999999999999 on its numbers repeat or skip.
 

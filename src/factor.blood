@@ -25,14 +25,17 @@ pub fn factor(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     true
 }
 
-priv fn factor_word(mut c: Ctx, w: [u8], powers: bool) needs { Sys, std.os.Libc } {
+priv fn factor_word(mut c: Ctx, given: [u8], powers: bool) needs { Sys, std.os.Libc } {
+    // A NUL ends it for the original.
+    let w = given[..std.bytes.find_byte(given, 0, given.len(), 0)]
     let at: u64 = 0
-    while at < w.len() && std.bytes.is_space(w[at]) { at += 1 }
+    while at < w.len() && w[at] == ' ' { at += 1 }
     if at < w.len() && w[at] == '+' { at += 1 }
     if at == w.len() || lines_digits(w, at) != w.len() {
         let m = said(w)
         m.push_str(" is not a valid positive integer")
-        c.complain(m, 0)
+        // What is printed waits, except on a terminal.
+        if Sys.sys_isatty(1) == 1 { c.complain(m, 0) } else { ctx_say(c, m, 0, '\n'); c.status = 1 }
         return
     }
     while at + 1 < w.len() && w[at] == '0' { at += 1 }
@@ -40,16 +43,25 @@ priv fn factor_word(mut c: Ctx, w: [u8], powers: bool) needs { Sys, std.os.Libc 
     c.out.push_byte(':')
     let n = Big.read(w[at..])
     if !n.nothing() {
-        // Whatever has more than 128 bits loses its small primes first.
         let last = std.bytes.Bytes.new()
         let times: u64 = 0
         let two = Big.read(b"340282366920938463463374607431768211456")
-        let d: u64 = 2
-        while big_order(n, two) >= 0 && d < 1 << 40 {
-            let by = Big.of(d.to_i64())
-            let (whole, rest) = big_over(n, by)
-            if rest.nothing() { factor_told(mut c, by.show(), powers, mut last, mut times); n = move whole; continue }
-            d += if d == 2 { 1 } else { 2 }
+        if big_order(n, two) >= 0 {
+            // 64 bits hold a bit more than 19 digits.
+            let size = (w.len() - at) / 19 + 1
+            let work: Vec<u64> = Vec.filled((4 * size + 4) * size, 0)
+            let out = std.bytes.Bytes.zeroed(size * 128 + 64)
+            let told = Sys.sys_factor_large(cpath(w[at..]), size.to_i64(), mut work, mut out.slice_mut(0, size * 128 + 64)).to_u64()
+            let k: u64 = 1
+            while k <= told {
+                let end = std.bytes.find_byte(out, k, told, ' ')
+                factor_told(mut c, out.view_range(k, end), powers, mut last, mut times)
+                k = end + 1
+            }
+            if powers && times > 1 { c.out.push_byte('^'); c.out.push_u64(times) }
+            c.out.push_byte('\n')
+            c.room()
+            return
         }
         let (high, low) = big_over(n, Big.read(b"18446744073709551616"))
         let parts: Vec<u64> = Vec.filled(256, 0)
