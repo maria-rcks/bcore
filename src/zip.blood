@@ -1,0 +1,892 @@
+/// `zip`: packs files into an archive. A new archive is written beside the old one and takes its place only when it is whole.
+namespace bcore
+
+priv const ZIP_HELP: str = "Usage: zip [-OPTIONS] FILE[.zip] [NAME]... [-x PATTERN...] [-i PATTERN...]\nPack the NAMEs, or standard input for -, into an archive, or change what is in it. As FILE, - is standard output.\n\n  -r  folders with all in them; -R  all below here that fits the NAMEs; -j  no folders in names; -D  none of their own\n  -u  only new and newer ones; -f  only newer ones of those that are there; -FS  make the archive like the folder\n  -d  take the NAMEs out of the archive; -m  delete the files afterwards; -O FILE  write another archive\n  -x  leave out; -i  take only; -t DATE  not older; -tt DATE  only older, as 2024-12-31; -@  names from standard input\n  -0 to -9  only store, to smallest; -n .EXT:.EXT  only store these; -Z store|deflate\n  -y  links as links; -X  no owners and exact times; -l, -ll  lines end with CR LF, or without the CR; -o  as old as its newest file\n  -e, -P WORD  a password (weak); -z  a comment from standard input; -T  test it; -sf  only show; -q  quiet; -v  say more\n"
+
+priv struct Zip {
+    act: u8 = 'a', deep: bool = false, below: bool = false, flat: bool = false, bare: bool = false, links: bool = false, plain: bool = false, move_in: bool = false, quiet: bool = false, loud: bool = false, check: bool = false
+    asks: bool = false, latest: bool = false, note: bool = false, show: bool = false, literal: bool = false, tight: bool = false, sync: bool = false, ends: u8 = 0
+    level: i32 = 6, store: bool = false, suffixes: std.bytes.Bytes = std.bytes.Bytes.new(), word: Option<std.bytes.Bytes> = .None
+    from: Option<i64> = .None, until: Option<i64> = .None, only: Vec<std.bytes.Bytes> = [], not: Vec<std.bytes.Bytes> = [], names: Vec<std.bytes.Bytes> = [], file: Option<std.bytes.Bytes> = .None, other: Option<std.bytes.Bytes> = .None
+    found: Vec<ZipFile> = [], zone: Zone, fd: i32 = -1, at: u64 = 0, pipe: bool = false, self_id: Vec<FileId> = [], failed: bool = false, spoken: bool = false, done: Vec<ZipItem> = [], safe: Vec<bool> = []
+}
+
+/// A file to pack: where it is, and its name in the archive.
+priv struct ZipFile { path: std.bytes.Bytes, name: std.bytes.Bytes, look: CpLook }
+
+/// Where the archive goes to standard output, all else goes to the other one.
+priv fn Zip.say(z: Zip, mut c: Ctx, text: [u8]) needs { Sys, std.os.Libc } { if z.pipe { zip_say(mut c, text) } else { c.put(text) } }
+
+priv fn Zip.warn(z: Zip, mut c: Ctx, text: [u8]) needs { Sys, std.os.Libc } {
+    if z.quiet && !z.failed { return }
+    let m = own(b"\tzip warning: ")
+    m.push_bytes(text)
+    m.push_byte('\n')
+    z.say(mut c, m)
+}
+
+priv fn Zip.stop(z: Zip, mut c: Ctx, text: [u8], about: [u8], status: u8) -> bool needs { Sys, std.os.Libc } {
+    let m = own(b"\nzip error: ")
+    m.push_bytes(text)
+    m.push_str(" (")
+    m.push_bytes(about)
+    m.push_str(")\n")
+    z.say(mut c, m)
+    c.status = status
+    false
+}
+
+priv const ZIP_LONG: str = " recurse-paths=r recurse-patterns=R junk-paths=j quiet=q verbose=v update=u freshen=f delete=d filesync=FS move=m exclude=x include=i names-stdin=@ symlinks=y no-extra=X strip-extra=X no-dir-entries=D latest-time=o test=T encrypt=e password=P temp-path=b suffixes=n output-file=O out=O compression-method=Z from-crlf=ll to-crlf=l archive-comment=z from-date=t before-date=tt show-files=sf help=h version=vv grow=g no-wild=nw wild-stop-dirs=ws copy-entries=U "
+/// What counts as one option though it has two letters, and what isn't there.
+priv const ZIP_TWO: str = " FS sf nw ws tt ll vv "
+priv const ZIP_NOT: str = " FF FI TT RE sp sb sv db dc dd dg ds du dv lf la li sc sd so MM ic "
+
+/// Reads the command line, which may have options anywhere. False after a complaint.
+priv fn Zip.read(mut z: Zip, mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let words: Vec<std.bytes.Bytes> = []
+    let set = env_get("ZIPOPT\0") ?? env_get("ZIP\0") ?? std.bytes.Bytes.new()
+    let from: u64 = 0
+    while from < set.len() { let end = std.bytes.find_byte(set, from, set.len(), ' '); if end > from { words.push(own(set.view_range(from, end))) }; from = end + 1 }
+    for k in 1..c.words.len() { words.push(c.words[k].clone()) }
+    let at: u64 = 0
+    let list: u8 = 0
+    let over = false
+    while at < words.len() {
+        let w = words[at].clone()
+        at += 1
+        if over || w.len() < 2 || w.byte(0) != '-' {
+            if list != 0 && std.bytes.eq(w, b"@") { list = 0; continue }
+            if list == 'x' { z.not.push(move w) } else if list == 'i' { z.only.push(move w) } else if z.file is .None { z.file = .Some(move w) } else { z.names.push(move w) }
+            continue
+        }
+        list = 0
+        if std.bytes.eq(w, b"--") { over = true; continue }
+        let i: u64 = 1
+        let long = w.byte(1) == '-'
+        while i < w.len() {
+            let id = std.bytes.Bytes.new()
+            let value: Option<std.bytes.Bytes> = .None
+            if long {
+                let eq = std.bytes.find_byte(w, 2, w.len(), '=')
+                let name = own(b" ")
+                name.push_bytes(w.view_range(2, eq))
+                if eq < w.len() { value = .Some(own(w.view_range(eq + 1, w.len()))) }
+                i = w.len()
+                // The name whole, or as much of it as only one begins with.
+                let hits: u64 = 0
+                let k: u64 = 0
+                while k < ZIP_LONG.len() {
+                    k = std.bytes.find(ZIP_LONG, k, ZIP_LONG.len(), name)
+                    if k >= ZIP_LONG.len() { break }
+                    let stop = std.bytes.find_byte(ZIP_LONG, k + 1, ZIP_LONG.len(), '=')
+                    let end = std.bytes.find_byte(ZIP_LONG, stop, ZIP_LONG.len(), ' ')
+                    let what = own(std.bytes.of_str(ZIP_LONG).view_of()[stop + 1..end])
+                    if stop - k == name.len() { id = move what; hits = 1; break }
+                    if !std.bytes.eq(what, id) { hits += 1 }
+                    id = move what
+                    k = stop
+                }
+                if hits != 1 { let m = own(if hits == 0 { "long option '" } else { "long option '" }); m.push_bytes(name.view_range(1, name.len())); m.push_str(if hits == 0 { "' not supported" } else { "' ambiguous" }); return z.stop(mut c, b"Invalid command arguments", m, 16) }
+            } else {
+                id.push_byte(w.byte(i))
+                i += 1
+                if i < w.len() {
+                    let two = id.clone()
+                    two.push_byte(w.byte(i))
+                    if main_named(ZIP_TWO, two) || main_named(ZIP_NOT, two) { id = move two; i += 1 }
+                }
+                if i < w.len() && w.byte(i) == '-' { i += 1; if std.bytes.eq(id, b"r") { z.deep = false } else if std.bytes.eq(id, b"q") { z.quiet = false }; continue }
+            }
+            let b = id.byte(0)
+            if id.len() == 1 && std.bytes.find_byte("xitnZbPOsR", 0, 10, b) < 10 && b != 'R' || std.bytes.eq(id, b"tt") {
+                if value is .None && !long && i < w.len() { value = .Some(own(w.view_range(if w.byte(i) == '=' { i + 1 } else { i }, w.len()))); i = w.len() }
+                if value is .None {
+                    if at >= words.len() || (b == 'x' || b == 'i') && words[at].len() > 1 && words[at].byte(0) == '-' { let m = own(b"option '"); m.push_bytes(id); m.push_str("' requires a value"); return z.stop(mut c, b"Invalid command arguments", m, 16) }
+                    value = .Some(words[at].clone())
+                    at += 1
+                }
+            }
+            let v = value ?? std.bytes.Bytes.new()
+            if id.len() == 2 {
+                if std.bytes.eq(id, b"FS") { z.sync = true } else if std.bytes.eq(id, b"sf") { z.show = true } else if std.bytes.eq(id, b"nw") { z.literal = true } else if std.bytes.eq(id, b"ws") { z.tight = true } else if std.bytes.eq(id, b"ll") { z.ends = 2 }
+                else if std.bytes.eq(id, b"vv") { c.put(b"zip (bcore)\n"); z.spoken = true; return false }
+                else if std.bytes.eq(id, b"tt") { let .Some(t) = z.date(mut c, v) else { return false }; z.until = .Some(t) }
+                else { let m = own(b"-"); m.push_bytes(id); m.push_str(" isn't there"); return z.stop(mut c, b"Invalid command arguments", m, 16) }
+                continue
+            }
+            match b {
+                'r' => { z.deep = true }
+                'R' => { z.deep = true; z.below = true }
+                'j' => { z.flat = true }
+                'D' => { z.bare = true }
+                'y' => { z.links = true }
+                'X' => { z.plain = true }
+                'm' => { z.move_in = true }
+                'q' => { z.quiet = true }
+                'v' => { if at == words.len() && z.file is .None && words.len() == 1 { c.put(b"zip (bcore)\n"); z.spoken = true; return false }; z.loud = true }
+                'T' => { z.check = true }
+                'u' | 'f' | 'd' => { z.act = b }
+                '@' => { z.asks = true }
+                'o' => { z.latest = true }
+                'z' => { z.note = true }
+                'g' | 'b' | 'S' => {}
+                'l' => { z.ends = 1 }
+                '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => { z.level = (b - '0').to_i32(); z.store = b == '0' }
+                'e' => {
+                    let one = zip_password(mut c, "Enter password: ")
+                    let two: Option<std.bytes.Bytes> = if one.is_some() { zip_password(mut c, "Verify password: ") } else { .None }
+                    let .Some(p) = one else { return z.stop(mut c, b"Invalid command arguments", b"was not able to ask for a password", 16) }
+                    if two is .Some(q) && std.bytes.eq(p, q) && p.len() > 0 { z.word = .Some(p) } else { return z.stop(mut c, b"Invalid command arguments", b"password verification failed", 16) }
+                }
+                'P' => { if v.len() == 0 { return z.stop(mut c, b"Invalid command arguments", b"zero length password not allowed", 16) }; z.word = .Some(move v) }
+                'O' => { z.other = .Some(move v) }
+                'n' => { z.suffixes = move v }
+                'Z' => { if std.bytes.eq(v, b"store") { z.store = true } else if std.bytes.eq(v, b"deflate") { z.store = false } else { return z.stop(mut c, b"Invalid command arguments", b"Option -Z (--compression-method):  unknown method", 16) } }
+                't' => { let .Some(t) = z.date(mut c, v) else { return false }; z.from = .Some(t) }
+                'x' | 'i' => {
+                    if v.len() > 1 && v.byte(0) == '@' {
+                        v.consume(1)
+                        let .Some(d) = step_read(HERE, v) else { return z.stop(mut c, b"Could not open a specified file to read", v, 18) }
+                        let k: u64 = 0
+                        while k < d.len() { let end = std.bytes.find_byte(d, k, d.len(), '\n'); if end > k { let p = own(d.view_range(k, end)); if b == 'x' { z.not.push(move p) } else { z.only.push(move p) } }; k = end + 1 }
+                    } else { if b == 'x' { z.not.push(move v) } else { z.only.push(move v) }; list = b }
+                }
+                'h' => { c.put(ZIP_HELP); z.spoken = true; return false }
+                _ => { let m = own(if std.bytes.find_byte("AFJLUcksw$", 0, 10, b) < 10 { "-" } else { "short option '" }); m.push_byte(b); m.push_str(if m.byte(0) == '-' { " isn't there" } else { "' not supported" }); return z.stop(mut c, b"Invalid command arguments", m, 16) }
+            }
+        }
+    }
+    true
+}
+
+/// `2024-12-31` or `12312024`, as the first moment of that day.
+priv fn Zip.date(z: Zip, mut c: Ctx, v: [u8]) -> Option<i64> needs { Sys, std.os.Libc } {
+    let d = std.bytes.Bytes.new()
+    for b in v { if b >= '0' && b <= '9' { d.push_byte(b) } }
+    let iso = v.len() == 10 && v[4] == '-' && v[7] == '-'
+    if d.len() == 8 && (iso || v.len() == 8) {
+        let y = date_number_at(d, if iso { 0 } else { 4 }, if iso { 4 } else { 8 })
+        let m = date_number_at(d, if iso { 4 } else { 0 }, if iso { 6 } else { 2 })
+        let k = date_number_at(d, if iso { 6 } else { 2 }, if iso { 8 } else { 4 })
+        if m > 0 && m < 13 && k > 0 && k < 32 { return .Some(zone_near(z.zone, date_days(y, m, k) * 86400, -1, 0)) }
+    }
+    let _ = z.stop(mut c, b"Invalid command arguments", b"invalid date entered for -t or -tt option - use mmddyyyy or yyyy-mm-dd", 16)
+    .None
+}
+
+priv fn Zip.fits(z: Zip, p: [u8], name: [u8]) -> bool { if z.literal { std.bytes.eq(p, name) } else { zip_fits(p, name, false, z.tight) } }
+
+priv fn Zip.wants(z: Zip, name: [u8], when: i64) -> bool {
+    if z.from is .Some(t) && when < t || z.until is .Some(u) && when >= u { return false }
+    if z.only.len() > 0 { let yes = false; for p in z.only { if z.fits(p, name) { yes = true } }; if !yes { return false } }
+    for p in z.not { if z.fits(p, name) { return false } }
+    true
+}
+
+/// What a file is called in the archive: no slash and no `./` in front.
+priv fn Zip.called(z: Zip, path: [u8], folder: bool) -> std.bytes.Bytes {
+    let from: u64 = 0
+    loop {
+        if from < path.len() && path[from] == '/' { from += 1 } else if from + 1 < path.len() && path[from] == '.' && path[from + 1] == '/' { from += 2 } else { break }
+        continue()
+    }
+    if z.flat && std.bytes.rfind_byte(path, '/') is .Some(k) && k + 1 > from { from = k + 1 }
+    let b = own(path[from..])
+    if std.bytes.eq(b, b".") { b.clear() }
+    if folder && b.len() > 0 && b.byte(b.len() - 1) != '/' { b.push_byte('/') }
+    b
+}
+
+/// Takes a file, and what is in it if it is a folder.
+priv fn Zip.take(mut z: Zip, mut c: Ctx, path: [u8], named: bool, depth: u64) needs { Sys, std.os.Libc } {
+    let look = cp_look(HERE, cpath(path), if z.links { NO_FOLLOW } else { 0 })
+    if look.code != 0 && look.code != ENOENT && look.code != 20 { z.failed = true; let m = own(b"could not open for reading: "); m.push_bytes(path); z.warn(mut c, m); return }
+    if look.code != 0 { let m = own(b"name not matched: "); m.push_bytes(zip_shown(if named { own(path) } else { z.called(path, false) })); z.warn(mut c, m); return }
+    let kind = look.mode & 0xf000
+    for s in z.self_id { if s == look.id { return } }
+    if kind != 0x8000 && kind != 0x4000 && kind != 0xa000 {
+        let m = own(if kind == 0x1000 { "ignoring FIFO (Named Pipe) - use -FI to read: " } else { "ignoring special file: " })
+        m.push_bytes(zip_shown(if named { own(path) } else { z.called(path, false) }))
+        z.warn(mut c, m)
+        return
+    }
+    let folder = kind == 0x4000
+    let name = z.called(path, folder)
+    let wanted = name.len() > 0 && !(folder && (z.bare || z.flat)) && z.wants(name, look.times[2])
+    if wanted && z.below && named == false {
+        let last = if std.bytes.rfind_byte(name.view_range(0, name.len() - 1), '/') is .Some(k) { k + 1 } else { 0 }
+        let yes = false
+        for p in z.names { if z.fits(p, name) || z.fits(p, name.view_range(last, name.len())) { yes = true } }
+        wanted = yes && !folder
+    }
+    if wanted { z.found.push(ZipFile { path: own(path), name, look }) }
+    if !folder || !z.deep { return }
+    if depth > 1000 { z.warn(mut c, "folders too deep"); z.failed = true; return }
+    let fd = files_open(HERE, path, O_RDONLY | O_DIRECTORY, 0)
+    if fd < 0 { let m = own(b"could not open for reading: "); m.push_bytes(path); z.failed = true; z.warn(mut c, m); return }
+    let room = std.bytes.Bytes.new()
+    let n = files_names(fd, mut room)
+    let _ = Sys.sys_close(fd)
+    if n.code != 0 { z.failed = true; let m = own(b"could not read all of: "); m.push_bytes(path); z.warn(mut c, m) }
+    for f in n.all {
+        let p = own(path)
+        if p.byte(p.len() - 1) != '/' { p.push_byte('/') }
+        p.push_bytes(n.text.view_range(f.at, f.end - 1))
+        z.take(mut c, p, false, depth + 1)
+    }
+}
+
+priv fn zip_put(mut b: std.bytes.Bytes, v: u64, n: u64) { for k in 0..n { b.push_byte((v >> (k * 8) & 255).to_u8()) } }
+
+priv fn Zip.write(mut z: Zip, d: [u8]) -> i32 needs { Sys, std.os.Libc } {
+    z.at += d.len()
+    try { write_all(z.fd, d)?; 0 } catch { std.os.Errno { code } => code }
+}
+
+/// The record in front of an entry's data.
+priv fn zip_local(x: ZipItem, extra: [u8], large: bool) -> std.bytes.Bytes {
+    let b = own(b"PK\x03\x04")
+    zip_put(mut b, if large { 45 } else { x.needs }, 2)
+    zip_put(mut b, x.flags, 2)
+    zip_put(mut b, x.method, 2)
+    zip_put(mut b, x.clock, 2)
+    zip_put(mut b, x.day, 2)
+    zip_put(mut b, x.crc, 4)
+    zip_put(mut b, if large { 0xffff_ffff } else { x.packed }, 4)
+    zip_put(mut b, if large { 0xffff_ffff } else { x.size }, 4)
+    zip_put(mut b, x.raw.len(), 2)
+    zip_put(mut b, extra.len() + (if large { 20 } else { 0 }), 2)
+    b.push_bytes(x.raw)
+    if large { zip_put(mut b, 1, 2); zip_put(mut b, 16, 2); zip_put(mut b, x.size, 8); zip_put(mut b, x.packed, 8) }
+    b.push_bytes(extra)
+    b
+}
+
+/// The same entry in the directory at the end.
+priv fn zip_central(mut b: std.bytes.Bytes, x: ZipItem) {
+    let big = std.bytes.Bytes.new()
+    for v in [x.size, x.packed, x.at] { if v >= 0xffff_ffff { zip_put(mut big, v, 8) } }
+    let rest = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at + 4 <= x.extra.len() {
+        let n = zip_number(x.extra, at + 2, 2)
+        if at + 4 + n > x.extra.len() { break }
+        if zip_number(x.extra, at, 2) != 1 { rest.push_bytes(x.extra.view_range(at, at + 4 + n)) }
+        at += 4 + n
+    }
+    b.push_str("PK")
+    b.push_byte(1)
+    b.push_byte(2)
+    zip_put(mut b, x.made, 2)
+    zip_put(mut b, if big.len() > 0 && x.needs < 45 { 45 } else { x.needs }, 2)
+    zip_put(mut b, x.flags, 2)
+    zip_put(mut b, x.method, 2)
+    zip_put(mut b, x.clock, 2)
+    zip_put(mut b, x.day, 2)
+    zip_put(mut b, x.crc, 4)
+    for v in [x.packed, x.size] { zip_put(mut b, if v >= 0xffff_ffff { 0xffff_ffff } else { v }, 4) }
+    zip_put(mut b, x.raw.len(), 2)
+    zip_put(mut b, rest.len() + (if big.len() > 0 { big.len() + 4 } else { 0 }), 2)
+    zip_put(mut b, x.comment.len(), 2)
+    zip_put(mut b, 0, 2)
+    zip_put(mut b, x.inner, 2)
+    zip_put(mut b, x.outer, 4)
+    zip_put(mut b, if x.at >= 0xffff_ffff { 0xffff_ffff } else { x.at }, 4)
+    b.push_bytes(x.raw)
+    if big.len() > 0 { zip_put(mut b, 1, 2); zip_put(mut b, big.len(), 2); b.push_bytes(big) }
+    b.push_bytes(rest)
+    b.push_bytes(x.comment)
+}
+
+/// Whether every sign in a name is whole.
+priv fn zip_utf8(d: [u8]) -> bool {
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        let n: u64 = if b < 128 { 1 } else if b >= 0xc2 && b < 0xe0 { 2 } else if b >= 0xe0 && b < 0xf0 { 3 } else if b >= 0xf0 && b < 0xf5 { 4 } else { return false }
+        if i + n > d.len() { return false }
+        for k in 1..n { if d[i + k] & 0xc0 != 0x80 { return false } }
+        i += n
+    }
+    true
+}
+
+/// Packs one file. 0, a positive error of the archive, or a negative one of the file, which is then left out.
+priv fn Zip.pack(mut z: Zip, mut c: Ctx, f: ZipFile, mut x: ZipItem) -> i32 needs { Sys, std.os.Libc } {
+    let kind = f.look.mode & 0xf000
+    let stream = std.bytes.eq(f.path, b"-")
+    let from: i32 = -1
+    let target = std.bytes.Bytes.new()
+    x.name = f.name.clone()
+    x.raw = f.name.clone()
+    for b in x.raw.view_of() { if b > 127 { x.utf8 = true } }
+    if x.utf8 && zip_utf8(x.raw) { x.flags |= 0x800 }
+    x.made = 0x31e
+    x.needs = 10
+    x.outer = f.look.mode.to_u64() << 16 | (if kind == 0x4000 { 16 } else { 0 }) | (if f.look.mode & 128 == 0 { 1 } else { 0 })
+    // DOS counts in steps of two seconds, and an odd one goes up.
+    let w = zone_parts(z.zone, f.look.times[2] + (f.look.times[2] & 1), 0)
+    x.day = 0x21
+    if w is .Some(p) && p.tm.f[5] >= 80 && p.tm.f[5] < 208 {
+        let t = p.tm.f
+        x.day = ((t[5] - 80) << 9 | (t[4] + 1) << 5 | t[3]).to_u64()
+        x.clock = (t[2] << 11 | t[1] << 5 | t[0] / 2).to_u64()
+    }
+    x.extra = std.bytes.Bytes.new()
+    let local = std.bytes.Bytes.new()
+    if !z.plain && !stream {
+        let when = (f.look.times[2] & 0xffff_ffff).to_u64()
+        let seen = (f.look.times[0] & 0xffff_ffff).to_u64()
+        for deep in [true, false] {
+            let e = std.bytes.Bytes.new()
+            zip_put(mut e, 0x5455, 2)
+            zip_put(mut e, if deep { 9 } else { 5 }, 2)
+            e.push_byte(3)
+            zip_put(mut e, when, 4)
+            if deep { zip_put(mut e, seen, 4) }
+            zip_put(mut e, 0x7875, 2)
+            zip_put(mut e, 11, 2)
+            e.push_byte(1)
+            e.push_byte(4)
+            zip_put(mut e, f.look.uid, 4)
+            e.push_byte(4)
+            zip_put(mut e, f.look.gid, 4)
+            if deep { local = move e } else { x.extra = move e }
+        }
+    }
+    if kind == 0x8000 {
+        from = files_open(HERE, f.path, O_RDONLY, 0)
+        if from < 0 { return from }
+    } else if stream { from = 0 } else if kind == 0xa000 {
+        let room: [u8; 4096] = [0; 4096]
+        let n: i64 = try { Sys.sys_readlink(cpath(f.path), mut room)? } catch { std.os.Errno { code } => -code.to_i64() }
+        if n < 0 { return n.to_i32() }
+        target = own(room[..n.to_u64()])
+    }
+    defer { if from > 0 { let _ = Sys.sys_close(from) } }
+    let key: [u32; 4] = [0; 4]
+    let told: [u64; 7] = [0; 7]
+    let start = z.at
+    x.at = start
+    if from < 0 {
+        x.size = target.len()
+        x.packed = x.size
+        x.crc = Sys.sys_zip_crc(0, target).to_u64()
+        let code = z.write(zip_local(x, local, false))
+        return if code == 0 { z.write(target) } else { code }
+    }
+    let level = if z.store || z.stored(x.name) { 0 } else { z.level }
+    // What is stored on demand wasn't looked at.
+    let plain = level == 0
+    if z.ends != 0 && !stream { let got = zip_ends(from, z.ends); if got < 0 { return got }; if got > 0 { from = got } }
+    let large = stream || f.look.i.size >= 0xfff0_0000
+    if z.word is .Some(p) {
+        x.flags |= 9
+        Sys.sys_zip_key(mut key, p)
+        key[3] = 1
+    }
+    // A pipe takes nothing back. What is small goes through memory first, the rest gets its sizes behind the data.
+    let to = z.fd
+    let held: i32 = -1
+    if z.pipe && !stream && f.look.i.size < 16 << 20 {
+        held = zip_memory()
+        if held >= 0 { to = held }
+    }
+    let after = z.pipe && held < 0
+    if after { x.flags |= 8; if level == 0 { level = 1 } }
+    x.method = if level == 0 { 0 } else { 8 }
+    if level != 0 { x.needs = 20 }
+    let head = zip_local(x, local, large)
+    let code = if held >= 0 { 0 } else { z.write(head) }
+    if code != 0 { return code }
+    if key[3] != 0 {
+        // Twelve bytes that nobody can guess, and the last one tells a wrong password.
+        let d: [u8; 12] = [0; 12]
+        if Sys.sys_getrandom(mut d, 0) != 12 { return 5 }
+        d[11] = (x.clock >> 8).to_u8()
+        Sys.sys_zip_hide(mut key, mut d, 12, 0)
+        let bad: i32 = try { write_all(to, d)?; 0 } catch { std.os.Errno { code } => code }
+        if bad != 0 { return bad }
+    }
+    let keep = key
+    let got = Sys.sys_zip_pack(from, to, level, mut key, mut told)
+    if got < 0 && told[4] == 1 { return got.to_i32() }
+    if got < 0 { return -got.to_i32() }
+    let over: u64 = if key[3] != 0 { 12 } else { 0 }
+    // What doesn't get smaller is stored, if it can be read again.
+    if level != 0 && !after && told[2] >= told[1] && seek(from, 0, 0) is .Some(_) {
+        let base = if held >= 0 { 0 } else { start + head.len() }
+        if seek(to, (base + over).to_i64(), 0) is .None { return 29 }
+        key = keep
+        got = Sys.sys_zip_pack(from, to, 0, mut key, mut told)
+        if got < 0 { return if told[4] == 1 { got.to_i32() } else { -got.to_i32() } }
+        let cut: i32 = try { let _ = Sys.sys_ftruncate(to, (base + over + told[2]).to_i64())?; 0 } catch { std.os.Errno { code } => code }
+        if cut != 0 { return cut }
+        x.method = 0
+        if !large { x.needs = 10 }
+    }
+    x.crc = told[0]
+    x.size = told[1]
+    x.packed = told[2] + over
+    x.inner = if plain { 0 } else { told[3] }
+    if large { x.needs = 45 }
+    if !large && (x.size >= 0xffff_ffff || x.packed >= 0xffff_ffff) { return 27 }
+    if held >= 0 {
+        defer { let _ = Sys.sys_close(held) }
+        let bad = z.write(zip_local(x, local, large))
+        if bad != 0 { return bad }
+        if seek(held, 0, 0) is .None { return 29 }
+        let many: [u64; 7] = [0; 7]
+        let none: [u32; 4] = [0; 4]
+        let sent = Sys.sys_zip_pack(held, z.fd, 0, mut none, mut many)
+        z.at += x.packed
+        return if sent < 0 { (0 - sent).to_i32() } else { z.behind(x, large) }
+    }
+    z.at += x.packed
+    if after { return z.behind(x, large) }
+    // Now the sizes are known.
+    if seek(z.fd, start.to_i64(), 0) is .None { return 29 }
+    let bad: i32 = try { write_all(z.fd, zip_local(x, local, large))?; 0 } catch { std.os.Errno { code } => code }
+    if bad != 0 { return bad }
+    if seek(z.fd, z.at.to_i64(), 0) is .None { return 29 }
+    z.behind(x, large)
+}
+
+/// The sizes once more behind the data, where the flags say so.
+priv fn Zip.behind(mut z: Zip, x: ZipItem, large: bool) -> i32 needs { Sys, std.os.Libc } {
+    if x.flags & 8 == 0 { return 0 }
+    let d = own(b"PK\x07\x08")
+    zip_put(mut d, x.crc, 4)
+    zip_put(mut d, x.packed, if large { 8 } else { 4 })
+    zip_put(mut d, x.size, if large { 8 } else { 4 })
+    z.write(d)
+}
+
+/// A file that is only in memory, or an error as a negative number.
+priv fn zip_memory() -> i32 needs { Sys, std.os.Libc } {
+    let w = CWords.new([own(b"zip")], 0)
+    let fd = ask(319, w.at[0], 1, 0, 0, 0)
+    let _ = w.alive()
+    fd.to_i32()
+}
+
+/// Whether this kind of file is packed already.
+priv fn Zip.stored(z: Zip, name: [u8]) -> bool {
+    let all = if z.suffixes.len() > 0 { z.suffixes.clone() } else { own(b".Z:.zip:.zoo:.arc:.lzh:.arj") }
+    let at: u64 = 0
+    while at < all.len() {
+        let end = at
+        while end < all.len() && all.byte(end) != ':' && all.byte(end) != ';' { end += 1 }
+        let n = end - at
+        if n > 0 && name.len() >= n && same_word(name[name.len() - n..], all.view_range(at, end)) { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// A copy of a text with other line ends, in memory. 0 if it isn't text, and negative for an error.
+priv fn zip_ends(from: i32, how: u8) -> i32 needs { Sys, std.os.Libc } {
+    let d = std.bytes.Bytes.new()
+    let good = try { while fill_more(mut d, from, 1 << 20)? > 0 { if d.len() > 1 << 30 { break } }; true } catch { std.os.Errno { .. } => false }
+    if !good { return -5 }
+    let text = true
+    for k in 0..(if d.len() < 65536 { d.len() } else { 65536 }) { let b = d.byte(k); if b < 7 || b > 13 && b < 32 && b != 27 && b != 26 { text = false } }
+    if seek(from, 0, 0) is .None { return -29 }
+    if !text || d.len() > 1 << 30 { return 0 }
+    let out = std.bytes.Bytes.with_capacity(d.len() + d.len() / 16 + 64)
+    for k in 0..d.len() {
+        let b = d.byte(k)
+        if how == 1 { if b == '\n' { out.push_byte('\r') }; out.push_byte(b) } else if !(b == '\r' && k + 1 < d.len() && d.byte(k + 1) == '\n') { out.push_byte(b) }
+    }
+    let fd = zip_memory()
+    if fd < 0 { return fd }
+    let code: i32 = try { write_all(fd, out)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 || seek(fd, 0, 0) is .None { return -(if code != 0 { code } else { 29 }) }
+    fd
+}
+
+/// Passes an entry of the old archive on as it is.
+priv fn Zip.keep(mut z: Zip, old: ZipList, mut x: ZipItem) -> i32 needs { Sys, std.os.Libc } {
+    if x.at > old.size || x.twice { return 3 }
+    let from = x.at + old.before
+    let head = zip_bytes(old.fd, from, 30) ?? std.bytes.Bytes.new()
+    if head.len() < 30 || zip_number(head, 0, 4) != 0x0403_4b50 { return 3 }
+    let data = from + 30 + zip_number(head, 26, 2) + zip_number(head, 28, 2)
+    if data > old.start || x.packed > old.start - data { return 3 }
+    let size = data + x.packed - from
+    if x.flags & 8 != 0 {
+        let d = zip_bytes(old.fd, from + size, 24) ?? std.bytes.Bytes.new()
+        let sign: u64 = if zip_number(d, 0, 4) == 0x0807_4b50 { 4 } else { 0 }
+        // Sizes of 4 or of 8 bytes: the one that fits.
+        size += sign + (if zip_number(d, sign + 4, 8) == x.packed && zip_number(d, sign + 12, 8) == x.size { 20 } else { 12 })
+        if from + size > old.start { return 3 }
+    }
+    if seek(old.fd, from.to_i64(), 0) is .None { return 3 }
+    x.at = z.at
+    let told: [u64; 7] = [0; 7]
+    let none: [u32; 4] = [0; 4]
+    // Out of the file only as much as belongs to it.
+    let got = Sys.sys_zip_unpack(old.fd, size, z.fd, 0, size, 0, mut none, mut told)
+    z.at += told[1]
+    if got < 0 { (0 - got).to_i32() } else if got > 0 { 3 } else { 0 }
+}
+
+priv fn Zip.tell(z: Zip, mut c: Ctx, what: str, x: ZipItem) needs { Sys, std.os.Libc } {
+    if z.quiet { return }
+    let b = own(what)
+    b.push_bytes(zip_shown(x.name))
+    let small = zip_hidden(x)
+    if z.loud { b.push_str("\t(in="); b.push_u64(x.size); b.push_str(") (out="); b.push_u64(small); b.push_byte(')') }
+    b.push_str(if x.method == 0 { " (stored 0%" } else { " (deflated " })
+    if x.method != 0 { b.push_bytes(zip_percent(x.size, small)) }
+    b.push_str(")\n")
+    z.say(mut c, b)
+}
+
+pub fn zip(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let z = Zip { zone: zone_load(env_get("TZ\0")) }
+    c.werr_status = 14
+    if c.words.len() == 1 && Sys.sys_isatty(1) == 1 { c.put(ZIP_HELP); return true }
+    if !z.read(mut c) { return true }
+    zip_work(mut c, mut z)
+    true
+}
+
+priv fn zip_work(mut c: Ctx, mut z: Zip) needs { Sys, std.os.Libc } {
+    let alone = z.file is .None
+    let name = z.file.clone() ?? own(b"-")
+    if alone { z.names.push(own(b"-")) }
+    z.pipe = std.bytes.eq(name, b"-")
+    if !z.pipe {
+        let last: u64 = if std.bytes.rfind_byte(name, '/') is .Some(k) { k + 1 } else { 0 }
+        if std.bytes.find_byte(name, last, name.len(), '.') == name.len() { name.push_str(".zip") }
+    }
+    // The old archive, if there is one.
+    let old = ZipList {}
+    let there = if z.pipe { cp_look(HERE, b"\0", 0) } else { cp_look(HERE, cpath(name), 0) }
+    if !z.pipe && there.code != 0 && there.code != ENOENT && there.code != 20 {
+        // It may be there, and then a new one mustn't take its place.
+        let m = own(b"zip I/O error: ")
+        m.push_str(reason(there.code))
+        z.say(mut c, m)
+        let _ = z.stop(mut c, b"Could not open the archive", name, 18)
+        return
+    }
+    if !z.pipe && there.code == 0 {
+        let i = there.i
+        if !i.regular() { let _ = z.stop(mut c, b"Could not create output file", name, 15); return }
+        z.self_id.push(FileId { dev: i.dev, ino: i.ino })
+        let code: i32 = try { old.fd = open_read(name)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { let m = own(b"zip I/O error: "); m.push_str(reason(code)); z.say(mut c, m); let _ = z.stop(mut c, b"Could not open the archive", name, 18); return }
+        let got = old.load()
+        if got == 9 || got == 3 {
+            z.warn(mut c, "missing end signature--probably not a zip file (did you")
+            z.warn(mut c, "remember to use binary mode when you transferred it?)")
+            z.warn(mut c, "(if you are trying to read a damaged archive try -F)")
+            let _ = z.stop(mut c, b"Zip file structure invalid", name, 3)
+            return
+        }
+    } else if z.act == 'd' || z.act == 'f' { let m = name.clone(); m.push_str(" not found or empty"); z.warn(mut c, m); let _ = z.stop(mut c, b"Nothing to do!", name, 12); return }
+    else if z.act == 'u' && !z.pipe { let m = name.clone(); m.push_str(" not found or empty"); z.warn(mut c, m) }
+    if z.other is .Some(given) {
+        let o = given.clone()
+        let last: u64 = if std.bytes.rfind_byte(o, '/') is .Some(k) { k + 1 } else { 0 }
+        if std.bytes.find_byte(o, last, o.len(), '.') == o.len() { o.push_str(".zip") }
+        if path_info(o) is .Some(i) { z.self_id.push(FileId { dev: i.dev, ino: i.ino }) }
+        z.other = .Some(move o)
+    }
+    let drop: Vec<bool> = Vec.filled(old.items.len() + 1, false)
+    let some = false
+    if z.act == 'd' {
+        for p in z.names {
+            let hit = false
+            for k in 0..old.items.len() {
+                let t = zip_moment(old.items[k], z.zone)
+                if z.fits(p, old.items[k].name) && !(z.from is .Some(f) && t < f) && !(z.until is .Some(u) && t >= u) { drop[k] = true; hit = true; some = true }
+            }
+            if !hit { let m = own(b"name not matched: "); m.push_bytes(p); z.warn(mut c, m) }
+        }
+    } else {
+        if z.asks {
+            let d = std.bytes.Bytes.new()
+            let _ = try { while fill_more(mut d, 0, 65536)? > 0 { continue() } } catch { std.os.Errno { .. } => () }
+            let at: u64 = 0
+            while at < d.len() { let end = std.bytes.find_byte(d, at, d.len(), '\n'); if end > at { z.names.push(own(d.view_range(at, end))) }; at = end + 1 }
+        }
+        if z.act == 'f' && z.names.len() == 0 { for x in old.items { if x.name.len() > 0 && path_info(x.name).is_some() { z.names.push(x.name.clone()) } } }
+        if z.below { z.take(mut c, b".", true, 0) } else {
+            for k in 0..z.names.len() {
+                let p = z.names[k].clone()
+                if std.bytes.eq(p, b"-") {
+                    let now = std.os.Timespec { sec: 0, nsec: 0 }
+                    let _ = clock_now(0, mut now)
+                    let l = cp_look_fd(0)
+                    l.mode = 0x1180
+                    l.times = [now.sec, 0, now.sec, 0]
+                    z.found.push(ZipFile { path: own(b"-"), name: own(b"-"), look: l })
+                } else if p.len() > 0 {
+                    z.take(mut c, p, true, 0)
+                }
+            }
+        }
+    }
+    // One file for each name: with -j two can have the same.
+    let order: Vec<u64> = []
+    for k in 0..z.found.len() { order.push(k) }
+    let fs = z.found.clone()
+    order.sort_by { (a: u64, b: u64) -> Ordering => { let x = std.bytes.cmp(fs[a].name, fs[b].name); if x == .Equal { a.cmp(b) } else { x } } }
+    let gone: Vec<bool> = Vec.filled(fs.len() + 1, false)
+    for k in 1..order.len() {
+        if !std.bytes.eq(fs[order[k]].name, fs[order[k - 1]].name) { continue }
+        if fs[order[k]].look.id == fs[order[k - 1]].look.id && std.bytes.eq(fs[order[k]].path, fs[order[k - 1]].path) { gone[order[k]] = true; continue }
+        let m = own(b"  first full name: ")
+        m.push_bytes(fs[order[k - 1]].path)
+        m.push_str("\n                      second full name: ")
+        m.push_bytes(fs[order[k]].path)
+        m.push_str("\n                     name in zip file repeated: ")
+        m.push_bytes(fs[order[k]].name)
+        z.warn(mut c, m)
+        let _ = z.stop(mut c, b"Invalid command arguments", b"cannot repeat names in zip file", 16)
+        return
+    }
+    // Which entry each file takes the place of.
+    let byname: Vec<u64> = []
+    for k in 0..old.items.len() { byname.push(k) }
+    let items = old.items.clone()
+    byname.sort_by { (a: u64, b: u64) -> Ordering => { let x = std.bytes.cmp(items[a].name, items[b].name); if x == .Equal { a.cmp(b) } else { x } } }
+    let swap: Vec<u64> = Vec.filled(items.len() + 1, std.u64.MAX)
+    let j: u64 = 0
+    for o in order {
+        if gone[o] { continue }
+        while j < byname.len() && std.bytes.cmp(items[byname[j]].name, fs[o].name) == .Less { j += 1 }
+        if j < byname.len() && std.bytes.eq(items[byname[j]].name, fs[o].name) {
+            let x = items[byname[j]].clone()
+            let same = zip_moment(x, z.zone)
+            // DOS only counts every second second.
+            let newer = if x.when.is_some() { fs[o].look.times[2] > same } else { fs[o].look.times[2] > same + 1 }
+            if (z.act == 'u' || z.act == 'f') && !newer || z.sync && fs[o].look.times[2] == same && fs[o].look.i.size == x.size { gone[o] = true; swap[byname[j]] = std.u64.MAX - 1; continue }
+            swap[byname[j]] = o
+            gone[o] = true
+            some = true
+        } else if z.act == 'f' { gone[o] = true } else { some = true }
+    }
+    if z.sync { for k in 0..items.len() { if swap[k] == std.u64.MAX { drop[k] = true; some = true } } }
+    if z.show {
+        let b = own(if z.act == 'd' { "Would Delete:\n" } else { "Would Add/Update:\n" })
+        let n: u64 = 0
+        let size: u64 = 0
+        for k in 0..items.len() { if z.act == 'd' && drop[k] || z.act != 'd' && swap[k] < std.u64.MAX - 1 { b.push_str("  "); b.push_bytes(zip_shown(items[k].name)); b.push_byte('\n'); n += 1; size = size.wrapping_add(if z.act == 'd' { items[k].packed } else { fs[swap[k]].look.i.size }) } }
+        for k in 0..fs.len() { if !gone[k] { b.push_str("  "); b.push_bytes(zip_shown(fs[k].name)); b.push_byte('\n'); n += 1; if fs[k].look.mode & 0xf000 != 0x4000 { size += fs[k].look.i.size } } }
+        b.push_str("Total ")
+        b.push_u64(n)
+        b.push_str(" entries (")
+        b.push_u64(size)
+        b.push_str(" bytes)\n")
+        c.put(b)
+        return
+    }
+    if !some && !(z.note || z.latest || z.other.is_some()) || !some && old.items.len() == 0 {
+        if z.act == 'u' && fs.len() > 0 || z.act == 'f' { c.status = 12 } else { let _ = z.stop(mut c, b"Nothing to do!", name, 12) }
+        return
+    }
+    // The new one is written under another name, in the same folder.
+    let end = z.other.clone() ?? name.clone()
+    let temp = std.bytes.Bytes.new()
+    if z.pipe && z.other is .None { z.fd = 1; c.flush() } else {
+        let base: u64 = if std.bytes.rfind_byte(end, '/') is .Some(k) { k + 1 } else { 0 }
+        z.fd = -17
+        for _ in 0..100 {
+            if z.fd != -17 { break }
+            let dice: [u8; 6] = [0; 6]
+            let _ = Sys.sys_getrandom(mut dice, 0)
+            temp = own(end.view_range(0, base))
+            temp.push_str("zi")
+            for d in dice { temp.push_byte("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopq".byte((d % 40).to_u64())) }
+            z.fd = files_open(HERE, temp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0x1b6)
+        }
+        if z.fd < 0 {
+            let m = own(b"zip I/O error: ")
+            m.push_str(reason(-z.fd))
+            m.push_str("\nzip error: Could not create output file (")
+            m.push_bytes(end)
+            m.push_str(")\n")
+            z.say(mut c, m)
+            c.status = 15
+            return
+        }
+    }
+    let code = zip_fill(mut c, mut z, old, items, fs, drop, swap, gone)
+    if code != 0 {
+        if temp.len() > 0 { let _ = files_unlink(HERE, cpath(temp), 0) }
+        if code == 3 { let _ = z.stop(mut c, b"Zip file structure invalid", name, 3) } else if code > 0 { let m = own(b"zip I/O error: "); m.push_str(reason(code)); z.say(mut c, m); let _ = z.stop(mut c, b"Output file write failure", b"write error on zip file", 14) }
+        return
+    }
+    if temp.len() > 0 {
+        let p = cpath(temp)
+        if z.check && !zip_tested(mut c, mut z, temp, end) { let _ = files_unlink(HERE, p, 0); return }
+        if path_info(end) is .Some(i) { let _ = try Sys.sys_fchmod(z.fd, i.mode & 0x1ff) }
+        if z.latest {
+            let newest: Option<i64> = .None
+            for x in z.done { let t = zip_moment(x, z.zone); if newest is .None || t > (newest ?? 0) { newest = .Some(t) } }
+            if newest is .Some(t) { let _ = try Sys.sys_times_set_fd(z.fd, [t, 0, t, 0]) }
+        }
+        if z.done.len() == 0 { z.warn(mut c, "zip file empty") }
+        let bad: i32 = if ask(3, z.fd.to_u64(), 0, 0, 0, 0) < 0 { 5 } else { try { Sys.sys_rename(p, cpath(end))? } catch { std.os.Errno { code } => code } }
+        if bad != 0 { let _ = files_unlink(HERE, p, 0); let m = own(b"zip I/O error: "); m.push_str(reason(bad)); z.say(mut c, m); let _ = z.stop(mut c, b"Could not create output file", end, 15); return }
+    }
+    if z.failed { c.status = 18 }
+    // The files go only now that they are safe in there. What couldn't be packed stays.
+    if z.move_in && z.act != 'd' {
+        c.flush()
+        // All are looked at before any goes, for a link may lead to another of them.
+        for k in 0..fs.len() {
+            if !z.safe[k] || fs[k].look.mode & 0xf000 == 0x4000 || std.bytes.eq(fs[k].path, b"-") { continue }
+            let was = fs[k].look.times
+            let now = cp_look(HERE, cpath(fs[k].path), if z.links { NO_FOLLOW } else { 0 })
+            if now.code == 0 && now.id == fs[k].look.id && now.times[2] == was[2] && now.times[3] == was[3] && now.i.size == fs[k].look.i.size { continue }
+            // Changed since, so the archive has an older state of it.
+            z.safe[k] = false
+            z.failed = true
+            let m = own(b"changed while it was packed, so it stays: ")
+            m.push_bytes(fs[k].path)
+            z.warn(mut c, m)
+            c.status = 18
+        }
+        let k = fs.len()
+        while k > 0 {
+            k -= 1
+            if !z.safe[k] || std.bytes.eq(fs[k].path, b"-") { continue }
+            let folder = fs[k].look.mode & 0xf000 == 0x4000
+            let bad = files_unlink(HERE, cpath(fs[k].path), if folder { 0x200 } else { 0 })
+            if bad != 0 && !folder { z.failed = true; let m = own(b"could not delete: "); m.push_bytes(fs[k].path); z.warn(mut c, m); c.status = 18 }
+        }
+    }
+}
+
+/// Asks for the comment of the archive, which ends with a dot on a line of its own.
+priv fn Zip.comment(z: Zip, mut c: Ctx, old: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    if old.len() > 0 { let b = own(b"current zip file comment is:\n"); b.push_bytes(zip_comment(old)); z.say(mut c, b) }
+    z.say(mut c, "enter new zip file comment (end with .):\n")
+    c.flush()
+    let text = std.bytes.Bytes.new()
+    while zip_answer() is .Some(line) { if std.bytes.eq(line, b".") || text.len() > 65000 { break }; if text.len() > 0 { text.push_str("\r\n") }; text.push_bytes(line) }
+    if text.len() > 65535 { text.truncate(65535) }
+    text
+}
+
+/// Writes all entries and the directory. 0, 3 for a broken old archive, or the error.
+priv fn zip_fill(mut c: Ctx, mut z: Zip, old: ZipList, items: Vec<ZipItem>, fs: Vec<ZipFile>, drop: Vec<bool>, swap: Vec<u64>, gone: Vec<bool>) -> i32 needs { Sys, std.os.Libc } {
+    z.safe = Vec.filled(fs.len() + 1, false)
+    let sums: [u64; 2] = [0, 0]
+    for n in 0..items.len() + fs.len() {
+        let fresh = n >= items.len()
+        if fresh && gone[n - items.len()] { continue }
+        let x = ZipItem { name: std.bytes.Bytes.new(), raw: std.bytes.Bytes.new() }
+        let which = if fresh { n - items.len() } else { swap[n] }
+        if !fresh && (drop[n] || which >= std.u64.MAX - 1) {
+            x = items[n].clone()
+            if drop[n] {
+                if !z.quiet { let b = own(b"deleting: "); b.push_bytes(zip_shown(x.name)); b.push_byte('\n'); z.say(mut c, b) }
+                continue
+            }
+            let code = z.keep(old, mut x)
+            if code != 0 { return code }
+            if z.other.is_some() && fs.len() == 0 && z.act != 'd' && !z.quiet { let b = own(b" copying: "); b.push_bytes(zip_shown(x.name)); b.push_byte('\n'); z.say(mut c, b) }
+            z.done.push(move x)
+            continue
+        }
+        let place = z.at
+        let code = z.pack(mut c, fs[which], mut x)
+        if code > 0 { return code }
+        if code < 0 {
+            let m = own(b"\nzip warning: ")
+            m.truncate(0)
+            m.push_str("zip warning: ")
+            m.push_str(reason(-code))
+            m.push_byte('\n')
+            z.say(mut c, m)
+            m = own(b"could not open for reading: ")
+            m.push_bytes(fs[which].path)
+            z.failed = true
+            z.warn(mut c, m)
+            if z.at != place || !z.pipe {
+                // Half of it may have been written.
+                if z.pipe || seek(z.fd, place.to_i64(), 0) is .None { return 5 }
+                let cut: i32 = try { let _ = Sys.sys_ftruncate(z.fd, place.to_i64())?; 0 } catch { std.os.Errno { code } => code }
+                if cut != 0 { return cut }
+                z.at = place
+            }
+            // The one that is there already stays.
+            if !fresh { x = items[n].clone(); let bad = z.keep(old, mut x); if bad != 0 { return bad }; z.done.push(move x) }
+            continue
+        }
+        z.safe[which] = true
+        sums[0] += x.size
+        sums[1] += zip_hidden(x)
+        z.tell(mut c, if fresh { "  adding: " } else if z.act == 'f' { "freshening: " } else { "updating: " }, x)
+        z.done.push(move x)
+    }
+    if z.loud && !z.quiet {
+        let b = own(b"total bytes=")
+        b.push_u64(sums[0])
+        b.push_str(", compressed=")
+        b.push_u64(sums[1])
+        b.push_str(" -> ")
+        b.push_bytes(zip_percent(sums[0], sums[1]))
+        b.push_str(" savings\n")
+        z.say(mut c, b)
+    }
+    let comment = if z.note { z.comment(mut c, old.comment) } else { old.comment.clone() }
+    let start = z.at
+    let b = std.bytes.Bytes.new()
+    let full = false
+    for x in z.done {
+        zip_central(mut b, x)
+        if b.len() > 65536 { let code = z.write(b); if code != 0 { return code }; b.clear() }
+    }
+    let size = z.at + b.len() - start
+    let n = z.done.len()
+    if n >= 0xffff || size >= 0xffff_ffff || start >= 0xffff_ffff {
+        full = true
+        let at = start + size
+        b.push_str("PK")
+        b.push_byte(6)
+        b.push_byte(6)
+        zip_put(mut b, 44, 8)
+        zip_put(mut b, 0x31e, 2)
+        zip_put(mut b, 45, 2)
+        zip_put(mut b, 0, 8)
+        zip_put(mut b, n, 8)
+        zip_put(mut b, n, 8)
+        zip_put(mut b, size, 8)
+        zip_put(mut b, start, 8)
+        b.push_str("PK")
+        b.push_byte(6)
+        b.push_byte(7)
+        zip_put(mut b, 0, 4)
+        zip_put(mut b, at, 8)
+        zip_put(mut b, 1, 4)
+    }
+    b.push_str("PK")
+    b.push_byte(5)
+    b.push_byte(6)
+    zip_put(mut b, 0, 4)
+    for _ in 0..2 { zip_put(mut b, if full { 0xffff } else { n }, 2) }
+    zip_put(mut b, if full { 0xffff_ffff } else { size }, 4)
+    zip_put(mut b, if full { 0xffff_ffff } else { start }, 4)
+    zip_put(mut b, comment.len(), 2)
+    b.push_bytes(comment)
+    z.write(b)
+}
+
+/// Reads the new archive again, each entry against its checksum.
+priv fn zip_tested(mut c: Ctx, mut z: Zip, temp: [u8], name: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let u = Unzip { act: 't', quiet: 2, zone: zone_load(.None), word: z.word.clone(), archive: own(temp) }
+    unzip_one(mut c, mut u)
+    let m = own(b"test of ")
+    m.push_bytes(name)
+    if u.status == 0 { m.push_str(" OK\n"); if !z.quiet { z.say(mut c, m) }; return true }
+    m.push_str(" FAILED\n")
+    z.say(mut c, m)
+    z.stop(mut c, b"Zip file invalid, could not spawn unzip, or wrong unzip", b"original files unmodified", 8)
+}

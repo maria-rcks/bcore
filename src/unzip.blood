@@ -607,6 +607,7 @@ priv fn unzip_links(mut c: Ctx, mut u: Unzip) needs { Sys, std.os.Libc } {
             m.push_bytes(zip_shown(l.path))
             m.push_str(") failed:\n          invalid placeholder file\n")
             u.say(mut c, m)
+            if now.code != 0 { u.worse(2) }
             continue
         }
         let _ = files_unlink(HERE, p, 0)
@@ -886,7 +887,7 @@ priv fn unzip_entry(mut c: Ctx, mut u: Unzip, z: ZipList, x: ZipItem, number: u6
         }
         let had = cp_look(HERE, cpath(path), NO_FOLLOW)
         if had.code == 0 {
-            if (u.fresh || u.update) && zip_moment(x, u.zone) <= had.times[0] { return true }
+            if (u.fresh || u.update) && zip_moment(x, u.zone) <= had.times[2] { return true }
             if had.mode & 0xf000 == 0x4000 { m.push_str("error:  cannot delete old "); m.push_bytes(zip_shown(path)); m.push_str("\n        Is a directory\n"); u.say(mut c, m); u.worse(50); return true }
             if u.ask == 'n' || u.ask != 'o' && !u.backup && !u.question(mut c, mut path) {
                 if had.mode & 0xf000 == 0xa000 { m.push_bytes(zip_shown(path)); m.push_str(" exists and is a symbolic link.\n"); c.put(m) }
@@ -895,7 +896,7 @@ priv fn unzip_entry(mut c: Ctx, mut u: Unzip, z: ZipList, x: ZipItem, number: u6
         } else if u.fresh { return true }
     }
     if x.flags & 1 == 1 && x.packed < 12 { m.push_str("  invalid encrypted data\n"); unzip_skip(mut c, u, x.name, m); u.worse(2); return true }
-    if seek(z.fd, data.to_i64(), 0) is .None { u.worse(3); return true }
+    if seek(z.fd, data.to_i64(), 0) is .None { unzip_skip(mut c, u, x.name, "  cannot read the archive\n"); u.worse(3); return true }
     let key: [u32; 4] = [0; 4]
     if x.flags & 1 == 1 {
         let got = u.unlock(mut c, z.fd, x, mut key)
@@ -975,7 +976,8 @@ priv fn unzip_entry(mut c: Ctx, mut u: Unzip, z: ZipList, x: ZipItem, number: u6
     if u.act != 'x' { return got != -28 }
     if link && !wrong {
         let t = unzip_target(path, size)
-        u.links.push(UnzipLink { path: path.clone(), to: move t, id: cp_look_fd(to).id })
+        let now = cp_look_fd(to)
+        if t.len() == size && now.code == 0 { u.links.push(UnzipLink { path: path.clone(), to: move t, id: now.id }) } else { m.clear(); m.push_str("error:  cannot make the link "); m.push_bytes(zip_shown(path)); m.push_byte('\n'); u.say(mut c, m); u.worse(50) }
     } else {
         if unix || host == 0 {
             let bits = if unix { if u.keep { mode & 0xfff } else { mode & 0x1ff } } else if x.outer & 1 == 1 { 0x124 } else { 0 }
@@ -985,7 +987,7 @@ priv fn unzip_entry(mut c: Ctx, mut u: Unzip, z: ZipList, x: ZipItem, number: u6
         if u.undated < 2 { let t = zip_moment(x, u.zone); let _ = try Sys.sys_times_set_fd(to, [t, 0, t, 0]) }
     }
     // Some disks only say here that they had no room.
-    if ask(3, to.to_u64(), 0, 0, 0, 0) < 0 { u.worse(50) }
+    if ask(3, to.to_u64(), 0, 0, 0, 0) < 0 { m.clear(); m.push_str("error:  cannot write all of "); m.push_bytes(zip_shown(path)); m.push_byte('\n'); u.say(mut c, m); u.worse(50) }
     // A full disk stays full.
     got != -28
 }

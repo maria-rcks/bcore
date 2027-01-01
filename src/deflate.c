@@ -221,10 +221,12 @@ static void un_all(struct un *u) {
  * how much came out, how much was read, and how much of that was too much. `most` is where it stops. told has
  * 7 places; the last three have the bytes behind it. key is the cipher's, if its fourth number isn't 0. */
 long zip_unpack(int in, u64 size, int out, int packed, u64 most, int text, u32 *key, u64 *told) {
-    struct un *u = malloc(sizeof *u);
+    /* Kept for the next file, as an archive can have very many small ones. */
+    static struct un *u;
+    if (!u) u = malloc(sizeof *u);
     if (!u) return -ENOMEM;
     if (key && !key[3]) key = 0;
-    memset(u, 0, offsetof(struct un, buf)); memset(u->win, 0, ROOM);
+    memset(u, 0, offsetof(struct un, buf));
     u->in = in; u->out = out; u->left = size; u->most = most; u->key = key; u->text = text;
     if (packed) un_all(u);
     else while (!u->fail && (u->at < u->end || un_fill(u))) {
@@ -240,7 +242,7 @@ long zip_unpack(int in, u64 size, int out, int packed, u64 most, int text, u32 *
     /* The first bytes behind it, which a pipe won't give twice. */
     u8 after[24] = {0}; for (u32 i = 0; i < 24 && i < told[3]; i++) after[i] = i < (u32)u->have / 8 ? u->bits >> (u->have & 7) >> 8 * i : u->buf[u->at + i - u->have / 8];
     memcpy(told + 4, after, 24);
-    free(u); return fail;
+    return fail;
 }
 
 /* Packing. */
@@ -355,14 +357,16 @@ static void pk_block(struct pk *p, const u8 *from, u64 size, int last) {
  * whether it looks like text. 0 or an error of the system; told[4] says whether it came from `in`. */
 long zip_pack(int in, int out, int level, u32 *key, u64 *told) {
     static const u16 chain[10] = {0, 4, 6, 12, 16, 32, 128, 256, 1024, 4096}, good[10] = {0, 8, 16, 32, 16, 32, 128, 128, 258, 258};
-    struct pk *p = malloc(sizeof *p);
-    if (!p) return -ENOMEM;
+    static struct pk *p; static u32 last;
+    if (!p) { p = malloc(sizeof *p); if (!p) return -ENOMEM; memset(p->head, 0, sizeof p->head); }
     if (key && !key[3]) key = 0;
-    memset(p, 0, offsetof(struct pk, win)); p->count = 0; memset(p->lf, 0, sizeof p->lf); memset(p->df, 0, sizeof p->df);
+    p->fail = 0; p->written = 0; p->bits = 0; p->have = 0; p->n = 0; p->count = 0; memset(p->lf, 0, sizeof p->lf); memset(p->df, 0, sizeof p->df);
     p->out = out; p->key = key;
     u64 total = 0; u32 crc = 0, at = 0, end = 0, start = 0; int over = 0, odd = 0; u8 *w = p->win; told[4] = 0;
     /* Places count from 1, so that 0 means none. base is the place of w[0]. */
-    u32 base = 1; u32 had = 0, hadd = 0; int waits = 0;
+    if (last > 0xe0000000u) { memset(p->head, 0, sizeof p->head); last = 0; }
+    /* What the file before left in the tables lies before this, so nobody looks at it. */
+    u32 base = last + 1; u32 had = 0, hadd = 0; int waits = 0;
     for (;;) {
         while (!over && end - at < WINDOW) {
             if (end > 2 * WINDOW + NEAR) {
@@ -429,5 +433,5 @@ long zip_pack(int in, int out, int level, u32 *key, u64 *told) {
         pk_flush(p);
     }
     told[0] = crc; told[1] = total; told[2] = p->written; told[3] = total && !odd;
-    long fail = p->fail; free(p); return fail;
+    last = base + end; return p->fail;
 }
