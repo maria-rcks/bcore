@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build a small static Linux binary: Blood emits LLVM IR, clang and lld link it against musl.
 # usage: ./build.sh OUT [x86-64]      For processors with AVX2, or with `x86-64` for every one of 64 bits, which is slower on
-# large inputs. Needs Blood 0.0.28, clang, lld and musl-dev (musl-tools on Ubuntu).
+# large inputs. Needs Blood 0.0.30, clang, lld and musl-dev (musl-tools on Ubuntu).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); out=$(realpath -m "$1"); arch=${2:-x86-64-v3}; base=
 case $arch in x86-64) base=-DBASELINE ;; x86-64-v3) ;; *) echo "usage: ./build.sh OUT [x86-64]" >&2; exit 2 ;; esac

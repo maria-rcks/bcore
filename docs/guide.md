@@ -16,7 +16,7 @@ bcore replaces the programs it is named after and never starts them. It works wh
 
 ## Build and use
 
-It runs on Linux on x86-64. It needs [Blood](https://blood-lang.org) 0.0.28, clang, lld and musl. The numbers above are from a build with Debian 13's clang 19:
+It runs on Linux on x86-64. It needs [Blood](https://blood-lang.org) 0.0.30, clang, lld and musl. The numbers above are from a build with Debian 13's clang 19:
 
     sudo apt install clang lld musl-dev
     ./build.sh ./bcore
