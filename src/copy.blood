@@ -603,6 +603,8 @@ priv fn cp_item(mut c: Ctx, mut j: CpJob, s: CpSpot, mut from: std.bytes.Bytes, 
             c.complain(ending(named_two("", from, " and ", to), " are the same file"), 0)
             return false
         }
+        // All that is in it is there already.
+        if a.folder() && !h.move_ && !h.hard && a.id == b.id && h.update == .Skip { return true }
         if a.folder() && !h.move_ && !h.hard && (a.id == b.id || b.link() && cp_look(s.to_dir, s.to, 0).id == a.id) { c.complain(ending(named_two("", from, " and ", to), " are the same file"), 0); return false }
         if h.hard && !a.folder() && (a.id == b.id || cp_look(s.from_dir, s.from, NO_FOLLOW).id == b.id) { return true }
         if h.update == .Older && !a.folder() && (b.times[2] > a.times[2] || b.times[2] == a.times[2] && b.times[3] >= a.times[3]) { return true }
