@@ -118,6 +118,7 @@ priv fn sums_run(mut c: Ctx, move o: SumJob, shorts: [u8], longs: [Long], help: 
     }
     let plain = o.kind == .Crc || o.kind == .Crc32b || o.kind == .Bsd || o.kind == .Sysv
     if check && plain && o.fixed { c.complain("--check is not supported with --algorithm={bsd,sysv,crc,crc32b}", 0); return true }
+    if o.raw && o.base64 { return usage(mut c, "--base64 and --raw are mutually exclusive", 1) }
     if o.raw && p.rest.len() > 1 { c.complain("the --raw option is not supported with multiple files", 0); return true }
     if !all && tagged && mode == 1 || all && o.tag && !plain && mode == 1 && tagged { return usage(mut c, "--tag does not support --text mode", 1) }
     if o.zero && check { return usage(mut c, "the --zero option is not supported when verifying checksums", 1) }
@@ -322,6 +323,8 @@ priv fn sum_check(mut c: Ctx, o: SumJob, list: [u8]) needs { Sys, std.os.Libc } 
     let right: u64 = 0
     // Whether names stand behind one blank in this list, once a line has told.
     let turned: Option<bool> = .None
+    // The kind of sum that the last line with a name for one was about.
+    let met = "CRC"
     let buf = std.bytes.Bytes.new()
     let broke = false
     loop {
@@ -331,7 +334,7 @@ priv fn sum_check(mut c: Ctx, o: SumJob, list: [u8]) needs { Sys, std.os.Libc } 
         let line = own(r.buf.view_range(at.from, at.to))
         if !o.perl && line.len() > 0 && line.byte(line.len() - 1) == '\r' { line.truncate(line.len() - 1) }
         if line.len() == 0 && !o.perl || line.len() > 0 && line.byte(0) == '#' { continue }
-        let found = if o.perl { sum_line_perl(o, line) } else { sum_line(o, line, mut turned) }
+        let found = if o.perl { sum_line_perl(o, line) } else { sum_line(o, line, mut turned, mut met) }
         let .Some(l) = found else {
             odd += 1
             if o.warn {
@@ -339,7 +342,7 @@ priv fn sum_check(mut c: Ctx, o: SumJob, list: [u8]) needs { Sys, std.os.Libc } 
                 m.push_str(": ")
                 m.push_u64(number)
                 m.push_str(": improperly formatted ")
-                m.push_str(if o.perl { "SHA" } else if o.fixed { o.kind.label() } else { "CRC" })
+                m.push_str(if o.perl { "SHA" } else if o.fixed { o.kind.label() } else { met })
                 m.push_str(" checksum line")
                 c.warn(m)
             }
@@ -427,7 +430,7 @@ priv fn sum_digits(text: [u8], size: u64, coded: bool) -> Option<std.bytes.Bytes
 }
 
 /// `SUM  NAME`, `SUM *NAME` or `KIND (NAME) = SUM`.
-priv fn sum_line(o: SumJob, whole: [u8], mut turned: Option<bool>) -> Option<SumLine> {
+priv fn sum_line(o: SumJob, whole: [u8], mut turned: Option<bool>, mut met: str) -> Option<SumLine> {
     // A name can't hold a NUL, so a line ends there.
     let line = whole[..std.bytes.find_byte(whole, 0, whole.len(), 0)]
     while line.len() > 0 && (line[0] == ' ' || line[0] == '\t') { line = line[1..] }
@@ -438,6 +441,7 @@ priv fn sum_line(o: SumJob, whole: [u8], mut turned: Option<bool>) -> Option<Sum
     for x in SUM_LABELS {
         if o.fixed && x.1 != o.kind || !std.bytes.starts_with(line, x.0) { continue }
         let at = x.0.len()
+        met = x.1.label()
         let size = x.1.digits() / 2
         if x.1 == .Blake2 && at < line.len() && line[at] == '-' {
             let e = lines_digits(line, at + 1)

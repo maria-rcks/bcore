@@ -240,10 +240,18 @@ priv fn du_visit(mut c: Ctx, mut d: Du, dir: i32, name: [u8], mut path: std.byte
     }
     if depth == 0 { d.disk = a.id.dev } else if d.one_disk && a.id.dev != d.disk { return false }
     let folder = a.folder()
-    for up in d.above {
-        if folder && up == a.id {
-            // A folder that is mounted inside of itself is no damage.
-            if d.follow != 'L' && !du_mounted(dir, name) {
+    for k in 0..d.above.len() {
+        if folder && d.above[k] == a.id {
+            // A folder that is mounted inside of itself is no damage. The place of that can also be on the way from there to here.
+            let mounted = d.follow == 'L' || du_mounted(dir, name)
+            let end = path.len()
+            for _j in k + 1..d.above.len() {
+                if mounted { break }
+                while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+                while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+                if end > 0 { mounted = du_mounted(HERE, cpath(path.view_range(0, end))) }
+            }
+            if !mounted {
                 let m = own(b"WARNING: Circular directory structure.\nThis almost certainly means that you have a corrupted file system.\nNOTIFY YOUR SYSTEM MANAGER.\nThe following directory is part of the cycle:\n  ")
                 m.push_bytes(quoted(path, false))
                 m.push_byte('\n')

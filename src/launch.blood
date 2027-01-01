@@ -536,7 +536,13 @@ pub fn nice(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
     let to = now + step
     let failed: i32 = try { let _ = Sys.sys_priority_set(141, 0, 0, if to > 19 { 19 } else if to < -20 { -20 } else { to })?; 0 } catch { std.os.Errno { code } => code }
     if failed != 0 {
-        c.warn_code("cannot set niceness", failed)
+        let m = own(c.tool)
+        m.push_str(": cannot set niceness: ")
+        m.push_str(reason(failed))
+        m.push_byte('\n')
+        // Who can't be warned doesn't get a command that runs in another way than was asked for.
+        let told: i32 = try { write_all(2, m)?; 0 } catch { std.os.Errno { code } => code }
+        if told != 0 { c.status = 125; return true }
         if failed != 1 && failed != EACCES { c.status = 125; return true }
     }
     let name = rest[0].clone()
@@ -565,6 +571,12 @@ priv fn time_of(text: [u8]) -> Option<u64> needs { Sys, std.os.Libc } {
     if kind == 0 || kind == 2 || std.bytes.find_byte(whole, 0, whole.len(), '-') < whole.len() && kind != 4 && std.bytes.find_byte(whole, 0, whole.len(), '-') < 2 { return .None }
     if kind == 3 { return .Some(FOREVER) }
     let n = Sys.sys_number_nanos(whole)
+    if n == 0 {
+        // Something too small to be told from nothing is still something: no time at all can mean that there is no limit.
+        let k: u64 = 0
+        let hex = whole.len() > 2 && (whole.byte(1) | 32 == 'x' || whole.byte(2) | 32 == 'x')
+        while k < whole.len() && whole.byte(k) | 32 != 'p' && (hex || whole.byte(k) | 32 != 'e') { let b = whole.byte(k) | 32; if b >= '1' && b <= '9' || hex && b >= 'a' && b <= 'f' { n = 1 }; k += 1 }
+    }
     .Some(if n > FOREVER / unit { FOREVER } else { n * unit })
 }
 
@@ -958,6 +970,8 @@ pub fn chroot(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let stay = false
     for h in p.hits { match h.id { 'g' => { list = h.value.clone() }, 'u' => { who = h.value.clone() }, _ => stay = true } }
     if p.rest.len() == 0 { return usage(mut c, "missing operand", 125) }
+    // A number with a colon behind it has the group of that user, as without the colon.
+    if who is .Some(w) && w.len() > 1 && std.bytes.find_byte(w, 0, w.len(), ':') == w.len() - 1 && chown_number(w.view_range(0, w.len() - 1)).is_some() { who = .Some(own(w.view_range(0, w.len() - 1))) }
     let root = p.rest[0].clone()
     let same = cp_look(HERE, cpath(root), 0)
     let old = same.code == 0 && same.id == cp_look(HERE, b"/\0", 0).id
@@ -987,7 +1001,7 @@ pub fn chroot(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         let u = uid
         let g = gid
         let why = chroot_who(j, w, mut u, mut g)
-        if why == 0 { uid = u; gid = g } else if uid == CHOWN_KEEP && gid == CHOWN_KEEP { c.complain(if why == 2 { "invalid group" } else if why == 3 { "invalid spec" } else { "invalid user" }, 0); c.status = 125; return true }
+        if why == 0 { uid = u; gid = g } else if uid == CHOWN_KEEP && gid == CHOWN_KEEP { c.complain(if why == 2 { "invalid group" } else { "invalid user" }, 0); c.status = 125; return true }
         // Without a group the user's own one counts.
         if uid != CHOWN_KEEP && gid == CHOWN_KEEP {
             for x in j.users { if gid == CHOWN_KEEP && x.number == uid { gid = x.primary } }

@@ -222,6 +222,11 @@ pub fn touch(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
             times[k * 2] = at.sec
             times[k * 2 + 1] = at.nsec
         }
+        // A text that means now, whenever that is, asks for the time of now. Who may only write to a file can set no other.
+        if like is .None && some[0] && some[1] && times[0] == base.sec && times[1] == base.nsec {
+            let later = std.os.Timespec { sec: base.sec + 100000, nsec: 999999999 - base.nsec }
+            if date_read(t, z, later) is .Some(at) && at.sec == later.sec && at.nsec == later.nsec { times = [0, now, 0, now] }
+        }
     }
     let plain = text is .None && like is .None && stamp is .None
     for k in 0..2 { if !some[k] { times[k * 2] = 0; times[k * 2 + 1] = keep } }
@@ -426,7 +431,26 @@ pub fn tee(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
     let buf = std.bytes.Bytes.with_capacity(65536)
     // The original reads this much at a time, which shows when every output fails at once.
     let max: u64 = 8192
+    // Where a pipe may go without a word, it is watched while nothing comes in.
+    let watch = deaf && !pipes && file_info(0) is .Some(i) && !i.regular()
+    if watch { let any = false; for fd in outs { if file_info(fd) is .Some(i) && (i.pipe() || i.mode >> 12 == 12) { any = true } }; watch = any }
     while live > 0 {
+        while watch && live > 0 {
+            let asks: Vec<u64> = [1 << 32]
+            for fd in outs { if fd >= 0 { asks.push(fd.to_u64()) } }
+            let count = asks.len()
+            if Sys.sys_poll_back(mut asks, count, -1) <= 0 || asks[0] >> 48 != 0 { break }
+            let j: u64 = 0
+            for k in 0..outs.len() {
+                if outs[k] < 0 { continue }
+                j += 1
+                if asks[j] >> 48 & 8 == 0 { continue }
+                if k > 0 { let _ = Sys.sys_close(outs[k]) }
+                outs[k] = -1
+                live -= 1
+            }
+        }
+        if live == 0 { break }
         let failed: i32 = 0
         let got: u64 = try { fill(mut buf, 0, max)? } catch {
             std.os.Errno { code } => {

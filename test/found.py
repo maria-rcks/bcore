@@ -6,7 +6,7 @@ found.py OURS ORIGINALS [--only WORDS] [-v]      Needs strace, bash and room in 
 import argparse, fcntl, os, resource, shutil, signal, subprocess, sys, tempfile, time
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument("ours"); ap.add_argument("originals"); ap.add_argument("--only"); ap.add_argument("-v", action="store_true"); a = ap.parse_args()
 top = tempfile.mkdtemp(prefix="bt-found-", dir="/dev/shm"); os.chdir(top); WHO = {"gnu": os.path.abspath(a.originals), "ours": top + "/bin"}; os.mkdir("bin")
-for t in "cat cp mv ln du df ls shred split rmdir file sysctl od shuf dd touch env cmp head tail seq sort uniq expr md5sum sha1sum sha256sum sha384sum sha512sum b2sum true".split(): os.symlink(os.path.abspath(a.ours), "bin/" + t)
+for t in "cat cp mv ln du df ls shred split rmdir file sysctl tee nice chroot timeout cksum od shuf dd touch env cmp head tail seq sort uniq expr md5sum sha1sum sha256sum sha384sum sha512sum b2sum true".split(): os.symlink(os.path.abspath(a.ours), "bin/" + t)
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}; EXAMPLES = []; LOCALES = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.lower().replace("-", "").split()
 def example(name): return lambda f: EXAMPLES.append((name, f))
 def limits(**k):
@@ -122,6 +122,26 @@ def _(w):
     # With too few even for that, the file that is read and written stays as it was.
     with tempfile.TemporaryDirectory(dir=top) as d:
         write(d + "/out", b"1\n2\n"); p = subprocess.run(["bash", "-c", "ulimit -n 5; sort -m -o out out out"], cwd=d, env={**ENV, "PATH": WHO[w] + ":/usr/bin:/bin"}, capture_output=True); got.append(open(d + "/out", "rb").read() in (b"1\n2\n", b"1\n1\n2\n2\n") and (p.returncode == 0) == (len(open(d + "/out").read()) == 8))
+    return got
+
+@example("no time isn't no limit, and touch, chroot, tee, nice and cksum at their edges")
+def _(w):
+    got = scenes(w, r"""
+        for d in 1e-10000 1e-5000d 0x1p-99999 0.0000000001; do timeout $d sleep 1; echo $?; done; timeout 0 true; echo $?; bash -c "timeout -k 1e-9999 .05 sh -c 'trap \\"\\" TERM; sleep 1'; echo \\$?" 2> /dev/null
+        echo a > f; cksum --base64 --raw f; echo $?; for l in 'SHA256 (f) = zz' bad 'MD5 (f) = zz' 'BLAKE2b-7 (f) = x'; do echo "$l"; done > s; cksum --warn --check s; echo $?
+        chmod 777 .; echo x > f; chmod 666 f; touch -d 2001-01-01 f
+        for a in "-d now" "-d today" "-h -d now" "-d now -a" "-d now -m" "-a" "-t 200001010000" "-r /" "-d yesterday" "-d now -r /"; do touch -d 2001-01-01 f; setpriv --reuid 1001 --regid 1001 --clear-groups $(command -v touch) $a f; [ $(stat -c %Y f) -gt 1000000000 ]; echo "$a $?"; done
+        PATH=$PATH:/usr/sbin; for s in 65534: 65534 12345: +65534: 65534:0 : 12345:5; do chroot --userspec=$s / id -u; chroot --userspec=$s / id -g; done
+        setpriv --reuid 1001 --regid 1001 --clear-groups $(command -v nice) -n -1 echo ran 2> /dev/full; echo $?
+    """)
+    # The reader goes while nothing comes in: only where a pipe may go without a word is that seen at once.
+    for how in (["-p"], ["--output-error=exit-nopipe"], ["--output-error=warn"], []):
+        (ri, wi), (ro, wo) = os.pipe(), os.pipe(); p = subprocess.Popen([WHO[w] + "/tee", *how], stdin=ri, stdout=wo, stderr=subprocess.DEVNULL); os.close(ri); os.close(wo); os.write(wi, b"first\n"); os.read(ro, 99); os.close(ro)
+        try: early = p.wait(.4)
+        except subprocess.TimeoutExpired: early = "waits"
+        try: os.write(wi, b"more\n")
+        except BrokenPipeError: pass
+        os.close(wi); got.append((how, early, p.wait(5)))
     return got
 
 @example("column counts hidden columns from the end, and whereis knows endings")
