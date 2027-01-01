@@ -221,6 +221,10 @@ A copy is readable for its owner alone until it has its mode. If it can't be fin
 
 `tree` draws what is in a folder and below it. `-L 2` stops after two levels, `-a` shows hidden files, `-I 'node_modules|dist'` leaves names out, `--gitignore` leaves out what git ignores, and `-J` prints JSON. `file` tells what kind of data is in a file, whatever its name says; `-b` leaves the name out and `--mime-type` gives the type as browsers want it. See [what bcore answers](coverage.md) for the kinds it knows.
 
+## Zip archives
+
+`zip -r site.zip site` packs a folder, `zip -u` adds what is new or newer, `-d` takes files out, `-x '*.log'` leaves some out, and `zip -qr - site` writes to a pipe. `unzip site.zip -d there` unpacks, `-l` lists, `-t` checks, `-p` prints a file, and `-o` or `-n` says what happens to files that exist. `zipinfo` lists like `ls -l`, and `funzip` unpacks the first file of a pipe. Passwords use the old cipher of zip, which is easy to break.
+
 ## Options for shell scripts
 
 `getopt` takes the options of a script apart and quotes them for the shell, with all options of util-linux's.

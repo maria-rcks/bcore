@@ -39,7 +39,7 @@ All files share one namespace, so names of your own begin with the tool's: `head
 
 ## Testing
 
-The tests compare with GNU coreutils **9.7**, GNU diffutils **3.10** for `cmp`, GNU findutils 4.10.0 for `xargs`, debianutils **5.23.2** for `which`, util-linux **2.41** for `rev`, `column`, `more`, `getopt`, `unshare`, `nsenter`, `setpriv`, `prlimit` and `lscpu`, less **668**, xxd **2024-12-07**, hostname **3.25**, tree **2.2.1** and file **5.46**. Debian 13 has those versions, so there the folder with the originals is `/usr/bin`. They need `python3`, `strace` and room in `/dev/shm`, and work only in folders they make themselves.
+The tests compare with GNU coreutils **9.7**, GNU diffutils **3.10** for `cmp`, GNU findutils 4.10.0 for `xargs`, debianutils **5.23.2** for `which`, util-linux **2.41** for `rev`, `column`, `more`, `getopt`, `unshare`, `nsenter`, `setpriv`, `prlimit` and `lscpu`, UnZip **6.0** and Zip **3.0**, less **668**, xxd **2024-12-07**, hostname **3.25**, tree **2.2.1** and file **5.46**. Debian 13 has those versions, so there the folder with the originals is `/usr/bin`. They need `python3`, `strace` and room in `/dev/shm`, and work only in folders they make themselves.
 
     ./build.sh ./bcore
     python3 test/native.py ./bcore /usr/bin                  # the calls in forms.txt: right, and answered by bcore itself
@@ -57,6 +57,7 @@ The tests compare with GNU coreutils **9.7**, GNU diffutils **3.10** for `cmp`, 
     python3 test/info.py ./bcore                            # external pwd, uname and id with local accounts and no fallback
     python3 test/chown.py ./bcore                           # ordinary user, disposable files, ownership syscalls
     python3 test/change.py fuzz ./bcore /usr/bin 60          # random calls of the tools that change files
+    python3 test/change.py archives ./bcore 60              # zip files that want to write elsewhere or are damaged; then zip and unzip against the originals
     sudo python3 test/change.py rights ./bcore 60            # every step of unshare, nsenter, setpriv, prlimit and chroot fails once; no program may start with other rights
     BCORE_FAR=/tmp python3 test/change.py fuzz ./bcore /usr/bin 60   # the same with a second disk, attributes, access lists and owners
     python3 test/change.py ask ./bcore /usr/bin 60           # rm and mv with questions; as root also other owners and a read-only disk

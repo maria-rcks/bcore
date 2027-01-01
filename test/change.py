@@ -7,6 +7,7 @@ change.py ask OURS ORIGINALS SECONDS [DIR]     `rm` and `mv` with questions: ans
 change.py guard OURS [SECONDS]                 what must never happen: a walk led out of its tree by a name swapped for a link, a source gone from a full disk,
                                                very deep trees with few descriptors, a file lost that was put into a folder while `mv` copied it
 change.py faults OURS SECONDS                  every system call fails once, with four errors; checks that what was lost shows in the status (needs strace)
+change.py archives OURS SECONDS                zip files that want to write elsewhere, and damaged ones; then `zip` and `unzip` against the originals
 change.py rights OURS SECONDS                  the same for the tools that change rights; checks that no program starts with other ones than asked (needs root)
 change.py crash OURS ORIGINALS [DIR]           kills both at every file operation (needs strace); checks that no data is lost
 """
@@ -576,6 +577,73 @@ def rights(ours, limit):
         [p.kill() for p in near]; subprocess.run(["umount", "-l", top]); shutil.rmtree(top, ignore_errors=True)
 
 
+def archives(ours, limit, seed):
+    """Zip files made to do harm, and damaged ones: nothing may appear outside of the folder they are unpacked to, and nothing may crash or hang. Then what one side packs the other has to unpack."""
+    import zipfile, zlib
+    r = random.Random(seed); base = tempfile.mkdtemp(prefix="bt-zip-", dir="/dev/shm"); b = base + "/bin"; os.mkdir(b); [os.symlink(ours, f"{b}/{t}") for t in ("zip", "unzip", "zipinfo", "funzip")]
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC"}; end = time.time() + limit; count = collections.Counter(); wrong = collections.OrderedDict(); real = shutil.which("unzip", path="/usr/bin") and shutil.which("zip", path="/usr/bin")
+    def run(tool, *args, cwd=None, binary=None, **kw):
+        try: p = subprocess.run([binary or f"{b}/{tool}", *args], cwd=cwd or base, env=env, capture_output=True, timeout=10, start_new_session=True, **{"stdin": subprocess.DEVNULL, **kw} if "input" not in kw else kw)
+        except subprocess.TimeoutExpired: return None
+        return p
+    def tree(d):
+        out = {}
+        for a, ds, fs in os.walk(d):
+            for n in ds + fs:
+                p = a + "/" + n; s = os.lstat(p); k = stat.S_IFMT(s.st_mode); out[p[len(d):]] = (oct(s.st_mode), os.readlink(p) if k == stat.S_IFLNK else open(p, "rb").read() if k == stat.S_IFREG else "", s.st_mtime // 2 if k == stat.S_IFREG else 0)
+        return out
+    def evil():
+        """An archive of entries that no honest program writes."""
+        names = ["a", "b", "l", "d/", "d/x", "l/x", "l/", "d/l", "d/l/y", "../up", "../../up", "a/../../up", "/abs", base + "/outside/abs", "//x", "./", ".", "..", "../", "l/../../up", "\\up", "a\0b", "a\nb", "\x1b[2J", "", "n" * 300, "q/" * 40 + "f", "é", "d", "l/l", "x;1", "-o", "~"]
+        out = b""; cd = b""; n = r.randrange(1, 7)
+        for _ in range(n):
+            name = r.choice(names).encode(); link = r.random() < .35; data = r.choice(["..", "../..", "/etc", base + "/outside", "a", "l", ".", "d", "/", "../outside", "x" * 5000, ""]).encode() if link else r.choice([b"", b"data", b"z" * 70000, r.randbytes(50)]); m = r.choice([0, 8, 8, 8, 9, 12, 99])
+            z = zlib.compressobj(6, 8, -15); body = z.compress(data) + z.flush() if m == 8 else data; crc = zlib.crc32(data) if r.random() < .9 else r.getrandbits(32); cs, us = (len(body), len(data)) if r.random() < .9 else (r.choice([0, 5, len(body) + 3, 0xffffffff, 0xfffffffe]), r.choice([0, 3, len(data) + 9, 0xffffffff])); fl = r.choice([0, 0, 0, 0, 8, 1, 0x800, 9]); at = len(out) if r.random() < .93 else r.choice([0, 7, 10**9, 0xffffffff])
+            ln = name if r.random() < .93 else b"other"; extra = b"" if r.random() < .7 else r.choice([struct.pack("<HHQQQ", 1, 24, r.getrandbits(64), r.getrandbits(40), r.getrandbits(40)), b"UT\x05\0\3" + r.randbytes(4), r.randbytes(r.randrange(20)), b"\1\0\xff\xff", b"up\x09\0\1" + struct.pack("<I", zlib.crc32(name)) + b"../u"])
+            out += struct.pack("<IHHHHHIIIHH", 0x04034b50, 20, fl, m, 0x30e5, 0x5865, crc, cs, us, len(ln), 0) + ln + body; attr = (0o120777 if link else r.choice([0o100644, 0o104755, 0o40755, 0o10644, 0o20666, 0])) << 16
+            cd += struct.pack("<IHHHHHHIIIHHHHHII", 0x02014b50, r.choice([0x31e, 0x31e, 0x14]), 20, fl, m, 0x30e5, 0x5865, crc, cs, us, len(name), len(extra), 0, 0, 0, attr, at) + name + extra
+        n = n if r.random() < .95 else r.choice([0, 1, 65535]); return out + cd + struct.pack("<IHHHHIIH", 0x06054b50, 0, 0, n, n, len(cd) if r.random() < .97 else r.getrandbits(32), len(out) if r.random() < .97 else r.getrandbits(32), 0)
+    def honest():
+        d = base + "/s"; shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
+        for k in range(r.randrange(1, 9)):
+            n = "/".join(r.choice(["a", "b", "é", "sp ace", "c.txt", "D"]) for _ in range(r.randrange(1, 4))) + str(k); os.makedirs(os.path.dirname(f"{d}/{n}"), exist_ok=True); kind = r.random()
+            if kind < .15: os.symlink(r.choice(["a", "/nope", "../x"]), f"{d}/{n}")
+            elif kind < .25: os.mkdir(f"{d}/{n}")
+            else: open(f"{d}/{n}", "wb").write(r.choice([b"", b"x\n", b"ab\n" * r.randrange(9000), r.randbytes(r.randrange(70000)), bytes(r.randrange(200000)), open(__file__, "rb").read()[:r.randrange(90000)]])); os.chmod(f"{d}/{n}", r.choice([0o644, 0o755, 0o600, 0o444])); os.utime(f"{d}/{n}", (1.7e9 + r.randrange(10**7), 1.7e9 + r.randrange(10**7)))
+        return d
+    os.mkdir(base + "/outside"); open(base + "/outside/keep", "w").write("mine")
+    try:
+        while time.time() < end:
+            seen = None
+            if r.random() < .75:
+                d = evil() if r.random() < .6 or seen is None and count["packed"] == 0 else bytearray(good)
+                if isinstance(d, bytearray):
+                    for _ in range(r.choice([1, 1, 2, 5])):
+                        k = r.randrange(len(d)) if r.random() < .5 else max(0, len(d) - r.randrange(1, 300)); what = r.randrange(4)
+                        if what == 0: d[k] = r.randrange(256)
+                        elif what == 1: d = d[:k] or bytearray(b"P")
+                        elif what == 2: d[k:k + 4] = struct.pack("<I", r.choice([0, 1, 0xffffffff, 0x7fffffff, len(d)]))
+                        else: d[k:k] = r.randbytes(r.randrange(1, 30))
+                z = base + "/z.zip"; open(z, "wb").write(d); shutil.rmtree(base + "/in", ignore_errors=True); os.makedirs(base + "/in/to"); before = {k: v for k, v in tree(base).items() if not k.startswith("/in/to")}; args = r.choice([["-o"], ["-o"], ["-oq"], ["-o", "-K"], ["-o", "-X"], ["-oj"], ["-oa"], ["-oB"], ["-n"], ["-oLL"], ["-o^"], ["-o", "-P", "x"]])
+                calls = [("unzip", args + ["../../z"])] * r.choice([1, 1, 2]) + [("unzip", [r.choice(["-t", "-l", "-v", "-p", "-z", "-c"]), "../../z"]), ("zipinfo", ["../../z"]), ("funzip", ["../../z.zip"]), ("zip", ["-d", "../../z", "nosuch"])]
+                for t, a in calls:
+                    p = run(t, *a, cwd=base + "/in/to"); count["hostile"] += 1
+                    why = "hangs" if p is None else f"died of signal {-p.returncode}" if p.returncode < 0 else "crashed" if p.returncode in (132, 134, 139) or b"panic" in p.stderr else None
+                    if why is None and {k: v for k, v in tree(base).items() if not k.startswith("/in/to")} != before: why = "changed something outside"
+                    if why and (t, why) not in wrong: wrong[t, why] = a; open(f"/tmp/bt-zip-{t}-{len(wrong)}.zip", "wb").write(d)
+                [os.chmod(os.path.join(p, x), 0o700) for p, ds, _ in os.walk(base + "/in") for x in ds]
+            else:
+                src = honest(); o = r.choice(["/usr/bin/", b + "/"]) if real else b + "/"; z = base + "/h.zip"; [os.path.exists(x) and os.remove(x) for x in (z,)]; opts = r.choice([[], ["-9"], ["-1"], ["-0"], ["-P", "x"], ["-X"]]) + ["-ry"]; names = ["."]
+                out = open(z, "wb") if r.random() < .3 else None; p = run("zip", "-q", *opts, "-" if out else z, *names, cwd=src, binary=o + "zip") if not out else subprocess.run([o + "zip", "-q", *opts, "-", "."], cwd=src, env=env, stdout=out, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL); out and out.close(); good = open(z, "rb").read(); count["packed"] += 1
+                if p is None or p.returncode: wrong.setdefault(("zip", "fails"), (opts, p and (p.returncode, p.stdout, p.stderr))); continue
+                for u in ([b + "/", "/usr/bin/"] if real else [b + "/"]):
+                    t = base + "/t"; shutil.rmtree(t, ignore_errors=True); p = run("unzip", "-qo", "-P", "x", z, "-d", t, binary=u + "unzip"); w, g = tree(src), tree(t); w, g = ({k: v[:2] for k, v in x.items()} for x in (w, g)) if "-X" in opts else (w, g)
+                    if p is None or p.returncode or g != w: wrong.setdefault((f"packed by {o}, unpacked by {u}", "differs"), (opts, bool(out), p and (p.returncode, p.stderr[-200:]), [(k, str(w.get(k))[:90], str(g.get(k))[:90]) for k in {**w, **g} if w.get(k) != g.get(k)][:3]))
+    finally: [os.chmod(os.path.join(p, x), 0o700) for p, ds, _ in os.walk(base) for x in ds if not os.path.islink(os.path.join(p, x))]; shutil.rmtree(base, ignore_errors=True)
+    print(f"archives: {dict(count)}, {len(wrong)} wrong"); [print("  ", k, v) for k, v in wrong.items()]
+    return wrong
+
+
 if __name__ == "__main__":
     mode, ours, orig = sys.argv[1], os.path.abspath(sys.argv[2]), (sys.argv + ["30"])[3]
     if mode == "fuzz":
@@ -604,6 +672,8 @@ if __name__ == "__main__":
         bad = [x for _, b in got for x in b]; print("cases", sum(n for n, _ in got), "differences", len(bad))
         for x in sorted(bad, key=lambda x: len(str(x[:3])))[:8]: print(f"\n{x[0]} {x[1]} {x[2]} {x[3]}\n  gnu  {x[4]}\n  ours {x[5]}")
     elif mode == "faults": sys.exit(1 if faults(ours, float(orig)) else 0)
+    elif mode == "archives":
+        with mp.Pool(len(os.sched_getaffinity(0))) as p: sys.exit(1 if any(p.starmap(archives, [(ours, float(orig), time.time_ns() + i) for i in range(p._processes)])) else 0)
     elif mode == "rights": sys.exit(1 if rights(ours, float(orig)) else 0)
     elif mode == "guard": sys.exit(1 if guard(ours, float(orig)) else 0)
     else:
