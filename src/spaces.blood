@@ -728,7 +728,9 @@ pub fn nsenter(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
         let path = own(b"/sys/fs/cgroup")
         path.push_bytes(text.view_range(at + 3, std.bytes.find_byte(text, at, text.len(), '\n')))
         path.push_str("/cgroup.procs")
-        procs = files_open(HERE, path, O_WRONLY | O_APPEND, 0)
+        // Seen from inside another cgroup namespace its path begins with /.., and that isn't below this folder.
+        if path_strays(path) { c.complain(ending(named_plain("cannot open ", path), ": the cgroup isn't in this cgroup namespace"), 0); return true }
+        procs = files_open(HERE, path, O_WRONLY | O_APPEND | O_NOFOLLOW, 0)
         if !step(mut c, procs.to_i64(), named_plain("cannot open ", path), 1) { return true }
     }
     if context && !nsenter_context(mut c, home) { return true }

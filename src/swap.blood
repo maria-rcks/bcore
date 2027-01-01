@@ -473,7 +473,7 @@ priv fn swap_find(spec: [u8]) -> Option<std.bytes.Bytes> needs { Sys, std.os.Lib
         // The links have other letters as \x20.
         if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b >= 128 || std.bytes.find_byte(b"#+-.:=@_", 0, 8, b) < 8 { path.push_byte(b) } else { path.push_str("\\x"); path.push_byte(HEX_LOW.byte((b >> 4).to_u64())); path.push_byte(HEX_LOW.byte((b & 15).to_u64())) }
     }
-    if word.len() > 0 && std.bytes.find_byte(word, 0, word.len(), '/') == word.len() && cp_look(HERE, cpath(path), 0).code == 0 { return .Some(swap_path(path)) }
+    if word.len() > 0 && std.bytes.find_byte(word, 0, word.len(), '/') == word.len() && word.byte(0) != '.' && cp_look(HERE, cpath(path), 0).code == 0 { return .Some(swap_path(path)) }
     if folder.len() > 5 { return .None }
     // Without these links every disk is asked itself.
     let d = step_read(HERE, "/proc/partitions") ?? std.bytes.Bytes.new()
