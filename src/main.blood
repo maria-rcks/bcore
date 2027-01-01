@@ -10,7 +10,7 @@ priv fn truth(mut c: Ctx, status: u8) -> bool needs { Sys, std.os.Libc } {
 }
 
 /// Every name this program answers to, with a space around each.
-priv const MAIN_NAMES: str = " [ arch b2sum base32 base64 basename basenc cat chcon chgrp chmod chown chroot cksum cmp column comm cp csplit cut date dd df dir dircolors dirname dmesg dnsdomainname domainname du echo env expand expr factor fallocate false file fmt fold funzip getopt groups head hostid hostname id install join less link ln logname ls lscpu lslocks md5sum mkdir mkfifo mknod mkswap mktemp more mountpoint mv namei nice nisdomainname nl nohup nproc nsenter numfmt od paste pathchk pinky pr printenv printf prlimit ptx pwd readlink realpath rev rm rmdir run-parts runcon script seq setpriv sha1sum sha224sum sha256sum sha384sum sha512sum shasum shred shuf sleep sort split stat stdbuf strings stty sum swapoff swapon sync sysctl tac tail tee test timeout touch tr tree true truncate tsort tty uname unexpand uniq unlink unshare unzip users vdir wc whereis which who whoami xargs xxd yes ypdomainname zcmp zdiff zegrep zfgrep zgrep zip zipinfo zless zmore "
+priv const MAIN_NAMES: str = " [ arch b2sum base32 base64 basename basenc bc cat chcon chgrp chmod chown chroot cksum cmp column comm cp csplit cut date dd df dir dircolors dirname dmesg dnsdomainname domainname du echo env expand expr factor fallocate false file fmt fold funzip getopt groups head hostid hostname id install join less link ln logname ls lscpu lslocks md5sum mkdir mkfifo mknod mkswap mktemp more mountpoint mv namei nice nisdomainname nl nohup nproc nsenter numfmt od paste pathchk pinky pr printenv printf prlimit ptx pwd readlink realpath rev rm rmdir run-parts runcon script seq setpriv sha1sum sha224sum sha256sum sha384sum sha512sum shasum shred shuf sleep sort split stat stdbuf strings stty sum swapoff swapon sync sysctl tac tail tee test timeout touch tr tree true truncate tsort tty uname unexpand uniq unlink unshare unzip users vdir wc whereis which who whoami xargs xxd yes ypdomainname zcmp zdiff zegrep zfgrep zgrep zip zipinfo zless zmore "
 
 pub fn main() -> u8 {
     provide { std.sys.Host, Sys, std.os.Libc } {
@@ -101,6 +101,7 @@ priv fn main_run(mut c: Ctx) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
         "base64" => base64(mut c)
         "basename" => basename(mut c)
         "basenc" => basenc(mut c)
+        "bc" => bc(mut c)
         "cat" => cat(mut c)
         "chcon" => chcon(mut c)
         "chgrp" => chown(mut c)

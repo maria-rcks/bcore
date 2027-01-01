@@ -290,6 +290,15 @@ def mixed(r):
     """Letters of every width between bytes that are none."""
     word = lambda: r.choice(["a", "no", "four", "some words", "tab\there", "x" * 300, "end\r\n", "\u00e9t\u00e9", "\u20ac10"])
     return b"".join(r.choice([lambda: word().encode(r.choice(["utf-8", "latin-1", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"]), "replace"), lambda: r.randbytes(r.choice([1, 2, 9])), lambda: bytes(r.choice([1, 2, 3, 4])), lambda: bytes(r.choices(range(256), k=5))])() for _ in range(r.choice([3, 30, 300, 9000])))
+def g_bc(r): return r.choice([[], [], ["-q"], ["-w"], ["-l"]]) + r.choice([[], [], [], ["missing"]]) * (r.random() < .2) + ["calc%d" % r.randrange(8)]
+def calc(r):
+    """A program for bc, where nothing runs for long."""
+    num = lambda: r.choice([lambda: str(r.randrange(20)), lambda: str(r.randrange(10 ** r.randrange(1, 40))), lambda: "%d.%0*d" % (r.randrange(10 ** r.randrange(1, 20)), r.randrange(1, 25), r.randrange(10 ** 9)), lambda: r.choice(["A", "FF", "1F.8", ".1", "Z9", "1.0", "999999999", "1000000000000000000", ".000000001"])])()
+    def ex(d):
+        if d < 1 or r.random() < .2: return num() if r.random() < .6 else r.choice(["a", "b", "x[%d]" % r.randrange(4), "last", "scale", "obase"])
+        return r.choice([lambda: ex(d - 1) + r.choice(" + ,-,*,/,%,+,*, <,>=,==,&&,||".split(",")) + ex(d - 1), lambda: "(" + ex(d - 1) + ")", lambda: " -" + ex(d - 1), lambda: "(" + ex(d - 1) + ")^" + r.choice(["2", "3", "0", "17", "1", "-2"]), lambda: "sqrt(" + ex(d - 1) + ")", lambda: r.choice(["length(", "scale("]) + ex(d - 1) + ")", lambda: r.choice(["a++", " ++b", "x[1]++", " --x[2]"]), lambda: r.choice(["f(%s)", "g(%s,x[])", "h(y[],%s)"]) % ex(d - 1)])()
+    def st(d): return r.choice([lambda: ex(3), lambda: ex(3), lambda: r.choice(["a", "b", "x[2]", "y[0]"]) + r.choice(["=", "+=", "-=", "*=", "/=", "%="]) + ex(2), lambda: "scale=%d" % r.choice([0, 1, 5, 20, 33]), lambda: r.choice(["obase=", "ibase="]) + r.choice(["A", "2", "8", "16", "A"]), lambda: 'print "t\\n",' + ex(1), lambda: '"text"', lambda: "if(%s) %s else %s" % (ex(1), st(0), st(0)) if d else "1", lambda: "for(i=0;i<3;i++){%s;if(i==1)continue;%s}" % (st(0), st(0)) if d else "2"])()
+    return "define f(x){auto a,b[];a=x/2;b[1]=a;if(x>5)return(a);return b[1]+x}\ndefine g(x,y[]){y[1]=x;return y[0]+y[1]+y[2]}\ndefine h(*y[],x){y[2]=x;y[0]+=1;return x*2}\n" + "".join(";".join(st(1) for _ in range(r.randrange(1, 4))) + "\n" for _ in range(r.randrange(1, 7))) + "quit\n"
 # Shows what a program may do once it runs, and where.
 LOOK = ["sh", "-c", "id; grep -E '^(Cap|NoNew|Seccomp:|Groups)' /proc/self/status; cat /proc/self/uid_map /proc/self/gid_map /proc/self/setgroups; ulimit -a; pwd; echo $HOME $USER; echo /proc/[0-9]* | wc -w | sed 's/^.$/few/;s/^..*[0-9]$/many/'"]
 NEIGHBOURS = []  # processes in other namespaces, for nsenter
@@ -401,6 +410,7 @@ def work(a):
             if "lscpu" in tools: machine(r, d + "/machine")
             if "dmesg" in tools: open(d + "/log", "wb").write(log_lines(r))
             if "strings" in tools: open(d + "/mixed", "wb").write(mixed(r)); os.path.lexists(d + "/sh") or os.symlink("/bin/sh", d + "/sh")
+            if "bc" in tools: [open(f"{d}/calc{k}", "w").write(calc(r)) for k in range(8)]
             if "run-parts" in tools:
                 os.mkdir(d + "/parts")
                 for f in r.sample(["a", "b_c", "10-x", "9", "B", "x.sh", ".hid", "up~", "a-b.c-d", "dir", "link", "Ab-c", "z"], r.randrange(1, 10)):
@@ -468,6 +478,9 @@ def work(a):
                 if t == "run-parts": g, o = ((x[0], x[1], x[2].replace(b"Try `", b"Try '"), *x[3:]) if isinstance(x[2], bytes) else x for x in (g, o))
                 if t == "sysctl": g, o = ((min(x[0], 1), *x[1:]) if isinstance(x[0], int) else x for x in (g, o))
                 if t == "run-parts" and full or t == "sysctl" and isinstance(g[2], bytes) and (b"unrecognized" in g[2] or b"coexist" in g[2]) or t == "whereis" and "-u" in args: continue
+                # Where in its own code a mistake was is nobody's business, nor how often it is told. And 0 has no sign here.
+                if t == "bc" and (full or g[0] == o[0] == 1): continue
+                if t == "bc": g, o = ((x[0], re.sub(rb"(^|\n)-0(?=\n)", rb"\g<1>0", x[1]), len(x[2]) > 0) if isinstance(x[1], bytes) else x for x in (g, o))
                 # Help texts are our own.
                 if all(isinstance(x[1], bytes) and (b"Usage: " in x[1][:12] or b"coreutils) " in x[1][:40] or b" (bcore)" in x[1][:40]) for x in (g, o)) or t == "hostname" and all(isinstance(x[2], bytes) and x[2][:7] == b"Usage: " for x in (g, o)): g, o = g[:1], o[:1]
                 if g != o:

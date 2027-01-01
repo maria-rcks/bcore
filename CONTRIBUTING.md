@@ -20,6 +20,7 @@ An answer has to be the original's, byte for byte: output, messages, exit status
 | `sort`, `sortargs`, `sortruns` | `sort` in memory, its options, and what doesn't fit into memory |
 | `tail`, `follow` | the end of a file, and what is added to it later |
 | `regex`, `big` | patterns for `expr`, `nl`, `csplit`, `tac` and `ptx`, and numbers of any length |
+| `bc` | its numbers, its library, and its language: lines become small steps, which are run one after the other |
 | `number.c` | numbers with a fraction |
 | `host.c` | what `hostname` asks the C library's resolver |
 | `signals.c` | how `dd` hears USR1 and an interrupt, and `csplit` what ends it |

@@ -1,10 +1,10 @@
-/// Whole numbers of any length, for `expr`.
+/// Whole numbers of any length, for `expr`, `factor` and `bc`.
 namespace bcore
 
 /// The digits are in pieces of nine, the lowest first and none for 0.
 pub struct Big { minus: bool = false, parts: Vec<u64> = [] }
 
-priv const BIG_UNIT: u64 = 1_000_000_000
+pub const BIG_UNIT: u64 = 1_000_000_000
 
 /// Digits, perhaps behind one `-`.
 pub fn Big.read(text: [u8]) -> Big {
@@ -28,7 +28,7 @@ pub fn Big.of(n: i64) -> Big {
     Big.read(text)
 }
 
-priv fn Big.tidy(mut b: Big) {
+pub fn Big.tidy(mut b: Big) {
     while b.parts.len() > 0 && b.parts[b.parts.len() - 1] == 0 { b.parts.truncate(b.parts.len() - 1) }
     if b.parts.len() == 0 { b.minus = false }
 }
@@ -128,23 +128,55 @@ pub fn big_times(a: Big, b: Big) -> Big {
 
 /// `a / b` towards 0 and what is left, which has the sign of `a`. `b` isn't 0.
 pub fn big_over(a: Big, b: Big) -> (Big, Big) {
-    let whole = Big { parts: Vec.filled(a.parts.len(), 0) }
+    let n = b.parts.len()
+    let m = a.parts.len()
+    if big_size(a, b) < 0 { return (Big {}, a.clone()) }
+    let whole = Big { parts: Vec.filled(m, 0) }
     let rest = Big {}
-    let plus = Big { parts: b.parts.clone() }
-    let k = a.parts.len()
-    while k > 0 {
-        k -= 1
-        let _ = rest.parts.insert(0, a.parts[k]) ?? ()
-        rest.tidy()
-        // The largest number that `b` can be taken away so many times.
-        let lo: u64 = 0
-        let hi: u64 = BIG_UNIT - 1
-        while lo < hi {
-            let mid = (lo + hi + 1) / 2
-            if big_size(big_times(plus, Big { parts: [mid] }), rest) <= 0 { lo = mid } else { hi = mid - 1 }
+    if n == 1 {
+        let over: u64 = 0
+        let k = m
+        while k > 0 { k -= 1; let v = over * BIG_UNIT + a.parts[k]; whole.parts[k] = v / b.parts[0]; over = v % b.parts[0] }
+        rest.parts.push(over)
+    } else {
+        // As one divides on paper. Both are made larger first, so that the first piece of `b` tells almost exactly how often it goes in.
+        let by = BIG_UNIT / (b.parts[n - 1] + 1)
+        let u: Vec<u64> = Vec.with_capacity(m + 1)
+        let v: Vec<u64> = Vec.with_capacity(n)
+        let over: u64 = 0
+        for x in a.parts { let y = x * by + over; u.push(y % BIG_UNIT); over = y / BIG_UNIT }
+        u.push(over)
+        over = 0
+        for x in b.parts { let y = x * by + over; v.push(y % BIG_UNIT); over = y / BIG_UNIT }
+        let first = v[n - 1]
+        let second = v[n - 2]
+        let j = m - n + 1
+        while j > 0 {
+            j -= 1
+            let high = u[j + n] * BIG_UNIT + u[j + n - 1]
+            let q = high / first
+            let r = high % first
+            while r < BIG_UNIT && (q >= BIG_UNIT || q * second > r * BIG_UNIT + u[j + n - 2]) { q -= 1; r += first }
+            let owed: u64 = 0
+            for i in 0..n {
+                let y = q * v[i] + owed
+                let low = y % BIG_UNIT
+                owed = y / BIG_UNIT
+                if u[i + j] < low { u[i + j] = u[i + j] + BIG_UNIT - low; owed += 1 } else { u[i + j] = u[i + j] - low }
+            }
+            if u[j + n] < owed {
+                // Once too often, which is rare: one goes back.
+                q -= 1
+                let back: u64 = 0
+                for i in 0..n { let y = u[i + j] + v[i] + back; u[i + j] = y % BIG_UNIT; back = y / BIG_UNIT }
+                u[j + n] = (u[j + n] + BIG_UNIT + back - owed) % BIG_UNIT
+            } else { u[j + n] = u[j + n] - owed }
+            whole.parts[j] = q
         }
-        whole.parts[k] = lo
-        if lo > 0 { rest = big_add(rest, big_times(plus, Big { parts: [lo] }), true) }
+        over = 0
+        let k = n
+        rest.parts = Vec.filled(n, 0)
+        while k > 0 { k -= 1; let y = over * BIG_UNIT + u[k]; rest.parts[k] = y / by; over = y % by }
     }
     whole.minus = a.minus != b.minus
     rest.minus = a.minus

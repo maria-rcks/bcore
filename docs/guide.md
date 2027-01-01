@@ -237,6 +237,10 @@ A copy is readable for its owner alone until it has its mode. If it can't be fin
 
 `strings FILE` shows the texts in a program or any other file, `-n 8` only longer ones, and `-t x` where they are.
 
+## Calculating
+
+`echo 'scale=20; 1/7' | bc` calculates with as many digits as you like. `bc -l` also has sines, logarithms and so on: `4*a(1)` is pi, `e(1)` is e. `obase=16; 255` prints in another base, `ibase=16; FF` reads one. `define f(n) { if (n < 2) return 1; return n * f(n-1) }` makes a function.
+
 ## Options for shell scripts
 
 `getopt` takes the options of a script apart and quotes them for the shell, with all options of util-linux's.

@@ -1,0 +1,1457 @@
+/// `bc`: a small language that calculates with numbers of any length.
+namespace bcore
+
+priv const BC_HELP: str = "Usage: bc [OPTION]... [FILE]...\nCalculate what the FILEs say, and then what standard input says.\n\n  -l, --mathlib  with s, c, a, l, e and j: sine, cosine, arctangent, logarithm, exponential and Bessel function, and 20 digits behind the point\n  -q, --quiet  no welcome; -i, --interactive  as on a terminal\n  -s, --standard  only what POSIX has; -w, --warn  tell what it hasn't\n\nscale is how many digits a division gives, ibase and obase are the bases of numbers that are read and printed, and last or . is the last one printed.\nsqrt(x), length(x), scale(x) and read() are there. define f(x) { auto y; y = x * 2; return y } makes a function.\n"
+
+priv const BC_LIMITS: str = "BC_BASE_MAX     = 2147483647\nBC_DIM_MAX      = 16777215\nBC_SCALE_MAX    = 2147483647\nBC_STRING_MAX   = 2147483647\nMAX Exponent    = 9223372036854775807\nNumber of vars  = 32767\n"
+priv const BC_WARRANTY: str = "\nbc (bcore)\n\nThis program comes without any warranty, as its license says.\n\n"
+
+priv const BC_MOST: u64 = 2147483647
+priv const BC_DIM: u64 = 16777215
+/// Below this a number is kept in 64 bits.
+priv const NUM_SMALL: i64 = 1_000_000_000_000_000_000
+priv const NUM_TENS: [i64; 19] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000]
+
+// Numbers.
+
+/// A whole number and how many of its digits are behind the point. Only a long one is in pieces, and then `n` doesn't count.
+pub struct Num { n: i64 = 0, parts: Vec<u64> = [], minus: bool = false, scale: u64 = 0 }
+
+priv fn num_of(n: i64, scale: u64) -> Num {
+    if n < NUM_SMALL && n > 0 - NUM_SMALL { Num { n, scale } } else { let minus = n < 0; let v = (if minus { 0 - n } else { n }).to_u64(); Num { parts: [v % BIG_UNIT, v / BIG_UNIT % BIG_UNIT, v / BIG_UNIT / BIG_UNIT], minus, scale } }
+}
+
+priv fn num_long(move b: Big, scale: u64) -> Num {
+    if b.parts.len() > 2 { return Num { parts: b.parts.clone(), minus: b.minus, scale } }
+    let v = (if b.parts.len() > 1 { b.parts[1] * BIG_UNIT } else { 0 }) + (if b.parts.len() > 0 { b.parts[0] } else { 0 })
+    Num { n: if b.minus { 0 - v.to_i64() } else { v.to_i64() }, scale }
+}
+
+priv fn Num.long(a: Num) -> Big {
+    if a.parts.len() > 0 { return Big { minus: a.minus, parts: a.parts.clone() } }
+    let v = (if a.n < 0 { 0 - a.n } else { a.n }).to_u64()
+    let b = Big { minus: a.n < 0 }
+    while v > 0 { b.parts.push(v % BIG_UNIT); v /= BIG_UNIT }
+    b
+}
+
+priv fn Num.nothing(a: Num) -> bool { a.parts.len() == 0 && a.n == 0 }
+priv fn Num.below(a: Num) -> bool { if a.parts.len() > 0 { a.minus } else { a.n < 0 } }
+priv fn Num.turned(a: Num) -> Num { if a.parts.len() > 0 { Num { parts: a.parts.clone(), minus: !a.minus, scale: a.scale } } else { Num { n: 0 - a.n, scale: a.scale } } }
+
+/// `b` times ten to the power of `k`.
+priv fn big_up(b: Big, k: u64) -> Big {
+    if b.parts.len() == 0 { return Big {} }
+    let r = Big { minus: b.minus, parts: Vec.with_capacity(b.parts.len() + k / 9 + 1) }
+    for _ in 0..k / 9 { r.parts.push(0) }
+    let by = NUM_TENS[k % 9].to_u64()
+    let over: u64 = 0
+    for p in b.parts { let v = p * by + over; r.parts.push(v % BIG_UNIT); over = v / BIG_UNIT }
+    if over > 0 { r.parts.push(over) }
+    r
+}
+
+/// `b` without its last `k` digits.
+priv fn big_down(b: Big, k: u64) -> Big {
+    let skip = k / 9
+    let r = Big { minus: b.minus }
+    if skip >= b.parts.len() { return Big {} }
+    let by = NUM_TENS[k % 9].to_u64()
+    for i in skip..b.parts.len() { r.parts.push(b.parts[i] / by + (if i + 1 < b.parts.len() { b.parts[i + 1] % by * (BIG_UNIT / by) } else { 0 })) }
+    r.tidy()
+    r
+}
+
+/// The same number with `scale` digits behind the point. What is too much is cut off.
+priv fn Num.at(a: Num, scale: u64) -> Num {
+    if a.scale == scale { return a.clone() }
+    if a.scale > scale {
+        let k = a.scale - scale
+        if a.parts.len() == 0 { return Num { n: if k > 18 { 0 } else { a.n / NUM_TENS[k] }, scale } }
+        return num_long(big_down(a.long(), k), scale)
+    }
+    let k = scale - a.scale
+    if a.parts.len() == 0 { if a.n == 0 { return Num { scale } }; if k < 19 && a.n < NUM_SMALL / NUM_TENS[k] && a.n > 0 - NUM_SMALL / NUM_TENS[k] { return Num { n: a.n * NUM_TENS[k], scale } } }
+    num_long(big_up(a.long(), k), scale)
+}
+
+/// `a + b`, or `a - b` with `less`.
+priv fn num_add(a: Num, b: Num, less: bool) -> Num {
+    if a.scale != b.scale { let s = if a.scale > b.scale { a.scale } else { b.scale }; return num_add(a.at(s), b.at(s), less) }
+    if a.parts.len() == 0 && b.parts.len() == 0 { return num_of(if less { a.n - b.n } else { a.n + b.n }, a.scale) }
+    num_long(big_add(a.long(), b.long(), less), a.scale)
+}
+
+priv fn num_order(a: Num, b: Num) -> i64 {
+    if a.scale != b.scale { let s = if a.scale > b.scale { a.scale } else { b.scale }; return num_order(a.at(s), b.at(s)) }
+    if a.parts.len() == 0 && b.parts.len() == 0 { return if a.n < b.n { -1 } else if a.n > b.n { 1 } else { 0 } }
+    big_order(a.long(), b.long())
+}
+
+/// `a * b` with all its digits.
+priv fn num_whole(a: Num, b: Num) -> Num {
+    let scale = a.scale + b.scale
+    if a.parts.len() == 0 && b.parts.len() == 0 && a.n < 1000000000 && a.n > -1000000000 && b.n < 1000000000 && b.n > -1000000000 { return Num { n: a.n * b.n, scale } }
+    num_long(big_times(a.long(), b.long()), scale)
+}
+
+priv fn num_times(a: Num, b: Num, scale: u64) -> Num {
+    let r = num_whole(a, b)
+    if r.scale > scale { r.at(scale) } else { r }
+}
+
+/// `a / b` with `scale` digits. `b` isn't 0.
+priv fn num_over(a: Num, b: Num, scale: u64) -> Num {
+    let up = scale + b.scale
+    if up >= a.scale {
+        let k = up - a.scale
+        if k < 19 && a.parts.len() == 0 && b.parts.len() == 0 && a.n < NUM_SMALL / NUM_TENS[k] && a.n > 0 - NUM_SMALL / NUM_TENS[k] { return Num { n: a.n * NUM_TENS[k] / b.n, scale } }
+        let (w, _) = big_over(big_up(a.long(), k), b.long()); return num_long(move w, scale)
+    }
+    let (w, _) = big_over(a.long(), big_up(b.long(), a.scale - up))
+    num_long(move w, scale)
+}
+
+priv fn num_root(a: Num, scale: u64) -> Num {
+    if a.nothing() { return Num {} }
+    let b = a.at(2 * scale).long()
+    // From above, by Newton's way: it comes down until it is the largest whole number whose square isn't more.
+    let x = big_up(Big { parts: [1] }, (b.parts.len() * 9 + 1) / 2 + 1)
+    loop {
+        let y = big_over(big_add(x, big_over(b, x).0, false), Big { parts: [2] }).0
+        if big_order(y, x) >= 0 { break }
+        x = move y
+    }
+    num_long(move x, scale)
+}
+
+/// A whole power, with `scale` digits at most.
+priv fn num_power(a: Num, n: u64, scale: u64) -> Num {
+    let r = num_of(1, 0)
+    let by = a.clone()
+    // How many digits are kept on the way: enough that what is cut off can't be seen in those that are wanted.
+    let heads = num_digits(a)
+    let spare = scale + 12 + (if heads > 64 { heads } else { 1 }) * 2
+    let whole = a.scale * n < 20000
+    if !whole {
+        // Before the point it gets longer with every step, and a mistake grows with it.
+        let long = if num_order(a, num_of(1, 0)) > 0 || num_order(a, num_of(-1, 0)) < 0 { heads * n } else { 0 }
+        spare += if long < 1 << 24 { long } else { 1 << 24 }
+    }
+    let k = n
+    while k > 0 {
+        if k & 1 == 1 { r = if whole { num_whole(r, by) } else { num_times(r, by, spare) } }
+        k >>= 1
+        if k > 0 { by = if whole { num_whole(by, by) } else { num_times(by, by, spare) } }
+    }
+    if r.scale > scale { r.at(scale) } else { r }
+}
+
+/// How many digits there are in front of the point, at least 1.
+priv fn num_digits(a: Num) -> u64 { let d = num_text(a); if d.len() > a.scale { d.len() - a.scale } else { 1 } }
+
+/// All digits, without sign and point.
+priv fn num_text(a: Num) -> std.bytes.Bytes {
+    let b = if a.parts.len() > 0 { Big { parts: a.parts.clone() }.show() } else { let t = std.bytes.Bytes.new(); t.push_u64((if a.n < 0 { 0 - a.n } else { a.n }).to_u64()); t }
+    b
+}
+
+/// The number in front of the point if it fits.
+priv fn Num.near(a: Num) -> i64 { let b = a.at(0); if b.parts.len() > 0 { b.long().near() } else { b.n } }
+
+/// Reads digits in a base. A single one counts as what it is, and in longer numbers those that the base doesn't have count as its largest.
+priv fn num_read(d: [u8], base: u64) -> Num {
+    let point = std.bytes.find_byte(d, 0, d.len(), '.')
+    let scale = if point < d.len() { d.len() - point - 1 } else { 0 }
+    // One digit in front of the point counts as what it is, whatever the base.
+    let alone = point == 1
+    if base == 10 && !(alone && bc_digit(d[0]) > 9) {
+        let small: i64 = 0
+        let plain = std.bytes.Bytes.new()
+        for b in d { if b == '.' { continue }; let v = bc_digit(b); if v > 9 { v = 9 }; if plain.len() > 0 || v > 0 { plain.push_byte('0' + v.to_u8()) }; if plain.len() < 19 { small = small * 10 + v.to_i64() } }
+        return if plain.len() < 19 { Num { n: small, scale } } else { num_long(Big.read(plain), scale) }
+    }
+    let whole = Big {}
+    let by = Big { parts: [base] }
+    let unit = Big { parts: [1] }
+    for i in 0..d.len() {
+        if d[i] == '.' { continue }
+        let v = bc_digit(d[i]).to_u64()
+        if v >= base && !(alone && i == 0) { v = base - 1 }
+        whole = big_times(whole, by)
+        if v > 0 { whole = big_add(whole, Big { parts: [v] }, false) }
+        if i > point { unit = big_times(unit, by) }
+    }
+    if scale == 0 { return num_long(move whole, 0) }
+    let (w, _) = big_over(big_up(whole, scale), unit)
+    num_long(move w, scale)
+}
+
+priv fn bc_digit(b: u8) -> u32 { if b >= '0' && b <= '9' { (b - '0').to_u32() } else { (b - 'A').to_u32() + 10 } }
+
+// The library.
+
+/// Adds up a series that begins with `t` until what comes is nothing. From one term to the next it is times `by`, and over 2 * 3, 4 * 5 and so on for
+/// 's', over 1 * 2, 3 * 4 for 'c', over 1, 2, 3 for 'e', over k * (k + n) for 'j'. For 'a' it is only times `by`, and each counts over 3, 5, 7.
+/// With `turns` every second one is taken away.
+priv fn math_sum(first: Num, by: Num, p: u64, kind: u8, n: i64, turns: bool) -> Num {
+    let t = first.clone()
+    let sum = first.clone()
+    let k: i64 = if kind == 's' || kind == 'a' { 1 } else { 0 }
+    let less = false
+    loop {
+        k += if kind == 'e' || kind == 'j' { 1 } else { 2 }
+        t = num_times(t, by, p)
+        let d = num_of(if kind == 'e' || kind == 'a' { k } else if kind == 'j' { k * (k + n) } else { k * (k - 1) }, 0)
+        if kind != 'a' { t = num_over(t, d, p) }
+        if t.nothing() { return sum }
+        less = turns && !less
+        sum = num_add(sum, if kind == 'a' { num_over(t, d, p) } else { t.clone() }, less)
+        continue()
+    }
+}
+
+/// The ratio of a circle, with `s` digits.
+priv fn math_pi(mut m: BcMath, s: u64) -> Num {
+    if m.pi.scale >= s && m.pi.scale > 0 { return m.pi.at(s) }
+    let p = s + 12
+    let a = math_near(num_of(5, 0), p)
+    let b = math_near(num_of(239, 0), p)
+    m.pi = num_add(num_whole(a, num_of(16, 0)), num_whole(b, num_of(4, 0)), true).at(s)
+    m.pi.clone()
+}
+
+/// The arctangent of `1 / n`.
+priv fn math_near(n: Num, p: u64) -> Num { let t = num_over(num_of(1, 0), n, p); math_sum(t, num_over(t, n, p), p, 'a', 0, true) }
+
+pub struct BcMath { pi: Num = Num {} }
+
+priv fn math_exp(x: Num, s: u64) -> Num {
+    if x.nothing() { return num_of(1, 0).at(s) }
+    let minus = x.below()
+    let y = if minus { x.turned() } else { x.clone() }
+    // So many digits the result has in front of the point, or zeros behind it.
+    let long = y.near().to_u64() * 4343 / 10000 + 1
+    if minus && long > s + 1 { return Num { scale: s } }
+    let halves: u64 = 0
+    let p = s + long + 12
+    while num_order(y, Num { n: 1, scale: 2 }) > 0 { y = num_over(y, num_of(2, 0), y.scale + 1); halves += 1 }
+    p += halves / 3 + 1
+    y = y.at(p)
+    let sum = math_sum(num_of(1, 0), y, p, 'e', 0, false)
+    for _ in 0..halves { sum = num_times(sum, sum, p) }
+    if minus { num_over(num_of(1, 0), sum, s) } else { sum.at(s) }
+}
+
+priv fn math_log(x: Num, s: u64) -> Num {
+    let one = num_of(1, 0)
+    if x.below() || x.nothing() { return num_over(num_add(one, num_long(big_up(Big { parts: [1] }, s), 0), true), one, s) }
+    if num_order(x, one) == 0 { return Num {} }
+    let p = s + 20 + num_digits(x) / 64
+    let y = if x.scale > p { x.clone() } else { x.at(p) }
+    // A very small one has zeros behind the point, which are no digits to count with.
+    let lost = if num_order(x, one) < 0 { let d = num_text(x).len(); if x.scale > d { x.scale - d } else { 0 } } else { 0 }
+    p += lost
+    let twice: u64 = 0
+    while num_order(y, Num { n: 11, scale: 1 }) > 0 || num_order(y, Num { n: 9, scale: 1 }) < 0 { y = num_root(y, p); twice += 1 }
+    let z = num_over(num_add(y, one, true), num_add(y, one, false), p)
+    let sum = math_sum(z, num_times(z, z, p), p, 'a', 0, false)
+    num_whole(sum, num_power(num_of(2, 0), twice + 1, 0)).at(s)
+}
+
+/// The sine, or with `quarter` 1 the cosine.
+priv fn math_sine(mut m: BcMath, x: Num, quarter: i64, s: u64) -> Num {
+    if x.nothing() { return if quarter == 1 { num_of(1, 0).at(s) } else { Num {} } }
+    let p = s + 12
+    let y = x.clone()
+    let turns = quarter
+    if num_order(x, Num { n: 7, scale: 1 }) > 0 || num_order(x, Num { n: -7, scale: 1 }) < 0 {
+        // Whole quarters of a circle go off first.
+        let half = num_over(math_pi(mut m, p + num_digits(x) + 2), num_of(2, 0), p + num_digits(x) + 2)
+        let n = num_over(num_add(x, num_over(half, num_of(if x.below() { -2 } else { 2 }, 0), half.scale), false), half, 0)
+        y = num_add(x, num_whole(n, half), true)
+        let four = num_of(4, 0)
+        turns += num_add(n, num_whole(num_over(n, four, 0), four), true).near() + 4
+    }
+    turns %= 4
+    y = y.at(p)
+    let even = turns % 2 == 1
+    let sum = math_sum(if even { num_of(1, 0).at(p) } else { y.clone() }, num_times(y, y, p), p, if even { 'c' } else { 's' }, 0, true)
+    (if turns >= 2 { sum.turned() } else { sum }).at(s)
+}
+
+priv fn math_arc(mut m: BcMath, x: Num, s: u64) -> Num {
+    if x.nothing() { return Num {} }
+    if x.below() { return math_arc(mut m, x.turned(), s).turned() }
+    let one = num_of(1, 0)
+    let p = s + 15
+    let turn = num_order(x, one)
+    if turn == 0 { return num_over(math_pi(mut m, p), num_of(4, 0), s) }
+    let y = if turn > 0 { num_over(one, x, p) } else { x.at(p) }
+    let twice: u64 = 0
+    while num_order(y, Num { n: 5, scale: 2 }) > 0 { y = num_over(y, num_add(one, num_root(num_add(one, num_times(y, y, p), false), p), false), p); twice += 1 }
+    let sum = math_sum(y, num_times(y, y, p), p, 'a', 0, true)
+    sum = num_whole(sum, num_power(num_of(2, 0), twice, 0))
+    if turn > 0 { sum = num_add(num_over(math_pi(mut m, p), num_of(2, 0), p), sum, true) }
+    sum.at(s)
+}
+
+/// The Bessel function of a whole order.
+priv fn math_bessel(order: Num, x: Num, s: u64) -> Num {
+    let n = order.near()
+    let minus = n < 0 && n % 2 != 0
+    if n < 0 { n = 0 - n }
+    if x.nothing() { return if n == 0 { num_of(1, 0).at(s) } else { Num {} } }
+    // Large terms take each other away, so more digits are needed than are left at the end.
+    let size = x.near()
+    let p = s + 15 + (if size < 0 { 0 - size } else { size }).to_u64() * 4343 / 10000
+    let half = num_over(x, num_of(2, 0), if x.scale + 1 > p { x.scale + 1 } else { p })
+    let t = num_of(1, 0)
+    for k in 1..n + 1 { t = num_over(num_times(t, half, p), num_of(k, 0), p); if t.nothing() { return Num { scale: s } } }
+    let sum = math_sum(t, num_times(half, half, p), p, 'j', n, true)
+    (if minus { sum.turned() } else { sum }).at(s)
+}
+
+// The language.
+
+/// One step: what to do, and with what.
+@derive(Copy)
+pub struct BcStep { what: BcDo, a: u64 = 0 }
+
+@derive(Copy, Eq)
+pub enum BcDo {
+    Const, Get, Set, GetAt, SetAt, GetOwn, SetOwn, Step, StepAt, StepOwn, Again, Drop
+    Add, Less, Times, Over, Rest, Power, Turn, Not, Truth
+    Below, Most, Above, Least, Same, Other
+    Go, IfNot, IfNotKeep, IfKeep
+    Show, ShowBare, Text, Call, Return, Halt, Root, Length, Scale, Read
+}
+
+/// A number as it was written, and what it is in the base `base`, which is 0 if that isn't known yet.
+pub struct BcConst { text: std.bytes.Bytes, base: u64 = 0, value: Num = Num {} }
+
+/// A name of a function's own, for a number or for an array. One that is `shared` is the array of the caller itself.
+@derive(Copy, Eq)
+pub struct BcName { id: u64, array: bool = false, shared: bool = false }
+
+pub struct BcCode { steps: Vec<BcStep> = [], names: Vec<BcName> = [], given: u64 = 0, empty: bool = false }
+
+pub struct BcSaved { name: BcName, value: Num = Num {}, slot: u64 = 0 }
+
+pub struct BcFrame { code: u64, at: u64, base: u64, saved: u64, height: u64, slots: Vec<u64> = [] }
+
+/// A call: which function, and for each value whether it is an array.
+pub struct BcCall { id: u64, arrays: Vec<bool> }
+
+@derive(Copy, Eq)
+pub enum BcKind { End, Line, Number, Name, Text, Sign, Word, Assign }
+
+pub struct BcToken { kind: BcKind = .End, text: std.bytes.Bytes = std.bytes.Bytes.new(), sign: u8 = 0 }
+
+/// What an expression turned out to be.
+@derive(Copy, Eq)
+pub enum BcEx { Value, Assigned, Empty, Compared }
+
+/// Why reading or running stops: a mistake that was told, or the end of all.
+pub struct BcStop { ends: bool = false }
+
+pub struct Bc {
+    fd: i32 = 0, name: std.bytes.Bytes, buf: std.bytes.Bytes = std.bytes.Bytes.new(), at: u64 = 0, ended: bool = false, line: u64 = 1
+    input: std.bytes.Bytes = std.bytes.Bytes.new(), input_at: u64 = 0, input_ended: bool = false
+    now: BcToken = BcToken {}, wrong: bool = false, strict: u8 = 0
+    called: Vec<std.bytes.Bytes> = [], values: Vec<Num> = [], arrays: Vec<u64> = [], slots: Vec<Vec<Vec<Num>>> = [], free: Vec<u64> = []
+    codes: Vec<BcCode> = [], of: Vec<u64> = [], consts: Vec<BcConst> = [], texts: Vec<std.bytes.Bytes> = [], calls: Vec<BcCall> = []
+    /// The code that is being written, whether that is inside of a function, and the loops around it: where to go to end one or to go on.
+    code: BcCode = BcCode {}, inside: bool = false, bare: bool = false, ends: Vec<Vec<u64>> = [], nexts: Vec<Vec<u64>> = [], deep: u64 = 0
+    stack: Vec<Num> = [], frames: Vec<BcFrame> = [], saved: Vec<BcSaved> = []
+    scale: u64 = 0, ibase: u64 = 10, obase: u64 = 10, last: Num = Num {}, column: u64 = 0, width: u64 = 70, math: BcMath = BcMath {}, tty: bool = false
+}
+
+priv const BC_WORDS: str = " define auto if else while for break continue return print halt quit limits warranty sqrt length scale ibase obase last read void "
+/// Numbers of the functions from the library stand for themselves, behind all that are written.
+priv const BC_OWN: u64 = 1 << 40
+priv const BC_NONE: u64 = std.u64.MAX
+
+/// The number of a name. Each has a variable, an array and maybe a function.
+priv fn Bc.id(mut b: Bc, name: [u8]) -> u64 {
+    for k in 0..b.called.len() { if std.bytes.eq(b.called[k], name) { return k } }
+    let k = b.called.len()
+    b.called.push(own(name))
+    b.values.push(Num {})
+    b.arrays.push(BC_NONE)
+    b.of.push(BC_NONE)
+    k
+}
+
+// Messages.
+
+priv fn Bc.tell(mut b: Bc, mut c: Ctx, text: [u8]) needs { Sys, std.os.Libc } {
+    c.flush()
+    let m = b.name.clone()
+    m.push_byte(' ')
+    m.push_u64(b.line)
+    m.push_str(": ")
+    m.push_bytes(text)
+    m.push_byte('\n')
+    let _ = try write_all(2, m)
+}
+
+/// A mistake in what was read: the line isn't run.
+priv fn Bc.odd(mut b: Bc, mut c: Ctx, text: [u8]) needs { Sys, std.os.Libc } { b.wrong = true; b.tell(mut c, text) }
+
+priv fn Bc.syntax(mut b: Bc, mut c: Ctx) -> BcStop needs { Sys, std.os.Libc } { b.odd(mut c, "syntax error"); BcStop {} }
+
+/// Something that POSIX doesn't have.
+priv fn Bc.extra(mut b: Bc, mut c: Ctx, text: [u8]) needs { Sys, std.os.Libc } {
+    if b.strict == 0 { return }
+    let m = own(if b.strict == 2 { "Error: " } else { "(Warning) " })
+    m.push_bytes(text)
+    if b.strict == 2 { b.odd(mut c, m) } else { b.tell(mut c, m) }
+}
+
+/// A mistake while running, or with `mild` only a warning.
+priv fn Bc.fault(mut b: Bc, mut c: Ctx, text: [u8], mild: bool) -> BcStop needs { Sys, std.os.Libc } {
+    c.flush()
+    let m = own(if mild { "Runtime warning (func=" } else { "Runtime error (func=" })
+    let k = b.frames.len() - 1
+    if k == 0 { m.push_str("(main)") } else { for i in 0..b.of.len() { if b.of[i] == b.frames[k].code { m.push_bytes(b.called[i]); break } } }
+    m.push_str("): ")
+    m.push_bytes(text)
+    m.push_byte('\n')
+    let _ = try write_all(2, m)
+    BcStop {}
+}
+
+// Reading.
+
+/// Gets another line of what is read now. False at its end.
+priv fn Bc.more(mut b: Bc, mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    if b.fd == 0 {
+        // Standard input is shared with read().
+        if !bc_line(mut c, 0, mut b.input, mut b.input_at, mut b.input_ended, mut b.buf) { b.ended = true; return false }
+        b.at = 0
+        return true
+    }
+    if b.ended { return false }
+    b.buf.clear()
+    b.at = 0
+    let code: i32 = try { while fill_more(mut b.buf, b.fd, 65536)? > 0 { continue() }; 0 } catch { std.os.Errno { code } => code }
+    b.ended = true
+    if code != 0 { c.complain(b.name, code); c.status = 1; return false }
+    if b.buf.len() > 0 && b.buf.byte(b.buf.len() - 1) != '\n' { b.buf.push_byte('\n') }
+    b.buf.len() > 0
+}
+
+/// Puts the next line of a descriptor into `line`. What was printed is seen before it waits. A last line without an end gets one.
+priv fn bc_line(mut c: Ctx, fd: i32, mut input: std.bytes.Bytes, mut at: u64, mut ended: bool, mut line: std.bytes.Bytes) -> bool needs { Sys, std.os.Libc } {
+    line.clear()
+    let from = at
+    loop {
+        let end = std.bytes.find_byte(input, from, input.len(), '\n')
+        if end < input.len() { line.push_bytes(input.view_range(at, end + 1)); at = end + 1; return true }
+        if ended { if at >= input.len() { return false }; line.push_bytes(input.view_range(at, input.len())); line.push_byte('\n'); at = input.len(); return true }
+        input.consume(at)
+        at = 0
+        from = input.len()
+        c.flush()
+        let code: i32 = try { if fill_more(mut input, fd, 65536)? == 0 { ended = true }; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 { c.complain("read error", code); ended = true }
+        continue()
+    }
+}
+
+priv fn Bc.peek(mut b: Bc, mut c: Ctx) -> i32 needs { Sys, std.os.Libc } { if b.at >= b.buf.len() && !b.more(mut c) { return -1 }; b.buf.byte(b.at).to_i32() }
+
+/// Reads the next piece into `now`.
+priv fn Bc.step(mut b: Bc, mut c: Ctx) needs { Sys, std.os.Libc } fails { BcStop } {
+    loop {
+        let x = b.peek(mut c)
+        b.now = BcToken {}
+        if x < 0 { return }
+        let k = x.to_u8()
+        b.at += 1
+        if k == ' ' || k == '\t' { continue }
+        if k == '\n' { b.line += 1; b.now.kind = .Line; return }
+        if k == '\\' && b.at < b.buf.len() && b.buf.byte(b.at) == '\n' { b.at += 1; b.line += 1; continue }
+        if k == '#' && b.strict < 2 { while b.at < b.buf.len() && b.buf.byte(b.at) != '\n' { b.at += 1 }; continue }
+        let next: u8 = if b.at < b.buf.len() { b.buf.byte(b.at) } else { 0 }
+        if k == '/' && next == '*' {
+            b.at += 1
+            let star = false
+            loop {
+                let y = b.peek(mut c)
+                if y < 0 { c.flush(); let _ = try write_all(2, "EOF encountered in a comment.\n"); b.odd(mut c, "syntax error"); return }
+                b.at += 1
+                if y == 10 { b.line += 1 }
+                if star && y == 47 { break }
+                star = y == 42
+            }
+            continue
+        }
+        if k == '"' {
+            b.now.kind = .Text
+            loop {
+                let y = b.peek(mut c)
+                if y < 0 { b.odd(mut c, "illegal character: \""); b.now = BcToken {}; return }
+                b.at += 1
+                if y == 34 { return }
+                if y == 10 { b.line += 1 }
+                b.now.text.push_byte(y.to_u8())
+            }
+        }
+        if k >= 'a' && k <= 'z' {
+            b.at -= 1
+            let d = b.now.text.clone()
+            while b.at < b.buf.len() { let y = b.buf.byte(b.at); if y >= 'a' && y <= 'z' || y >= '0' && y <= '9' || y == '_' { d.push_byte(y); b.at += 1 } else { break } }
+            b.now.text = d.clone()
+            b.now.kind = if d.len() > 1 && main_named(BC_WORDS, d) { .Word } else { .Name }
+            if b.now.kind == .Word && std.bytes.eq(d, b"quit") { c.flush(); fail BcStop { ends: true } }
+            if b.now.kind == .Name && d.len() > 1 && b.strict > 0 { let m = own(b"multiple letter name - "); m.push_bytes(d); b.extra(mut c, m) }
+            return
+        }
+        let digit = k >= '0' && k <= '9' || k >= 'A' && k <= 'Z'
+        if digit || k == '.' && (next >= '0' && next <= '9' || next >= 'A' && next <= 'Z') {
+            b.now.kind = .Number
+            b.at -= 1
+            let point = false
+            loop {
+                let y: u8 = if b.at < b.buf.len() { b.buf.byte(b.at) } else { 0 }
+                if y == '.' && !point { point = true } else if y == '\\' && b.at + 1 < b.buf.len() && b.buf.byte(b.at + 1) == '\n' {
+                    // A long number goes on in the next line.
+                    b.at += 2
+                    b.line += 1
+                    if b.peek(mut c) < 0 { return }
+                    continue
+                } else if !(y >= '0' && y <= '9' || y >= 'A' && y <= 'Z') { break }
+                b.now.text.push_byte(y)
+                b.at += 1
+                if b.strict > 0 && y > 'F' { b.extra(mut c, "Non-standard base in numeric constant") }
+            }
+            return
+        }
+        b.now.sign = k
+        b.now.kind = .Sign
+        if next == '=' && std.bytes.find_byte("+-*/%^", 0, 6, k) < 6 { b.at += 1; b.now.kind = .Assign; return }
+        // Signs of two letters have a letter of their own.
+        if next == '=' && (k == '=' || k == '<' || k == '>' || k == '!') { b.at += 1; b.now.sign = match k { '=' => 'e', '<' => 'l', '>' => 'g', _ => 'n' }; return }
+        if k == next && (k == '+' || k == '-' || k == '&') || k == '|' && next == '|' { b.at += 1; b.now.sign = match k { '+' => 'i', '-' => 'd', '&' => 'a', _ => 'o' }; return }
+        if k == '=' { b.now.kind = .Assign; return }
+        if std.bytes.find_byte("+-*/%^()[]{},;<>!.&", 0, 19, k) < 19 { return }
+        let m = own(b"illegal character: ")
+        if k < 32 || k == 127 { m.push_byte('^'); m.push_byte(k ^ 64) } else if k > 127 { quote_code(mut m, k) } else { m.push_byte(k) }
+        b.odd(mut c, m)
+        continue()
+    }
+}
+
+priv fn Bc.sign(b: Bc, k: u8) -> bool { b.now.kind == .Sign && b.now.sign == k }
+priv fn Bc.word(b: Bc, w: str) -> bool { b.now.kind == .Word && std.bytes.eq(b.now.text, w) }
+
+/// Goes past a sign that has to be here.
+priv fn Bc.need(mut b: Bc, mut c: Ctx, k: u8) needs { Sys, std.os.Libc } fails { BcStop } { if !b.sign(k) { fail b.syntax(mut c) }; b.step(mut c)? }
+
+priv fn Bc.do_(mut b: Bc, what: BcDo, a: u64) -> u64 { b.code.steps.push(BcStep { what, a }); b.code.steps.len() - 1 }
+
+/// A step that was written before it was known where it leads to.
+priv fn Bc.here(mut b: Bc, k: u64) { b.code.steps[k].a = b.code.steps.len() }
+
+/// A value is needed, and a function without one gives none.
+priv fn Bc.full(mut b: Bc, mut c: Ctx, x: BcEx, text: str) needs { Sys, std.os.Libc } { if x == .Empty { b.odd(mut c, text) } }
+
+priv fn Bc.expr(mut b: Bc, mut c: Ctx) -> BcEx needs { Sys, std.os.Libc } fails { BcStop } {
+    b.deep += 1
+    if b.deep > 2000 { b.deep = 0; b.odd(mut c, "too many brackets inside of each other"); fail BcStop {} }
+    let x = b.both(mut c)?
+    while b.sign('o') {
+        b.extra(mut c, "|| operator")
+        b.step(mut c)?
+        b.full(mut c, x, "void expression with ||")
+        let _ = b.do_(.Truth, 0)
+        let k = b.do_(.IfKeep, 0)
+        let _ = b.do_(.Drop, 0)
+        let y = b.both(mut c)?
+        b.full(mut c, y, "void expression with ||")
+        let _ = b.do_(.Truth, 0)
+        b.here(k)
+        x = .Value
+    }
+    b.deep -= 1
+    x
+}
+
+priv fn Bc.both(mut b: Bc, mut c: Ctx) -> BcEx needs { Sys, std.os.Libc } fails { BcStop } {
+    let x = b.compare(mut c)?
+    while b.sign('a') {
+        b.extra(mut c, "&& operator")
+        b.step(mut c)?
+        b.full(mut c, x, "void expression with &&")
+        // A number that is 0 is the result, with the digits that it has.
+        let k = b.do_(.IfNotKeep, 0)
+        let _ = b.do_(.Drop, 0)
+        let y = b.compare(mut c)?
+        b.full(mut c, y, "void expression with &&")
+        let j = b.do_(.IfNotKeep, 0)
+        let _ = b.do_(.Truth, 0)
+        b.here(j)
+        b.here(k)
+        x = .Value
+    }
+    x
+}
+
+priv fn Bc.compare(mut b: Bc, mut c: Ctx) -> BcEx needs { Sys, std.os.Libc } fails { BcStop } {
+    let x = b.sum(mut c)?
+    while b.now.kind == .Sign {
+        let what: BcDo = match b.now.sign { '<' => .Below, 'l' => .Most, '>' => .Above, 'g' => .Least, 'e' => .Same, 'n' => .Other, _ => .Halt }
+        if what == .Halt { break }
+        b.step(mut c)?
+        let y = b.sum(mut c)?
+        if x == .Empty || y == .Empty { b.odd(mut c, "void expression with comparison") }
+        let _ = b.do_(what, 0)
+        x = .Compared
+    }
+    x
+}
+
+priv fn Bc.sum(mut b: Bc, mut c: Ctx) -> BcEx needs { Sys, std.os.Libc } fails { BcStop } {
+    let x = b.product(mut c)?
+    while b.sign('+') || b.sign('-') {
+        let what: BcDo = if b.now.sign == '+' { .Add } else { .Less }
+        b.step(mut c)?
+        let y = b.product(mut c)?
+        if x == .Empty || y == .Empty { b.odd(mut c, if what == .Add { "void expression with +" } else { "void expression with -" }) }
+        let _ = b.do_(what, 0)
+        x = .Value
+    }
+    x
+}
+
+priv fn Bc.product(mut b: Bc, mut c: Ctx) -> BcEx needs { Sys, std.os.Libc } fails { BcStop } {
+    let x = b.power(mut c)?
+    while b.sign('*') || b.sign('/') || b.sign('%') {
+        let what: BcDo = if b.now.sign == '*' { .Times } else if b.now.sign == '/' { .Over } else { .Rest }
+        b.step(mut c)?
+        let y = b.power(mut c)?
+        if x == .Empty || y == .Empty { b.odd(mut c, "void expression with * or / or %") }
+        let _ = b.do_(what, 0)
+        x = .Value
+    }
+    x
+}
+
+priv fn Bc.power(mut b: Bc, mut c: Ctx) -> BcEx needs { Sys, std.os.Libc } fails { BcStop } {
+    let x = b.single(mut c)?
+    if !b.sign('^') { return x }
+    b.step(mut c)?
+    b.deep += 1
+    if b.deep > 2000 { b.deep = 0; b.odd(mut c, "too many powers inside of each other"); fail BcStop {} }
+    let y = b.power(mut c)?
+    b.deep -= 1
+    if x == .Empty || y == .Empty { b.odd(mut c, "void expression with ^") }
+    let _ = b.do_(.Power, 0)
+    .Value
+}
+
+/// What can be assigned to: a variable, a place in an array whose number is on the stack by then, or one of the special ones.
+@derive(Copy, Eq)
+pub enum BcPlace { Plain, At, Own }
+
+/// Reads such a place, where its name is known to begin one.
+priv fn Bc.place(mut b: Bc, mut c: Ctx) -> Option<(BcPlace, u64)> needs { Sys, std.os.Libc } fails { BcStop } {
+    if b.sign('.') { b.extra(mut c, "Last variable"); b.step(mut c)?; return .Some((.Own, 3)) }
+    if b.now.kind == .Word {
+        let k: u64 = if b.word("scale") { 0 } else if b.word("ibase") { 1 } else if b.word("obase") { 2 } else if b.word("last") { 3 } else { return .None }
+        if k == 3 { b.extra(mut c, "Last variable") }
+        b.step(mut c)?
+        return .Some((.Own, k))
+    }
+    if b.now.kind != .Name { return .None }
+    let id = b.id(b.now.text.clone())
+    b.step(mut c)?
+    if !b.sign('[') { return .Some((.Plain, id)) }
+    b.step(mut c)?
+    let x = b.expr(mut c)?
+    b.full(mut c, x, "void expression as subscript")
+    b.need(mut c, ']')?
+    .Some((.At, id))
+}
+
+/// The steps to get or set a place.
+priv fn Bc.reach(mut b: Bc, p: (BcPlace, u64), set: bool) {
+    let what: BcDo = match p.0 { .Plain => if set { .Set } else { .Get }, .At => if set { .SetAt } else { .GetAt }, .Own => if set { .SetOwn } else { .GetOwn } }
+    let _ = b.do_(what, p.1)
+}
+
+/// One more or less, before or after it is taken: in `a` is the place times 4, 1 for less and 2 for after.
+priv fn Bc.count(mut b: Bc, p: (BcPlace, u64), how: u64) { let what: BcDo = match p.0 { .Plain => .Step, .At => .StepAt, .Own => .StepOwn }; let _ = b.do_(what, p.1 * 4 + how) }
+
+priv fn Bc.single(mut b: Bc, mut c: Ctx) -> BcEx needs { Sys, std.os.Libc } fails { BcStop } {
+    if b.sign('-') {
+        b.step(mut c)?
+        b.deep += 1
+        if b.deep > 2000 { b.deep = 0; b.odd(mut c, "too many signs"); fail BcStop {} }
+        let x = b.single(mut c)?
+        b.deep -= 1
+        b.full(mut c, x, "void expression with -")
+        let _ = b.do_(.Turn, 0)
+        return .Value
+    }
+    if b.sign('!') {
+        b.step(mut c)?
+        b.deep += 1
+        if b.deep > 2000 { b.deep = 0; b.odd(mut c, "too many signs"); fail BcStop {} }
+        // It takes in all up to the next && or ||.
+        let x = b.compare(mut c)?
+        b.deep -= 1
+        b.extra(mut c, "! operator")
+        b.full(mut c, x, "void expression with !")
+        let _ = b.do_(.Not, 0)
+        return .Value
+    }
+    if b.sign('i') || b.sign('d') {
+        let how: u64 = if b.now.sign == 'd' { 1 } else { 0 }
+        b.step(mut c)?
+        let .Some(p) = b.place(mut c)? else { fail b.syntax(mut c) }
+        b.count(p, how)
+        return .Value
+    }
+    if b.sign('(') {
+        b.step(mut c)?
+        let x = b.expr(mut c)?
+        b.need(mut c, ')')?
+        return if x == .Assigned { .Value } else { x }
+    }
+    if b.now.kind == .Number {
+        let d = b.now.text.clone()
+        let k = BcConst { text: d.clone() }
+        // One digit is the same in every base.
+        if d.len() == 1 { k.value = num_read(d, 10); k.base = BC_NONE }
+        b.consts.push(move k)
+        let _ = b.do_(.Const, b.consts.len() - 1)
+        b.step(mut c)?
+        return .Value
+    }
+    if b.now.kind == .Word && (b.word("sqrt") || b.word("length") || b.word("read")) {
+        let what: BcDo = if b.word("sqrt") { .Root } else if b.word("length") { .Length } else { .Read }
+        if what == .Read { b.extra(mut c, "read function") }
+        b.step(mut c)?
+        b.need(mut c, '(')?
+        if what != .Read { let x = b.expr(mut c)?; b.full(mut c, x, if what == .Root { "void expression in sqrt()" } else { "void expression in length()" }) }
+        b.need(mut c, ')')?
+        let _ = b.do_(what, 0)
+        return .Value
+    }
+    if b.now.kind == .Name {
+        // A call looks like a place up to its bracket.
+        let name = b.now.text.clone()
+        while b.at < b.buf.len() && (b.buf.byte(b.at) == ' ' || b.buf.byte(b.at) == '\t') { b.at += 1 }
+        if b.at < b.buf.len() && b.buf.byte(b.at) == '(' { b.step(mut c)?; return b.call(mut c, name)? }
+    }
+    let scale = b.word("scale")
+    let .Some(p) = b.place(mut c)? else { fail b.syntax(mut c) }
+    if scale && b.sign('(') {
+        b.step(mut c)?
+        let x = b.expr(mut c)?
+        b.full(mut c, x, "void expression in scale()")
+        b.need(mut c, ')')?
+        let _ = b.do_(.Scale, 0)
+        return .Value
+    }
+    if b.sign('i') || b.sign('d') { let how: u64 = if b.now.sign == 'd' { 3 } else { 2 }; b.step(mut c)?; b.count(p, how); return .Value }
+    if b.now.kind == .Assign {
+        let how = b.now.sign
+        b.step(mut c)?
+        if how != '=' { if p.0 == .At { let _ = b.do_(.Again, 0) }; b.reach(p, false) }
+        b.deep += 1
+        if b.deep > 2000 { b.deep = 0; b.odd(mut c, "too many assignments"); fail BcStop {} }
+        let x = b.sum(mut c)?
+        b.deep -= 1
+        b.full(mut c, x, "Assignment of a void expression")
+        if how != '=' { let what: BcDo = match how { '+' => .Add, '-' => .Less, '*' => .Times, '/' => .Over, '%' => .Rest, _ => .Power }; let _ = b.do_(what, 0) }
+        b.reach(p, true)
+        return .Assigned
+    }
+    b.reach(p, false)
+    .Value
+}
+
+/// A call, from its bracket on.
+priv fn Bc.call(mut b: Bc, mut c: Ctx, name: [u8]) -> BcEx needs { Sys, std.os.Libc } fails { BcStop } {
+    let id = b.id(name)
+    let call = BcCall { id, arrays: [] }
+    b.step(mut c)?
+    while !b.sign(')') {
+        if call.arrays.len() > 0 { b.need(mut c, ',')? }
+        // An array as a whole has nothing between its brackets.
+        let array: Option<std.bytes.Bytes> = .None
+        if b.now.kind == .Name { let k = b.at; while k < b.buf.len() && b.buf.byte(k) == ' ' { k += 1 }; if k < b.buf.len() && b.buf.byte(k) == '[' { k += 1; while k < b.buf.len() && b.buf.byte(k) == ' ' { k += 1 }; if k < b.buf.len() && b.buf.byte(k) == ']' { array = .Some(b.now.text.clone()) } } }
+        if array is .Some(a) {
+            for _ in 0..3 { b.step(mut c)? }
+            let which = b.id(a)
+            b.consts.push(BcConst { text: own(b""), base: BC_NONE, value: num_of(which.to_i64(), 0) })
+            let _ = b.do_(.Const, b.consts.len() - 1)
+            call.arrays.push(true)
+        } else {
+            let x = b.expr(mut c)?
+            b.full(mut c, x, "void argument")
+            call.arrays.push(false)
+        }
+    }
+    b.step(mut c)?
+    b.calls.push(move call)
+    let _ = b.do_(.Call, b.calls.len() - 1)
+    if b.of[id] < BC_OWN && b.codes[b.of[id]].empty { .Empty } else { .Value }
+}
+
+/// One line may end before what a condition is about.
+priv fn Bc.ease(mut b: Bc, mut c: Ctx) needs { Sys, std.os.Libc } fails { BcStop } { while b.now.kind == .Line { b.step(mut c)? } }
+
+priv fn Bc.statement(mut b: Bc, mut c: Ctx) needs { Sys, std.os.Libc } fails { BcStop } {
+    if b.now.kind == .Text {
+        b.texts.push(b.now.text.clone())
+        let _ = b.do_(.Text, b.texts.len() - 1)
+        return b.step(mut c)?
+    }
+    if b.sign('{') {
+        b.step(mut c)?
+        b.deep += 1
+        if b.deep > 2000 { b.deep = 0; b.odd(mut c, "too many brackets inside of each other"); fail BcStop {} }
+        b.list(mut c, true)?
+        b.deep -= 1
+        return b.step(mut c)?
+    }
+    if b.now.kind == .Word {
+        let w = b.now.text.clone()
+        match w.to_str() ?? "" {
+            "limits" | "warranty" => { c.put(if b.word("limits") { BC_LIMITS } else { BC_WARRANTY }); return b.step(mut c)? }
+            "halt" => { let _ = b.do_(.Halt, 0); return b.step(mut c)? }
+            "break" | "continue" => {
+                let goes = b.word("break")
+                if !goes { b.extra(mut c, "Continue statement") }
+                let n = b.ends.len()
+                if n == 0 { b.odd(mut c, if goes { "Break outside a for/while" } else { "Continue outside a for" }) }
+                else { let k = b.do_(.Go, 0); if goes { b.ends[n - 1].push(k) } else { b.nexts[n - 1].push(k) } }
+                return b.step(mut c)?
+            }
+            "return" => {
+                b.step(mut c)?
+                if b.now.kind == .Line || b.now.kind == .End || b.sign(';') || b.sign('}') { b.consts.push(BcConst { text: own(b""), base: BC_NONE }); let _ = b.do_(.Const, b.consts.len() - 1) }
+                else {
+                    let wrapped = b.sign('(')
+                    let x = b.expr(mut c)?
+                    b.full(mut c, x, "void expression in return")
+                    if !wrapped { b.extra(mut c, "return expression requires parenthesis") }
+                    if b.bare { b.odd(mut c, "Return expression in a void function.") }
+                }
+                if !b.inside { b.odd(mut c, "Return outside of a function.") }
+                let _ = b.do_(.Return, 0)
+                return
+            }
+            "print" => {
+                b.extra(mut c, "print statement")
+                loop {
+                    b.step(mut c)?
+                    if b.now.kind == .Text { b.texts.push(bc_spelled(b.now.text)); let _ = b.do_(.Text, b.texts.len() - 1); b.step(mut c)? }
+                    else { let x = b.expr(mut c)?; b.full(mut c, x, "void expression in print"); let _ = b.do_(.ShowBare, 0) }
+                    if !b.sign(',') { return }
+                }
+            }
+            "if" => {
+                b.step(mut c)?
+                b.need(mut c, '(')?
+                let x = b.expr(mut c)?
+                b.full(mut c, x, "void expression")
+                b.need(mut c, ')')?
+                b.ease(mut c)?
+                let k = b.do_(.IfNot, 0)
+                b.inner(mut c)?
+                if !b.word("else") { b.here(k); return }
+                b.extra(mut c, "else clause in if statement")
+                b.step(mut c)?
+                b.ease(mut c)?
+                let over = b.do_(.Go, 0)
+                b.here(k)
+                b.inner(mut c)?
+                b.here(over)
+                return
+            }
+            "while" => {
+                b.step(mut c)?
+                b.need(mut c, '(')?
+                let top = b.code.steps.len()
+                let x = b.expr(mut c)?
+                b.full(mut c, x, "void expression")
+                b.need(mut c, ')')?
+                b.ease(mut c)?
+                let out = b.do_(.IfNot, 0)
+                b.ends.push([])
+                b.nexts.push([])
+                b.inner(mut c)?
+                let _ = b.do_(.Go, top)
+                b.here(out)
+                b.leave(top)
+                return
+            }
+            "for" => {
+                b.step(mut c)?
+                b.need(mut c, '(')?
+                if b.sign(';') { b.extra(mut c, "Missing expression in for statement") } else { let x = b.expr(mut c)?; b.full(mut c, x, "first expression is void"); let _ = b.do_(.Drop, 0) }
+                b.need(mut c, ';')?
+                let top = b.code.steps.len()
+                let out: Option<u64> = .None
+                if b.sign(';') { b.extra(mut c, "Missing expression in for statement") } else { let x = b.expr(mut c)?; b.full(mut c, x, "second expression is void"); out = .Some(b.do_(.IfNot, 0)) }
+                b.need(mut c, ';')?
+                let body = b.do_(.Go, 0)
+                let next = b.code.steps.len()
+                if b.sign(')') { b.extra(mut c, "Missing expression in for statement") } else { let x = b.expr(mut c)?; b.full(mut c, x, "third expression is void"); let _ = b.do_(.Drop, 0) }
+                b.need(mut c, ')')?
+                b.ease(mut c)?
+                let _ = b.do_(.Go, top)
+                b.here(body)
+                b.ends.push([])
+                b.nexts.push([])
+                b.inner(mut c)?
+                let _ = b.do_(.Go, next)
+                if out is .Some(k) { b.here(k) }
+                b.leave(next)
+                return
+            }
+            _ => {}
+        }
+    }
+    let x = b.expr(mut c)?
+    if x == .Compared { b.extra(mut c, "comparison in expression") }
+    let _ = b.do_(if x == .Value || x == .Compared { .Show } else { .Drop }, 0)
+}
+
+/// The statement of a condition or a loop, where too many inside of each other can't overflow anything.
+priv fn Bc.inner(mut b: Bc, mut c: Ctx) needs { Sys, std.os.Libc } fails { BcStop } {
+    b.deep += 1
+    if b.deep > 2000 { b.deep = 0; b.odd(mut c, "too many statements inside of each other"); fail BcStop {} }
+    b.statement(mut c)?
+    b.deep -= 1
+}
+
+/// The end of a loop, which goes on at `next`.
+priv fn Bc.leave(mut b: Bc, next: u64) {
+    let n = b.ends.len() - 1
+    for k in b.ends[n].clone() { b.here(k) }
+    for k in b.nexts[n].clone() { b.code.steps[k].a = next }
+    b.ends.truncate(n)
+    b.nexts.truncate(n)
+}
+
+/// Statements with `;` between them: up to the end of the line, or up to `}`.
+priv fn Bc.list(mut b: Bc, mut c: Ctx, inside: bool) needs { Sys, std.os.Libc } fails { BcStop } {
+    loop {
+        while b.sign(';') || inside && b.now.kind == .Line { b.step(mut c)? }
+        if inside && b.sign('}') || !inside && (b.now.kind == .Line || b.now.kind == .End) { return }
+        b.statement(mut c)?
+        if b.sign(';') || inside && (b.now.kind == .Line || b.sign('}')) || !inside && (b.now.kind == .Line || b.now.kind == .End) { continue }
+        fail b.syntax(mut c)
+    }
+}
+
+/// Names between brackets or behind `auto`.
+priv fn Bc.names(mut b: Bc, mut c: Ctx, auto: bool) needs { Sys, std.os.Libc } fails { BcStop } {
+    loop {
+        let shared = !auto && b.sign('*')
+        if shared { b.extra(mut c, "Call by variable arrays"); b.step(mut c)? }
+        if b.now.kind != .Name { fail b.syntax(mut c) }
+        let n = BcName { id: b.id(b.now.text.clone()), shared }
+        b.step(mut c)?
+        if b.sign('[') { b.step(mut c)?; b.need(mut c, ']')?; n.array = true }
+        if shared && !n.array { fail b.syntax(mut c) }
+        for k in 0..b.code.names.len() { if b.code.names[k].id == n.id && b.code.names[k].array == n.array { b.odd(mut c, if !auto { "duplicate parameter names" } else if k < b.code.given { "variable in both parameter and auto lists" } else { "duplicate auto variable names" }); break } }
+        b.code.names.push(n)
+        if !b.sign(',') { return }
+        b.step(mut c)?
+    }
+}
+
+priv fn Bc.define(mut b: Bc, mut c: Ctx) needs { Sys, std.os.Libc } fails { BcStop } {
+    b.step(mut c)?
+    b.bare = false
+    if b.word("void") { b.extra(mut c, "void functions"); b.bare = true; b.step(mut c)? }
+    if b.now.kind != .Name { fail b.syntax(mut c) }
+    let id = b.id(b.now.text.clone())
+    b.step(mut c)?
+    b.need(mut c, '(')?
+    if !b.sign(')') { b.names(mut c, false)? }
+    b.code.given = b.code.names.len()
+    b.need(mut c, ')')?
+    if b.now.kind == .Line { b.extra(mut c, "newline not allowed"); b.ease(mut c)? }
+    if !b.sign('{') { fail b.syntax(mut c) }
+    b.inside = true
+    b.step(mut c)?
+    if b.now.kind != .Line { b.extra(mut c, "End of line required") }
+    b.ease(mut c)?
+    if b.word("auto") { b.step(mut c)?; b.names(mut c, true)?; if b.now.kind != .Line && !b.sign(';') { fail b.syntax(mut c) } }
+    b.code.empty = b.bare
+    // A call of itself has to know that it gives nothing.
+    b.list(mut c, true)?
+    b.consts.push(BcConst { text: own(b""), base: BC_NONE })
+    let _ = b.do_(.Const, b.consts.len() - 1)
+    let _ = b.do_(.Return, 0)
+    b.inside = false
+    b.bare = false
+    b.step(mut c)?
+    if b.wrong { return }
+    // What it was before may still be there, but nobody finds it any more.
+    b.codes.push(std.mem.replace(mut b.code, BcCode {}))
+    b.of[id] = b.codes.len() - 1
+}
+
+/// The letters that a text of `print` spells with a backslash. What else has one is left out.
+priv fn bc_spelled(d: [u8]) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < d.len() {
+        if d[k] != '\\' || k + 1 >= d.len() { if d[k] != '\\' { o.push_byte(d[k]) }; k += 1; continue }
+        match d[k + 1] { 'a' => o.push_byte(7), 'b' => o.push_byte(8), 'f' => o.push_byte(12), 'n' => o.push_byte(10), 'r' => o.push_byte(13), 't' => o.push_byte(9), 'q' => o.push_byte('"'), '\\' => o.push_byte('\\'), _ => {} }
+        k += 2
+    }
+    o
+}
+
+// Printing.
+
+/// Prints letters, and breaks a line that gets too long.
+priv fn Bc.put(mut b: Bc, mut c: Ctx, d: [u8]) needs { Sys, std.os.Libc } {
+    for x in d {
+        if x == '\n' { b.column = 0; c.out.push_byte(x); continue }
+        b.column += 1
+        if b.width > 0 && b.column == b.width - 1 { c.out.push_str("\\\n"); b.column = 1 }
+        c.out.push_byte(x)
+    }
+    c.room()
+}
+
+priv fn Bc.show(mut b: Bc, mut c: Ctx, a: Num) needs { Sys, std.os.Libc } {
+    b.last = a.clone()
+    if a.nothing() { b.put(mut c, "0"); return }
+    let o = std.bytes.Bytes.new()
+    if a.below() { o.push_byte('-') }
+    if b.obase == 10 {
+        let d = num_text(a)
+        if d.len() > a.scale { o.push_bytes(d.view_range(0, d.len() - a.scale)) }
+        if a.scale > 0 { o.push_byte('.'); for _ in d.len()..a.scale { o.push_byte('0') }; o.push_bytes(d.view_range(if d.len() > a.scale { d.len() - a.scale } else { 0 }, d.len())) }
+        b.put(mut c, o)
+        return
+    }
+    let base = b.obase
+    let most = std.bytes.Bytes.new()
+    most.push_u64(base - 1)
+    let wide = most.len()
+    let long = a.long()
+    long.minus = false
+    let whole = big_down(long, a.scale)
+    let digits: Vec<u64> = []
+    let by = Big { parts: if base < BIG_UNIT { [base] } else { [base % BIG_UNIT, base / BIG_UNIT] } }
+    while whole.parts.len() > 0 { let (w, r) = big_over(whole, by); digits.push(big_value(r)); whole = move w }
+    let k = digits.len()
+    while k > 0 { k -= 1; bc_figure(mut o, digits[k], base, wide, true) }
+    if a.scale > 0 {
+        o.push_byte('.')
+        let rest = big_add(long, big_up(big_down(long, a.scale), a.scale), true)
+        // As many as tell apart what the digits behind the point can tell apart.
+        let reach = Big { parts: [1] }
+        let first = true
+        while reach.show().len() <= a.scale {
+            rest = big_times(rest, by)
+            let d = big_down(rest, a.scale)
+            bc_figure(mut o, big_value(d), base, wide, !first)
+            first = false
+            rest = big_add(rest, big_up(d, a.scale), true)
+            reach = big_times(reach, by)
+        }
+    }
+    b.put(mut c, o)
+}
+
+priv fn big_value(b: Big) -> u64 { (if b.parts.len() > 1 { b.parts[1] * BIG_UNIT } else { 0 }) + (if b.parts.len() > 0 { b.parts[0] } else { 0 }) }
+
+/// A digit of a base: a letter up to 16, and above that a number between blanks.
+priv fn bc_figure(mut o: std.bytes.Bytes, d: u64, base: u64, wide: u64, apart: bool) {
+    if base <= 16 { o.push_byte(if d < 10 { '0' + d.to_u8() } else { 'A' + (d - 10).to_u8() }); return }
+    if apart { o.push_byte(' ') }
+    let t = std.bytes.Bytes.new()
+    t.push_u64(d)
+    for _ in t.len()..wide { o.push_byte('0') }
+    o.push_bytes(t)
+}
+
+// Running.
+
+/// The place of an element, or a fault.
+priv fn Bc.index(mut b: Bc, mut c: Ctx, a: Num, id: u64) -> u64 needs { Sys, std.os.Libc } fails { BcStop } {
+    let k = a.near()
+    if k < 0 || k > BC_DIM.to_i64() { let m = own(b"Array "); m.push_bytes(b.called[id]); m.push_str(" subscript out of bounds."); fail b.fault(mut c, m, false) }
+    k.to_u64()
+}
+
+/// An element, 0 if nothing was put there.
+priv fn Bc.element(b: Bc, id: u64, k: u64) -> Num {
+    let slot = b.arrays[id]
+    if slot == BC_NONE || k >> 8 >= b.slots[slot].len() || k & 255 >= b.slots[slot][k >> 8].len() { return Num {} }
+    b.slots[slot][k >> 8][k & 255].clone()
+}
+
+priv fn Bc.slot(mut b: Bc) -> u64 {
+    if b.free.try_pop() is .Some(k) { return k }
+    b.slots.push([])
+    b.slots.len() - 1
+}
+
+priv fn Bc.keep(mut b: Bc, id: u64, k: u64, v: Num) {
+    if b.arrays[id] == BC_NONE { b.arrays[id] = b.slot() }
+    let slot = b.arrays[id]
+    while b.slots[slot].len() <= k >> 8 { b.slots[slot].push([]) }
+    while b.slots[slot][k >> 8].len() <= k & 255 { b.slots[slot][k >> 8].push(Num {}) }
+    b.slots[slot][k >> 8][k & 255] = v.clone()
+}
+
+/// One of the special variables.
+priv fn Bc.special(b: Bc, which: u64) -> Num { match which { 0 => num_of(b.scale.to_i64(), 0), 1 => num_of(b.ibase.to_i64(), 0), 2 => num_of(b.obase.to_i64(), 0), _ => b.last.clone() } }
+
+priv fn Bc.adjust(mut b: Bc, mut c: Ctx, which: u64, v: Num) needs { Sys, std.os.Libc } {
+    if which == 3 { b.last = v.clone(); return }
+    let n = v.near()
+    if which == 0 {
+        if n < 0 { let _ = b.fault(mut c, "negative scale, set to 0", true); n = 0 }
+        if n > BC_MOST.to_i64() { let _ = b.fault(mut c, "scale too large, set to 2147483647", true); n = BC_MOST.to_i64() }
+        b.scale = n.to_u64()
+        return
+    }
+    let most: i64 = if which == 2 { BC_MOST.to_i64() } else if b.strict == 2 { 16 } else { 36 }
+    let what = own(if which == 1 { "ibase" } else { "obase" })
+    if n < 2 {
+        let m = if n < 0 { own(b"negative ") } else { own(b"") }
+        m.push_bytes(what)
+        m.push_str(if n < 0 { ", set to 2" } else { " too small, set to 2" })
+        let _ = b.fault(mut c, m, true)
+        n = 2
+    } else if n > most {
+        what.push_str(" too large, set to ")
+        what.push_i64(most)
+        let _ = b.fault(mut c, what, true)
+        n = most
+    } else if which == 1 && n > 16 && b.strict == 1 { let _ = b.fault(mut c, "ibase larger than 16 is non-standard", true) }
+    if which == 1 { b.ibase = n.to_u64() } else { b.obase = n.to_u64() }
+}
+
+priv fn Bc.pop(mut b: Bc) -> Num { b.stack.try_pop() ?? Num {} }
+
+/// Takes the last call off: its names have again what they had before.
+priv fn Bc.back(mut b: Bc) {
+    let .Some(f) = b.frames.try_pop() else { return }
+    while b.saved.len() > f.saved {
+        let .Some(s) = b.saved.try_pop() else { return }
+        if s.name.array {
+            let slot = b.arrays[s.name.id]
+            if !s.name.shared && slot != BC_NONE { b.slots[slot] = []; b.free.push(slot) }
+            b.arrays[s.name.id] = s.slot
+        } else { b.values[s.name.id] = s.value.clone() }
+    }
+    b.stack.truncate(f.height)
+}
+
+/// Begins a call, whose values are on the stack.
+priv fn Bc.enter(mut b: Bc, mut c: Ctx, k: u64) needs { Sys, std.os.Libc } fails { BcStop } {
+    let id = b.calls[k].id
+    let n = b.calls[k].arrays.len()
+    let code = b.of[id]
+    if code == BC_NONE { let m = own(b"Function "); m.push_bytes(b.called[id]); m.push_str(" not defined."); fail b.fault(mut c, m, false) }
+    if code >= BC_OWN {
+        let want: u64 = if code == BC_OWN + 106 { 2 } else { 1 }
+        if n != want { fail b.fault(mut c, "Parameter number mismatch", false) }
+        for a in b.calls[k].arrays { if a { fail b.fault(mut c, "Parameter type mismatch", false) } }
+        let x = b.pop()
+        let s = b.scale
+        b.stack.push(match (code - BC_OWN).to_u8() { 's' => math_sine(mut b.math, x, 0, s), 'c' => math_sine(mut b.math, x, 1, s), 'a' => math_arc(mut b.math, x, s), 'l' => math_log(x, s), 'e' => math_exp(x, s), _ => math_bessel(b.pop(), x, s) })
+        return
+    }
+    if n != b.codes[code].given { fail b.fault(mut c, "Parameter number mismatch", false) }
+    for i in 0..n { if b.calls[k].arrays[i] != b.codes[code].names[i].array { let m = own(b"Parameter type mismatch parameter "); m.push_bytes(b.called[b.codes[code].names[i].id]); m.push_byte('.'); fail b.fault(mut c, m, false) } }
+    let base = b.stack.len() - n
+    let given: Vec<Num> = []
+    for i in 0..n { given.push(b.stack[base + i].clone()) }
+    b.stack.truncate(base)
+    let frame = BcFrame { code, at: 0, base: b.ibase, saved: b.saved.len(), height: base }
+    // Which arrays are meant is settled before any name gets another.
+    let from: Vec<u64> = []
+    for i in 0..n {
+        if !b.calls[k].arrays[i] { from.push(0); continue }
+        let a = given[i].near().to_u64()
+        if b.codes[code].names[i].shared && b.arrays[a] == BC_NONE { b.arrays[a] = b.slot() }
+        from.push(b.arrays[a])
+    }
+    for i in 0..b.codes[code].names.len() {
+        let x = b.codes[code].names[i]
+        if !x.array { b.saved.push(BcSaved { name: x, value: b.values[x.id].clone() }); b.values[x.id] = if i < n { given[i].clone() } else { Num {} }; continue }
+        b.saved.push(BcSaved { name: x, slot: b.arrays[x.id] })
+        if i < n && x.shared { b.arrays[x.id] = from[i] }
+        else if i < n && from[i] != BC_NONE { let new = b.slot(); b.slots[new] = b.slots[from[i]].clone(); b.arrays[x.id] = new }
+        else { b.arrays[x.id] = BC_NONE }
+    }
+    b.frames.push(move frame)
+}
+
+/// Raises to a power.
+priv fn Bc.raise(mut b: Bc, mut c: Ctx, x: Num, y: Num) -> Num needs { Sys, std.os.Libc } fails { BcStop } {
+    if y.scale > 0 { let _ = b.fault(mut c, "non-zero scale in exponent", true) }
+    let n = y.at(0)
+    if n.nothing() { return num_of(1, 0) }
+    let size = (if n.n < 0 { 0 - n.n } else { n.n }).to_u64()
+    if n.parts.len() > 0 || size > BC_MOST { fail b.fault(mut c, "exponent too large in raise", false) }
+    if n.n > 0 {
+        let s = if b.scale > x.scale { b.scale } else { x.scale }
+        if x.scale == 0 || size < 1 << 32 && x.scale * size < s { s = x.scale * size }
+        return num_power(x, size, s)
+    }
+    if x.nothing() { fail b.fault(mut c, "divide by zero", false) }
+    // The power has digits enough for the division, and more if it is small.
+    let whole = if x.scale == 0 { 0 } else if size < 1 << 20 && x.scale * size < 4000 { x.scale * size } else { let small = num_digits(x) == 1 && num_order(if x.below() { x.turned() } else { x }, num_of(1, 0)) < 0; b.scale + 20 + (if small { size * (x.scale - num_text(x).len() + 1) } else { 0 }) }
+    let p = num_power(x, size, whole)
+    if p.nothing() { fail b.fault(mut c, "divide by zero", false) }
+    num_over(num_of(1, 0), p, b.scale)
+}
+
+/// Goes through the steps of the line that was read.
+priv fn Bc.run(mut b: Bc, mut c: Ctx) needs { Sys, std.os.Libc } fails { BcStop } {
+    while b.frames.len() > 0 {
+        let top = b.frames.len() - 1
+        let code = b.frames[top].code
+        let at = b.frames[top].at
+        if at >= b.codes[code].steps.len() { b.back(); continue }
+        let s = b.codes[code].steps[at]
+        b.frames[top].at = at + 1
+        match s.what {
+            .Go => { b.frames[top].at = s.a; continue }
+            .IfNotKeep | .IfKeep => { if b.stack[b.stack.len() - 1].nothing() == (s.what == .IfNotKeep) { b.frames[top].at = s.a }; continue }
+            .Text => { let t = b.texts[s.a].clone(); b.put(mut c, t); continue }
+            .Call => { b.enter(mut c, s.a)?; continue }
+            .Halt => { fail BcStop { ends: true } }
+            // The most common ones have a short way.
+            .Get => { let v = b.values[s.a].clone(); b.stack.push(move v); continue }
+            .Set => { let v = b.stack[b.stack.len() - 1].clone(); b.values[s.a] = move v; continue }
+            .Const => { let want = if top == 0 { b.ibase } else { b.frames[top].base }; if b.consts[s.a].base == BC_NONE || b.consts[s.a].base == want { let v = b.consts[s.a].value.clone(); b.stack.push(move v); continue } }
+            _ => {}
+        }
+        // Two small whole numbers need none of what long ones do.
+        let n = b.stack.len()
+        if n > 1 && b.stack[n - 1].scale | b.stack[n - 2].scale == 0 && b.stack[n - 1].parts.len() | b.stack[n - 2].parts.len() == 0 {
+            let x = b.stack[n - 2].n
+            let y = b.stack[n - 1].n
+            if x < 1000000000 && x > -1000000000 && y < 1000000000 && y > -1000000000 {
+                let v: Option<i64> = match s.what { .Add => .Some(x + y), .Less => .Some(x - y), .Times => .Some(x * y), .Below => .Some(if x < y { 1 } else { 0 }), .Most => .Some(if x <= y { 1 } else { 0 }), .Same => .Some(if x == y { 1 } else { 0 }), _ => Option<i64>.None }
+                if v is .Some(k) { b.stack.truncate(n - 1); b.stack[n - 2].n = k; continue }
+            }
+        }
+        // What a step takes from the stack, and what it gives.
+        let base = if top == 0 { b.ibase } else { b.frames[top].base }
+        let takes: u64 = match s.what { .Const | .GetOwn | .Step | .StepOwn | .Again | .Read => 0, .Add | .Less | .Times | .Over | .Rest | .Power | .Below | .Most | .Above | .Least | .Same | .Other | .SetAt => 2, _ => 1 }
+        let y = if takes > 0 { b.pop() } else { Num {} }
+        let x = if takes > 1 { b.pop() } else { Num {} }
+        if takes == 2 && s.what != .SetAt { let v = b.pair(mut c, s.what, x, y)?; b.stack.push(move v); continue }
+        match s.what {
+            .Drop => continue
+            .IfNot => { if y.nothing() { b.frames[top].at = s.a }; continue }
+            .Show | .ShowBare => { b.show(mut c, y); if s.what == .Show { b.put(mut c, "\n") }; continue }
+            .Return => b.back()
+            _ => {}
+        }
+        let v = b.alone(mut c, s, x, y, base)?
+        b.stack.push(move v)
+        continue()
+    }
+}
+
+/// What two numbers give.
+priv fn Bc.pair(mut b: Bc, mut c: Ctx, what: BcDo, x: Num, y: Num) -> Num needs { Sys, std.os.Libc } fails { BcStop } {
+    let most = if b.scale > x.scale { b.scale } else { x.scale }
+    match what {
+        .Add | .Less => return num_add(x, y, what == .Less)
+        .Times => return num_times(x, y, if y.scale > most { y.scale } else { most })
+        .Over | .Rest => {
+            if y.nothing() { fail b.fault(mut c, if what == .Over { "Divide by zero" } else { "Modulo by zero" }, false) }
+            let q = num_over(x, y, b.scale)
+            if what == .Over { return q }
+            return num_add(x, num_whole(q, y), true).at(if b.scale + y.scale > x.scale { b.scale + y.scale } else { x.scale })
+        }
+        .Power => return b.raise(mut c, x, y)?
+        _ => {}
+    }
+    let o = num_order(x, y)
+    Num { n: if match what { .Below => o < 0, .Most => o <= 0, .Above => o > 0, .Least => o >= 0, .Same => o == 0, _ => o != 0 } { 1 } else { 0 } }
+}
+
+/// What a step gives that needs one number, `y`, or none. Only to put one into an array there is also its place, `x`.
+priv fn Bc.alone(mut b: Bc, mut c: Ctx, s: BcStep, x: Num, y: Num, base: u64) -> Num needs { Sys, std.os.Libc } fails { BcStop } {
+    let counts = s.what == .Step || s.what == .StepAt || s.what == .StepOwn
+    let id = if counts { s.a >> 2 } else { s.a }
+    match s.what {
+        .Const => {
+            b.consts[id].value = num_read(b.consts[id].text, base)
+            b.consts[id].base = base
+            return b.consts[id].value.clone()
+        }
+        .Again => return b.stack[b.stack.len() - 1].clone()
+        .GetOwn => return b.special(id)
+        .SetOwn => b.adjust(mut c, id, y)
+        .GetAt => { let k = b.index(mut c, y, id)?; return b.element(id, k) }
+        .SetAt => { let k = b.index(mut c, x, id)?; b.keep(id, k, y) }
+        .Turn => return y.turned()
+        .Not | .Truth => return Num { n: if y.nothing() == (s.what == .Not) { 1 } else { 0 } }
+        .Scale => return Num { n: y.scale.to_i64() }
+        .Read => return b.take(mut c)
+        .Root => {
+            if y.below() { fail b.fault(mut c, "Square root of a negative number", false) }
+            if num_order(y, Num { n: 1 }) == 0 { return Num { n: 1 } }
+            return num_root(y, if b.scale > y.scale { b.scale } else { y.scale })
+        }
+        .Length => {
+            let n = num_text(y).len()
+            // Zeros behind the point count, but one in front of it doesn't.
+            return Num { n: (if n > y.scale { n } else if y.scale > 0 { y.scale } else { 1 }).to_i64() }
+        }
+        _ => {}
+    }
+    if !counts { return y.clone() }
+    // One more or less.
+    let k = if s.what == .StepAt { b.index(mut c, y, id)? } else { 0 }
+    let old = if s.what == .Step { b.values[id].clone() } else if s.what == .StepAt { b.element(id, k) } else { b.special(id) }
+    let new = num_add(old, Num { n: 1 }, s.a & 1 == 1)
+    if s.what == .Step { b.values[id] = new.clone() } else if s.what == .StepAt { b.keep(id, k, new) } else { b.adjust(mut c, id, new); if s.a & 2 == 0 { return b.special(id) } }
+    if s.a & 2 != 0 { old } else { new }
+}
+
+/// `read()`: the next number of standard input.
+priv fn Bc.take(mut b: Bc, mut c: Ctx) -> Num needs { Sys, std.os.Libc } {
+    loop {
+        // What is left of the line that the last one came from comes first.
+        while b.input_at < b.input.len() && std.bytes.is_space(b.input.byte(b.input_at)) { b.input_at += 1 }
+        if b.input_at < b.input.len() { break }
+        if b.input_ended { return Num {} }
+        let line = std.bytes.Bytes.new()
+        if !bc_line(mut c, 0, mut b.input, mut b.input_at, mut b.input_ended, mut line) { return Num {} }
+        b.input_at -= line.len()
+        continue()
+    }
+    let d = std.bytes.Bytes.new()
+    let minus = false
+    let k = b.input_at
+    if b.input.byte(k) == '-' || b.input.byte(k) == '+' { minus = b.input.byte(k) == '-'; k += 1 }
+    let point = false
+    while k < b.input.len() {
+        let x = b.input.byte(k)
+        if x == '\\' && k + 1 < b.input.len() && b.input.byte(k + 1) == '\n' { k += 2; continue }
+        if x == '.' { if point { break }; point = true } else if !(x >= '0' && x <= '9' || x >= 'A' && x <= 'Z') { break }
+        d.push_byte(x)
+        k += 1
+    }
+    // What is no number counts as 0, and is passed.
+    if d.len() == 0 { while k < b.input.len() && !std.bytes.is_space(b.input.byte(k)) { k += 1 }; b.input_at = k; return Num {} }
+    b.input_at = k
+    let v = num_read(d, b.ibase)
+    if minus { v.turned() } else { v }
+}
+
+/// Everything from one file: each line is run as soon as it is complete. True at `quit` and `halt`.
+priv fn Bc.file(mut b: Bc, mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    b.at = 0
+    b.buf.clear()
+    b.ended = false
+    b.line = 1
+    loop {
+        b.code = BcCode {}
+        b.inside = false
+        b.bare = false
+        b.ends = []
+        b.nexts = []
+        b.deep = 0
+        b.wrong = false
+        // What only this line needed is given back, unless a function came with it.
+        let had = (b.consts.len(), b.texts.len(), b.calls.len(), b.codes.len())
+        let stop: Option<BcStop> = try {
+            b.step(mut c)?
+            if b.now.kind == .End && b.at >= b.buf.len() { return false }
+            if b.word("define") { b.define(mut c)?; if !b.sign(';') && b.now.kind != .Line && b.now.kind != .End { fail b.syntax(mut c) } }
+            b.list(mut c, false)?
+            .None
+        } catch { BcStop { ends } => .Some(BcStop { ends }) }
+        if stop is .Some(x) {
+            if x.ends { return true }
+            // The rest of the line is passed.
+            while b.now.kind != .Line && b.now.kind != .End { let more: Option<BcStop> = try { b.step(mut c)?; .None } catch { BcStop { ends } => .Some(BcStop { ends }) }; if more is .Some(y) && y.ends { return true } }
+        }
+        let made = b.codes.len() > had.3
+        if !b.wrong {
+            b.codes.push(std.mem.replace(mut b.code, BcCode {}))
+            b.frames = [BcFrame { code: b.codes.len() - 1, at: 0, base: b.ibase, saved: 0, height: 0 }]
+            let end: Option<BcStop> = try { b.run(mut c)?; .None } catch { BcStop { ends } => .Some(BcStop { ends }) }
+            if end is .Some(x) { if x.ends { return true }; while b.frames.len() > 0 { b.back() } }
+            b.stack.clear()
+            let _ = b.codes.try_pop()
+        }
+        if !made { b.consts.truncate(had.0); b.texts.truncate(had.1); b.calls.truncate(had.2) }
+        if b.tty { c.flush() }
+        if b.now.kind == .End { return false }
+        continue()
+    }
+}
+
+pub fn bc(mut c: Ctx) -> bool needs { Sys, std.os.Libc } {
+    let longs = [
+        Long { name: "interactive", takes: .Nothing, id: 'i' }, Long { name: "mathlib", takes: .Nothing, id: 'l' }, Long { name: "warn", takes: .Nothing, id: 'w' }, Long { name: "standard", takes: .Nothing, id: 's' },
+        Long { name: "quiet", takes: .Nothing, id: 'q' }, Long { name: "version", takes: .Nothing, id: 'v' }, Long { name: "help", takes: .Nothing, id: 'h' },
+    ]
+    // Words from the environment stand in front of the others.
+    let words: Vec<std.bytes.Bytes> = [own(b"bc")]
+    if env_get("BC_ENV_ARGS\0") is .Some(v) { let w = std.bytes.Bytes.new(); for x in v.view_of() { if x == ' ' || x == '\t' { if w.len() > 0 { words.push(std.mem.take(mut w)) } } else { w.push_byte(x) } }; if w.len() > 0 { words.push(move w) } }
+    for k in 1..c.words.len() { words.push(c.words[k].clone()) }
+    let was = std.mem.replace(mut c.words, move words)
+    let p = demand_part(c, 1, b"hilqswv", longs)
+    if p.broken { return refuse(mut c, 1, b"hilqswv", longs, BC_HELP, 1) }
+    c.words = move was
+    let b = Bc { name: std.bytes.Bytes.new() }
+    let quiet = false
+    let math = false
+    if env_get("POSIXLY_CORRECT\0") is .Some(_) { b.strict = 2 }
+    b.tty = Sys.sys_isatty(0) == 1 && Sys.sys_isatty(1) == 1
+    for h in p.hits {
+        match h.id {
+            'h' => { c.put(BC_HELP); return true }
+            'v' => { c.put(b"bc (bcore)\n"); return true }
+            'i' => { b.tty = true }
+            'l' => { math = true }
+            'q' => { quiet = true }
+            's' => { b.strict = 2 }
+            _ => { if b.strict == 0 { b.strict = 1 } }
+        }
+    }
+    if env_get("BC_LINE_LENGTH\0") is .Some(v) {
+        let minus = v.len() > 0 && v.byte(0) == '-'
+        let n = count_of(v.view_range(0, lines_digits(v, 0))) ?? 0
+        if !minus { b.width = if n < 3 { 0 } else { n } }
+    }
+    if math {
+        b.scale = 20
+        for x in b"sclaej" { let id = b.id([x]); b.of[id] = BC_OWN + x.to_u64() }
+    }
+    if b.tty && !quiet { c.put(b"bc (bcore)\n") }
+    for name in p.rest {
+        let fd = files_open(HERE, name, O_RDONLY, 0)
+        let folder = fd >= 0 && file_info(fd) is .Some(i) && i.mode & 0xf000 == 0x4000
+        if fd < 0 || folder { let m = own(b"File "); m.push_bytes(name); m.push_str(" is unavailable."); c.flush(); m.push_byte('\n'); let _ = try write_all(2, m); c.status = 1; return true }
+        b.fd = fd
+        b.name = name.clone()
+        let over = b.file(mut c)
+        let _ = Sys.sys_close(fd)
+        if over { return true }
+    }
+    b.fd = 0
+    b.name = own(b"(standard_in)")
+    let _ = b.file(mut c)
+    true
+}

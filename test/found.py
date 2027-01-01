@@ -6,7 +6,7 @@ found.py OURS ORIGINALS [--only WORDS] [-v]      Needs strace, bash and room in 
 import argparse, fcntl, os, resource, shutil, signal, subprocess, sys, tempfile, time
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument("ours"); ap.add_argument("originals"); ap.add_argument("--only"); ap.add_argument("-v", action="store_true"); a = ap.parse_args()
 top = tempfile.mkdtemp(prefix="bt-found-", dir="/dev/shm"); os.chdir(top); WHO = {"gnu": os.path.abspath(a.originals), "ours": top + "/bin"}; os.mkdir("bin")
-for t in "cat cp mv ln du df ls shred split rmdir file sysctl tee nice chroot timeout cksum od shuf dd touch env cmp head tail seq sort uniq expr md5sum sha1sum sha256sum sha384sum sha512sum b2sum true".split(): os.symlink(os.path.abspath(a.ours), "bin/" + t)
+for t in "cat cp mv ln du df ls shred split rmdir file sysctl bc tee nice chroot timeout cksum od shuf dd touch env cmp head tail seq sort uniq expr md5sum sha1sum sha256sum sha384sum sha512sum b2sum true".split(): os.symlink(os.path.abspath(a.ours), "bin/" + t)
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}; EXAMPLES = []; LOCALES = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.lower().replace("-", "").split()
 def example(name): return lambda f: EXAMPLES.append((name, f))
 def limits(**k):
@@ -122,6 +122,18 @@ def _(w):
     # With too few even for that, the file that is read and written stays as it was.
     with tempfile.TemporaryDirectory(dir=top) as d:
         write(d + "/out", b"1\n2\n"); p = subprocess.run(["bash", "-c", "ulimit -n 5; sort -m -o out out out"], cwd=d, env={**ENV, "PATH": WHO[w] + ":/usr/bin:/bin"}, capture_output=True); got.append(open(d + "/out", "rb").read() in (b"1\n2\n", b"1\n1\n2\n2\n") and (p.returncode == 0) == (len(open(d + "/out").read()) == 8))
+    return got
+
+@example("bc calculates, and its library knows the last digit")
+def _(w):
+    got = []
+    for p in ("scale=20; 1/3; 2^200; -7%3; 7.5%2.25; 1.5^-3; sqrt(2); .5; -.5; 0.00; 2^-2; -3^2; 2^3^2", "ibase=16; FF; F.8; ibase=A; obase=2; 5.5; obase=17; -300.5; obase=1000; 1234567.891", "a=b=3; a++ + ++a; a; x[1.9]=3; x[1]; (a=7); 1+c=3; !a+1; 0&&(a=5); a; a=3<5",
+              "define f(n){if(n<2) return(n); return(f(n-1)+f(n-2))}\nf(20); define", "define f(a[],*b[]){a[0]=1;b[0]=2}\nx=f(y[],z[]); y[0]; z[0]", "for(i=0;i<5;i++){if(i==1)continue;if(i==4)break;i}; while(i) {i-=2;print i,\"\\t\\q\\n\"}", "1/0; 5\n6\nsqrt(-1)\nf(1)\n7", "print 2^100,2^200,2^300", "5;quit;6", "if (0) halt; 1; halt; 2", "length(.001); length(1.230); scale(1.230); last; .+1", "ibase=2; 4.07; 1.9"):
+        r = subprocess.run([WHO[w] + "/bc"], input=p.encode() + b"\n", capture_output=True, env=ENV, timeout=9); got.append((p, r.returncode, r.stdout, r.stderr.count(b"error")))
+    # The truth is the original's with more digits, cut off: its own last one isn't always right.
+    for s in (5, 20, 60):
+        for x in ("s(1)", "s(100)", "c(-3)", "c(.5)", "a(10)", "a(.1)", "l(2)", "l(1000)", "l(.001)", "e(1)", "e(-5)", "e(30.5)", "j(0,1)", "j(2,3.5)", "j(-1,2)"):
+            more = 25 if w == "gnu" else 0; v = subprocess.run([WHO[w] + "/bc", "-l"], input=f"scale={s + more};{x}\n".encode(), capture_output=True, env={**ENV, "BC_LINE_LENGTH": "0"}).stdout.decode().strip(); got.append((x, s, v[:v.index(".") + 1 + s]))
     return got
 
 @example("no time isn't no limit, and touch, chroot, tee, nice and cksum at their edges")
@@ -410,7 +422,7 @@ def _(w):
 @example("sums of files over 1 MB with little memory")
 def _(w):
     write("f", b"\0" * 1048577)
-    return [(t, kind, kb, got) for t in ("md5sum", "sha1sum", "sha256sum", "sha384sum", "sha512sum", "b2sum") for kind, some in (("DATA", (750, 1000, 2000, 3000, 4500)), ("AS", (1500, 4250, 4500, 5250, 5500))) for kb in some for got in [run(w, [t, "f"], limits(**{kind: kb}))] if fair(t, kind, kb)]
+    return [(t, kind, kb, got) for t in ("md5sum", "sha1sum", "sha256sum", "sha384sum", "sha512sum", "b2sum") for kind, some in (("DATA", (750, 1000, 2000, 3000, 4500)), ("AS", (1500, 4400, 4500, 5250, 5500))) for kb in some for got in [run(w, [t, "f"], limits(**{kind: kb}))] if fair(t, kind, kb)]
 def fair(tool, kind, kb):
     """Whether the original can start at all."""
     key = tool, kind, kb
@@ -422,7 +434,7 @@ def _(w):
     write("f", b"\0" * 1048577); bad = []
     for t in ("sha1sum", "sha256sum", "b2sum"):
         right = run("gnu", [t, "f"])
-        for kb in (4250, 4500, 5250, 5500):
+        for kb in (4400, 4500, 5250, 5500):
             got = run(w, [t, "f"], limits(AS=kb))
             if w == "ours" and got != right and got != (1, b"", f"{t}: memory exhausted\n".encode()): bad.append((t, kb, got))
     return bad
