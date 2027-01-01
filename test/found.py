@@ -263,7 +263,7 @@ def _(w):
 @example("sums of files over 1 MB with little memory")
 def _(w):
     write("f", b"\0" * 1048577)
-    return [(t, kind, kb, got) for t in ("md5sum", "sha1sum", "sha256sum", "sha384sum", "sha512sum", "b2sum") for kind, some in (("DATA", (750, 1000, 2000, 3000, 4500)), ("AS", (1500, 3750, 4500, 5250, 5500))) for kb in some for got in [run(w, [t, "f"], limits(**{kind: kb}))] if fair(t, kind, kb)]
+    return [(t, kind, kb, got) for t in ("md5sum", "sha1sum", "sha256sum", "sha384sum", "sha512sum", "b2sum") for kind, some in (("DATA", (750, 1000, 2000, 3000, 4500)), ("AS", (1500, 4250, 4500, 5250, 5500))) for kb in some for got in [run(w, [t, "f"], limits(**{kind: kb}))] if fair(t, kind, kb)]
 def fair(tool, kind, kb):
     """Whether the original can start at all."""
     key = tool, kind, kb
@@ -275,7 +275,7 @@ def _(w):
     write("f", b"\0" * 1048577); bad = []
     for t in ("sha1sum", "sha256sum", "b2sum"):
         right = run("gnu", [t, "f"])
-        for kb in (3750, 4500, 5250, 5500):
+        for kb in (4250, 4500, 5250, 5500):
             got = run(w, [t, "f"], limits(AS=kb))
             if w == "ours" and got != right and got != (1, b"", f"{t}: memory exhausted\n".encode()): bad.append((t, kb, got))
     return bad

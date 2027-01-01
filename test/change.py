@@ -612,8 +612,10 @@ def archives(ours, limit, seed):
             else: open(f"{d}/{n}", "wb").write(r.choice([b"", b"x\n", b"ab\n" * r.randrange(9000), r.randbytes(r.randrange(70000)), bytes(r.randrange(200000)), open(__file__, "rb").read()[:r.randrange(90000)]])); os.chmod(f"{d}/{n}", r.choice([0o644, 0o755, 0o600, 0o444])); os.utime(f"{d}/{n}", (1.7e9 + r.randrange(10**7), 1.7e9 + r.randrange(10**7)))
         return d
     os.mkdir(base + "/outside"); open(base + "/outside/keep", "w").write("mine")
+    rest = lambda: [(os.stat(x).st_mode, os.stat(x).st_uid, os.stat(x).st_mtime_ns) for x in ("/", "/etc")]; calm = rest()
     try:
         while time.time() < end:
+            if rest() != calm: wrong.setdefault(("the rights or times of / or /etc", "changed"), calm); calm = rest()
             seen = None
             if r.random() < .75:
                 d = evil() if r.random() < .6 or seen is None and count["packed"] == 0 else bytearray(good)
@@ -631,7 +633,7 @@ def archives(ours, limit, seed):
                     why = "hangs" if p is None else f"died of signal {-p.returncode}" if p.returncode < 0 else "crashed" if p.returncode in (132, 134, 139) or b"panic" in p.stderr else None
                     if why is None and {k: v for k, v in tree(base).items() if not k.startswith("/in/to")} != before: why = "changed something outside"
                     if why and (t, why) not in wrong: wrong[t, why] = a; open(f"/tmp/bt-zip-{t}-{len(wrong)}.zip", "wb").write(d)
-                [os.chmod(os.path.join(p, x), 0o700) for p, ds, _ in os.walk(base + "/in") for x in ds]
+                [os.chmod(os.path.join(p, x), 0o700) for p, ds, _ in os.walk(base + "/in") for x in ds if not os.path.islink(os.path.join(p, x))]
             else:
                 src = honest(); o = r.choice(["/usr/bin/", b + "/"]) if real else b + "/"; z = base + "/h.zip"; [os.path.exists(x) and os.remove(x) for x in (z,)]; opts = r.choice([[], ["-9"], ["-1"], ["-0"], ["-P", "x"], ["-X"]]) + ["-ry"]; names = ["."]
                 out = open(z, "wb") if r.random() < .3 else None; p = run("zip", "-q", *opts, "-" if out else z, *names, cwd=src, binary=o + "zip") if not out else subprocess.run([o + "zip", "-q", *opts, "-", "."], cwd=src, env=env, stdout=out, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL); out and out.close(); good = open(z, "rb").read(); count["packed"] += 1

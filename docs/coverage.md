@@ -8,7 +8,7 @@ Every call of its 131 names, but for the few that are named below: `arch` `b2sum
 
 **Processors.** The usual build needs AVX2, FMA and BMI2, which most of Intel's have since 2013 and AMD's since 2015. On an older one it says so and ends with status 126. `./build.sh ./bcore x86-64` makes one for every 64-bit processor.
 
-**Memory.** `sort` puts pieces in order in temporary files where the text and its records would take more than 500 MB, or more than about three quarters of what the system, the process or its container has left, or more than `-S` allows. Where any tool needs memory and gets none, it says `memory exhausted` and ends with an error. All tools are one program, which takes about 3.5 MB of addresses to start; under a smaller `ulimit -v` the system can't run it, though it runs some of the originals.
+**Memory.** `sort` puts pieces in order in temporary files where the text and its records would take more than 500 MB, or more than about three quarters of what the system, the process or its container has left, or more than `-S` allows. Where any tool needs memory and gets none, it says `memory exhausted` and ends with an error. All tools are one program, which takes about 4 MB of addresses to start; under a smaller `ulimit -v` the system can't run it, though it runs some of the originals.
 
 ## Known differences
 
